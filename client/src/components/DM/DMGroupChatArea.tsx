@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect, useMemo } from 'react';
-import { Users, Menu, Phone, LogOut, Edit3, Camera } from 'lucide-react';
+import { Users, Menu, Phone, Edit3, Camera } from 'lucide-react';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { CallStage, CompactCallStageWrapper } from '../Voice/CallStage';
 import { useStageFullscreen } from '../Voice/VoiceControlBar';
-import { showAlert, showConfirm } from '../../stores/confirmModalStore';
+import { showAlert } from '../../stores/confirmModalStore';
 import { useAuthStore } from '../../stores/authStore';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { api, formatAssetUrl } from '../../lib/api';
@@ -388,37 +388,6 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
           onAddGroupMembers={() => setIsAddMembersOpen(true)}
           onSelectUser={onOpenUserProfile}
           onOpenDM={onOpenDM}
-          footer={
-            <div className="pt-2 border-t border-white/5">
-              <button
-                onClick={async () => {
-                  if (activeGroup.owner_id === user?.id && (activeGroup.members?.length || 0) > 1) {
-                    showAlert({
-                      title: 'Transferência necessária',
-                      message:
-                        'Você é o dono deste grupo. Transfira a posse do grupo para outro membro antes de sair (clique com botão direito em um membro).',
-                      variant: 'warning',
-                    });
-                    return;
-                  }
-                  const ok = await showConfirm({
-                    title: 'Sair do grupo',
-                    message: 'Tem certeza que deseja sair deste grupo?',
-                    confirmText: 'Sair do grupo',
-                    variant: 'danger',
-                  });
-                  if (ok) {
-                    onSelectFriends?.();
-                    leaveGroup(activeGroup.id);
-                  }
-                }}
-                className="w-full flex items-center justify-center gap-2 text-xs font-semibold text-dnd hover:text-white bg-dnd/10 hover:bg-dnd p-2 rounded-lg transition-colors cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sair do Grupo</span>
-              </button>
-            </div>
-          }
         />
       }
       extraOverlays={

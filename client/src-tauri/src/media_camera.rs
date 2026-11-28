@@ -255,16 +255,20 @@ fn resolve_camera_index(device_id: Option<&str>) -> CameraIndex {
 
     if let Ok(num) = id.parse::<u32>() {
         CameraIndex::Index(num)
+    } else if let Ok(cams) = nokhwa::query(ApiBackend::Auto) {
+        cams.first()
+            .map(|c| c.index().clone())
+            .unwrap_or(CameraIndex::Index(0))
     } else {
-        CameraIndex::String(id.to_string())
+        CameraIndex::Index(0)
     }
 }
 
 fn open_camera_with_fallback(index: CameraIndex) -> Result<Camera, String> {
     let target_fmt = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);
     let attempts = [
-        RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(target_fmt)),
         RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate),
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(target_fmt)),
         RequestedFormat::new::<RgbFormat>(RequestedFormatType::None),
     ];
 

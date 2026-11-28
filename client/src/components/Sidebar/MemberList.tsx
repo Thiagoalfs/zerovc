@@ -158,6 +158,20 @@ export const MemberList: React.FC<MemberListProps> = ({
       return !st || st === 'offline';
     });
 
+    const sortByName = (a: User, b: User) =>
+      (a.display_name || a.username || '').localeCompare(b.display_name || b.username || '', undefined, {
+        sensitivity: 'base',
+      });
+
+    if (isGroupVariant) {
+      return {
+        onlineMembers: [...online].sort(sortByName),
+        offlineMembers: [...offline].sort(sortByName),
+        hoistedGroups: [] as Array<{ role: typeof guildRoles[0]; members: User[] }>,
+        generalOnlineMembers: [] as User[],
+      };
+    }
+
     const sortedHoistedRoles = [...guildRoles]
       .filter((r) => r.name !== '@everyone' && Boolean(r.hoist))
       .sort((a, b) => a.position - b.position);
@@ -187,7 +201,7 @@ export const MemberList: React.FC<MemberListProps> = ({
       hoistedGroups: groups,
       generalOnlineMembers: generalOnline,
     };
-  }, [members, guildRoles, currentUser?.id, currentUser?.status]);
+  }, [isGroupVariant, members, guildRoles, currentUser?.id, currentUser?.status]);
 
   if (!isGroupVariant && !activeGuild) return null;
   if (isGroupVariant && !group) return null;
@@ -456,7 +470,7 @@ export const MemberList: React.FC<MemberListProps> = ({
 
         {/* Group Variant Header (Add Members) */}
         {isGroupVariant && (
-          <div className="flex items-center justify-between px-2 pb-2.5 mb-2 border-b border-white/5">
+          <div className="flex items-center justify-between px-2 pb-1 mb-2">
             <span className="text-xs font-bold uppercase tracking-wider text-gray-400">
               Membros ({members.length})
             </span>
@@ -489,8 +503,16 @@ export const MemberList: React.FC<MemberListProps> = ({
           </div>
         ))}
 
+        {/* Group Unified List (online alphabetically, then offline/invisible alphabetically, no dividers) */}
+        {isGroupVariant && (
+          <div className="space-y-0.5">
+            {onlineMembers.map(renderMember)}
+            {offlineMembers.map(renderMember)}
+          </div>
+        )}
+
         {/* General Online Section */}
-        {generalOnlineMembers.length > 0 && (
+        {!isGroupVariant && generalOnlineMembers.length > 0 && (
           <div className="mb-4">
             <h3 className="text-xs font-bold text-gray-400 uppercase tracking-wider px-2 mb-2 flex items-center justify-between">
               <span>DISPONÍVEL</span>
@@ -503,7 +525,7 @@ export const MemberList: React.FC<MemberListProps> = ({
         )}
 
         {/* Offline Section */}
-        {offlineMembers.length > 0 && (
+        {!isGroupVariant && offlineMembers.length > 0 && (
           <div>
             <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider px-2 mb-2 flex items-center justify-between">
               <span>INDISPONÍVEL</span>

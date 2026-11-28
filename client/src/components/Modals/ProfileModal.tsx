@@ -85,7 +85,8 @@ import {
 import { ModalButton } from '@/components/ui/modal-button';
 import { SettingsGroup, SettingsRow } from '../ui/settings-group';
 import { InlineAlert } from '../ui/inline-alert';
-import { isDesktop } from '../../lib/platform';
+import { isDesktop, isTauri } from '../../lib/platform';
+import { rustMediaAdapter } from '../../lib/rustMediaAdapter';
 import { AccountSubModals, AccountSubModalType } from './ProfileSettings/AccountSubModals';
 import { ImageCropModal } from './ImageCropModal';
 import { EditPencilOverlay } from '../Common/EditPencilOverlay';
@@ -477,13 +478,27 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose, ini
   const startCameraTest = async () => {
     try {
       setIsTestingCamera(true);
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: selectedVideoDevice ? { deviceId: { exact: selectedVideoDevice } } : true,
-      });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: selectedVideoDevice ? { deviceId: { exact: selectedVideoDevice } } : true,
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
+      }
       cameraStreamRef.current = stream;
       if (cameraVideoRef.current) {
         cameraVideoRef.current.srcObject = stream;
+        void cameraVideoRef.current.play().catch(() => {});
       }
+      // Refresh device labels once camera permission is granted
+      try {
+        const refreshed = await navigator.mediaDevices.enumerateDevices();
+        const videos = refreshed.filter((d) => d.kind === 'videoinput');
+        if (videos.some((v) => v.label)) {
+          setVideoDevices(videos);
+        }
+      } catch {}
     } catch (err) {
       console.error('Failed to start camera test:', err);
       setIsTestingCamera(false);
@@ -520,7 +535,37 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose, ini
 
       const inputs = devices.filter((d) => d.kind === 'audioinput');
       const outputs = devices.filter((d) => d.kind === 'audiooutput');
-      const videos = devices.filter((d) => d.kind === 'videoinput');
+      let videos = devices.filter((d) => d.kind === 'videoinput');
+
+      if (isTauri() && videos.some((v) => !v.label)) {
+        try {
+          const nativeDevices = await rustMediaAdapter.listDevices();
+          const nativeVideos = nativeDevices.filter((d) => d.kind === 'videoinput');
+          if (nativeVideos.length > 0) {
+            if (videos.length === 0) {
+              videos = nativeVideos.map((nv) => ({
+                deviceId: nv.deviceId,
+                groupId: '',
+                kind: 'videoinput',
+                label: nv.label,
+                toJSON: () => nv,
+              })) as MediaDeviceInfo[];
+            } else {
+              videos = videos.map((v, idx) =>
+                v.label || !nativeVideos[idx]?.label
+                  ? v
+                  : ({
+                      deviceId: v.deviceId,
+                      groupId: v.groupId,
+                      kind: v.kind,
+                      label: nativeVideos[idx].label,
+                      toJSON: () => v.toJSON(),
+                    } as MediaDeviceInfo)
+              );
+            }
+          }
+        } catch {}
+      }
 
       setAudioInputs(inputs);
       setAudioOutputs(outputs);

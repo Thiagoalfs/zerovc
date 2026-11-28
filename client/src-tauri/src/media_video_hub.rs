@@ -313,7 +313,27 @@ fn pack_i420_planes(
     out
 }
 
-fn parse_video_route(request: &str) -> Option<(&str, &str)> {
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn parse_video_route(request: &str) -> Option<(&str, String)> {
     let first_line = request.lines().next()?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?;
@@ -323,7 +343,8 @@ fn parse_video_route(request: &str) -> Option<(&str, &str)> {
     }
     let path = raw_path.split('?').next().unwrap_or(raw_path);
     let rest = path.strip_prefix("/video/")?;
-    let (tok, key) = rest.split_once('/')?;
+    let (tok, raw_key) = rest.split_once('/')?;
+    let key = percent_decode(raw_key);
     if tok.is_empty() || key.is_empty() {
         return None;
     }
@@ -380,7 +401,7 @@ async fn handle_client(
         return;
     }
 
-    let Some(channel) = get_or_create_channel(&channels, stream_key) else {
+    let Some(channel) = get_or_create_channel(&channels, &stream_key) else {
         return;
     };
 
