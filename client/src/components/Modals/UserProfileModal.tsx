@@ -22,6 +22,7 @@ import { useVoiceStore } from '../../stores/voiceStore';
 import { useDMStore } from '../../stores/dmStore';
 import { formatAssetUrl } from '../../lib/api';
 import { getUserActivity, useActivityElapsedTime, getActivityColorClass } from '../../utils/userActivity';
+import { getStatusColor } from '../../utils/userStatus';
 import { UserRolesSection } from './UserRolesSection';
 import { MODAL_CATEGORY_SUBTITLE_CLASS } from '@/constants/modalTypography';
 import { AvatarImage } from '../Common/AvatarImage';
@@ -137,24 +138,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   const isMe = currentUser?.id === user.id;
   const isBot = Boolean(user.is_bot);
-
-  const getStatusColor = (s?: string) => {
-    switch (s) {
-      case 'online': return 'bg-online';
-      case 'idle': return 'bg-idle';
-      case 'dnd': return 'bg-dnd';
-      default: return 'bg-offline';
-    }
-  };
-
-  const getStatusLabel = (s?: string) => {
-    switch (s) {
-      case 'online': return 'Disponível';
-      case 'idle': return 'Ausente';
-      case 'dnd': return 'Não Perturbe';
-      default: return 'Invisível / Offline';
-    }
-  };
 
   const joinDateStr = (() => {
     if (!user.created_at) return '';

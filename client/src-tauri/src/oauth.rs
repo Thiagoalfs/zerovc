@@ -1,5 +1,6 @@
 use crate::auth_vault::constant_time_eq;
-use crate::commands::{open_url_with_os, REMOTE_SERVER_URL};
+use crate::commands::open_url_with_os;
+use crate::config::REMOTE_SERVER_URL;
 use crate::AppState;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};

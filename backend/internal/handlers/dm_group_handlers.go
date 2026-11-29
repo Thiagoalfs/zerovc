@@ -315,7 +315,7 @@ func (h *DMGroupHandler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 
 	for _, m := range g.Members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_UPDATE",
+			Type: models.EventGroupUpdate,
 			Data: g,
 		})
 	}
@@ -471,7 +471,7 @@ func (h *DMGroupHandler) AddMembers(w http.ResponseWriter, r *http.Request) {
 
 	for _, m := range g.Members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_UPDATE",
+			Type: models.EventGroupUpdate,
 			Data: g,
 		})
 	}
@@ -542,7 +542,7 @@ func (h *DMGroupHandler) TransferOwnership(w http.ResponseWriter, r *http.Reques
 	// Broadcast updated group to all members
 	for _, m := range g.Members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_UPDATE",
+			Type: models.EventGroupUpdate,
 			Data: g,
 		})
 	}
@@ -631,7 +631,7 @@ func (h *DMGroupHandler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 
 	// Send GROUP_LEAVE event to target user who left / was removed
 	h.hub.SendToUser(targetUserID, models.WSEvent{
-		Type: "GROUP_LEAVE",
+		Type: models.EventGroupLeave,
 		Data: map[string]any{"group_id": groupID},
 	})
 
@@ -657,7 +657,7 @@ func (h *DMGroupHandler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, m := range g.Members {
 				h.hub.SendToUser(m.ID, models.WSEvent{
-					Type: "GROUP_UPDATE",
+					Type: models.EventGroupUpdate,
 					Data: g,
 				})
 			}
@@ -1021,7 +1021,7 @@ func (h *DMGroupHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 	members := h.getGroupMembers(r.Context(), groupID)
 	for _, m := range members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_MESSAGE_CREATE",
+			Type: models.EventGroupMessageCreate,
 			Data: msg,
 		})
 	}
@@ -1268,7 +1268,7 @@ func (h *DMGroupHandler) DeleteMessage(w http.ResponseWriter, r *http.Request) {
 
 	for _, m := range members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_MESSAGE_DELETE",
+			Type: models.EventGroupMessageDelete,
 			Data: deletePayload,
 		})
 	}
@@ -1382,7 +1382,7 @@ func (h *DMGroupHandler) UpdateMessage(w http.ResponseWriter, r *http.Request) {
 	members := h.getGroupMembers(r.Context(), groupID)
 	for _, m := range members {
 		h.hub.SendToUser(m.ID, models.WSEvent{
-			Type: "GROUP_MESSAGE_UPDATE",
+			Type: models.EventGroupMessageUpdate,
 			Data: msg,
 		})
 	}
@@ -1551,7 +1551,7 @@ func (h *DMGroupHandler) TogglePin(w http.ResponseWriter, r *http.Request) {
 		members := h.getGroupMembers(r.Context(), groupID)
 		for _, m := range members {
 			h.hub.SendToUser(m.ID, models.WSEvent{
-				Type: "GROUP_MESSAGE_UPDATE",
+				Type: models.EventGroupMessageUpdate,
 				Data: msg,
 			})
 		}

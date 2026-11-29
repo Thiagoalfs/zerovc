@@ -7,7 +7,9 @@ import { useAuthStore } from '../../stores/authStore';
 import { useCallStore } from '../../stores/callStore';
 import { api, formatAssetUrl } from '../../lib/api';
 import { copyToClipboard } from '../../utils/clipboard';
-import { DMRoom, Friendship, User } from '../../types';
+import { DMRoom, User } from '../../types';
+import { resolveFriendUser } from '../../utils/friends';
+import { getStatusColor } from '../../utils/userStatus';
 import { ContextMenu } from '../ContextMenu/ContextMenu';
 import { useContextMenu, ContextMenuItem } from '../ContextMenu/useContextMenu';
 import { setActiveChat } from '../../utils/activeChat';
@@ -257,15 +259,8 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
     openContextMenu(e, items, targetUser.display_name || `@${targetUser.username}`);
   };
 
-  const getFriendTarget = (f: Friendship): User | undefined => {
-    if (currentUser?.id && f.friend?.id === currentUser.id) {
-      return f.user;
-    }
-    return f.friend || f.user;
-  };
-
   const onlineFriends = friends.filter((f) => {
-    const friendUser = getFriendTarget(f);
+    const friendUser = resolveFriendUser(f, currentUser?.id);
     return friendUser?.status !== 'offline';
   });
 
@@ -526,7 +521,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
               )
             ) : (
               (activeTab === 'online' ? onlineFriends : friends).map((f) => {
-                const target = getFriendTarget(f);
+                const target = resolveFriendUser(f, currentUser?.id);
                 return (
                   <div
                     key={f.id}
@@ -542,15 +537,9 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
                           <span>{target?.display_name?.[0]?.toUpperCase() || target?.username?.[0]?.toUpperCase()}</span>
                         )}
                         <div
-                          className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-background-dark ${
-                            target?.status === 'online'
-                              ? 'bg-online'
-                              : target?.status === 'idle'
-                              ? 'bg-idle'
-                              : target?.status === 'dnd'
-                              ? 'bg-dnd'
-                              : 'bg-offline'
-                          }`}
+                          className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-background-dark ${getStatusColor(
+                            target?.status
+                          )}`}
                         />
                       </div>
 

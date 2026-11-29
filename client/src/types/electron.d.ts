@@ -42,11 +42,12 @@ export interface ElectronAPI {
   onTrayCheckUpdates?: (callback: () => void) => () => void;
   onUpdateProgress: (callback: (progress: UpdateProgress) => void) => () => void;
   onUpdateDownloaded: (callback: (info: UpdateInfo) => void) => () => void;
-  onRepoUpdateAvailable?: (callback: (info: any) => void) => () => void;
-  startProcessAudioCapture?: (options?: { sourceId?: string; mode?: 'include' | 'exclude' }) => Promise<{ success: boolean; error?: string }>;
-  stopProcessAudioCapture?: () => Promise<{ success: boolean; error?: string }>;
-  onProcessAudioChunk?: (callback: (chunk: Uint8Array) => void) => () => void;
-  onProcessAudioFallback?: (callback: (info: { reason: string }) => void) => () => void;
+  sendNativeNotification?: (payload: {
+    title: string;
+    body: string;
+    tag?: string;
+    icon?: string | null;
+  }) => Promise<void>;
   startNativeScreenShare?: (options: {
     url: string;
     token: string;
@@ -83,7 +84,6 @@ export interface ElectronAPI {
   restartToUpdate?: () => void;
   applyTitlebarUpdate?: () => Promise<{ action: 'restarting' | 'downloading' | 'reload' }>;
   setSplashColors?: (colors: { accent: string; bg: string }) => Promise<void>;
-  onSplashUpdate?: (callback: (data: { phase: string; percent?: number; version?: string; message?: string }) => void) => () => void;
 }
 
 declare global {

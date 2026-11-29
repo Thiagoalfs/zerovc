@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/zerovc/zerovc/backend/internal/cache"
+	"github.com/zerovc/zerovc/backend/internal/config"
 )
 
 type GameSearchResult struct {
@@ -44,16 +46,10 @@ type rawgSearchResponse struct {
 	} `json:"results"`
 }
 
-type cachedGameSearch struct {
-	results   []GameSearchResult
-	expiresAt time.Time
-}
-
 type GameHandler struct {
 	apiKey string
 	client *http.Client
-	cache  map[string]cachedGameSearch
-	mu     sync.RWMutex
+	cache  *cache.TTLCache[string, []GameSearchResult]
 }
 
 func NewGameHandler(apiKey string) *GameHandler {
@@ -62,7 +58,7 @@ func NewGameHandler(apiKey string) *GameHandler {
 		client: &http.Client{
 			Timeout: 6 * time.Second,
 		},
-		cache: make(map[string]cachedGameSearch),
+		cache: cache.NewTTLCache[string, []GameSearchResult](1000, 0),
 	}
 }
 
@@ -102,12 +98,8 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	normQuery := strings.ToLower(query)
 
 	// 1. Check in-memory cache
-	h.mu.RLock()
-	cached, found := h.cache[normQuery]
-	h.mu.RUnlock()
-
-	if found && time.Now().Before(cached.expiresAt) {
-		_ = json.NewEncoder(w).Encode(cached.results)
+	if cached, found := h.cache.Get(normQuery); found {
+		_ = json.NewEncoder(w).Encode(cached)
 		return
 	}
 
@@ -118,9 +110,10 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	steamMatches := make(map[string]string)
 	steamResults := make([]GameSearchResult, 0)
 
+	userAgent := fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL())
 	steamReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://steamcommunity.com/actions/SearchApps/"+url.PathEscape(query), nil)
 	if err == nil {
-		steamReq.Header.Set("User-Agent", "ZeroVC-App/1.0 (+https://zerovc.safiroko.xyz)")
+		steamReq.Header.Set("User-Agent", userAgent)
 		if sResp, sErr := h.client.Do(steamReq); sErr == nil {
 			defer sResp.Body.Close()
 			if sResp.StatusCode == http.StatusOK {
@@ -174,7 +167,7 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawgURL, nil)
 		if err == nil {
-			req.Header.Set("User-Agent", "ZeroVC-App/1.0 (+https://zerovc.safiroko.xyz)")
+			req.Header.Set("User-Agent", userAgent)
 			resp, err := h.client.Do(req)
 			if err == nil {
 				defer resp.Body.Close()
@@ -240,36 +233,7 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Save in cache (24 hours TTL, hard cap at 1000 items)
-	now := time.Now()
-	h.mu.Lock()
-	if _, exists := h.cache[normQuery]; !exists && len(h.cache) >= 1000 {
-		for k, v := range h.cache {
-			if now.After(v.expiresAt) {
-				delete(h.cache, k)
-			}
-		}
-		for len(h.cache) >= 1000 {
-			var oldestKey string
-			var oldestExp time.Time
-			first := true
-			for k, v := range h.cache {
-				if first || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
-					first = false
-				}
-			}
-			if first {
-				break
-			}
-			delete(h.cache, oldestKey)
-		}
-	}
-	h.cache[normQuery] = cachedGameSearch{
-		results:   results,
-		expiresAt: now.Add(24 * time.Hour),
-	}
-	h.mu.Unlock()
+	h.cache.Set(normQuery, results, 24*time.Hour)
 
 	_ = json.NewEncoder(w).Encode(results)
 }

@@ -53,6 +53,7 @@ import { User } from './types';
 import { Volume2, Mic, MicOff, PhoneOff } from 'lucide-react';
 import { initMobileBackHandler, pushBackHandler } from './lib/mobileBackHandler';
 import { initAudioRouting } from './lib/audioRouting';
+import { isIgnoredActivityName, resolveActivityIconOverride } from './utils/userActivity';
 import {
   playUserJoinCallSound,
   playUserLeaveCallSound,
@@ -897,7 +898,7 @@ export const App: React.FC = () => {
             if (!currentUser || currentUser.auto_detect_activity === false) return;
 
             // Clear legacy or stray OBS Studio activity if previously stored
-            if (currentUser.custom_activity?.name === 'OBS Studio' || currentUser.custom_activity?.name?.toLowerCase().includes('obs')) {
+            if (isIgnoredActivityName(currentUser.custom_activity?.name)) {
               useAuthStore.getState().setUser({ custom_activity: null });
               if (currentUser.id) {
                 useGuildStore.getState().updateMemberInGuild({ id: currentUser.id, custom_activity: null });
@@ -905,7 +906,7 @@ export const App: React.FC = () => {
               api.users.updateProfile({ custom_activity: null }).catch(() => {});
             }
 
-            if (currentAct && (currentAct.name === 'OBS Studio' || currentAct.name.toLowerCase().includes('obs'))) {
+            if (currentAct && isIgnoredActivityName(currentAct.name)) {
               currentAct = null;
             }
 
@@ -924,12 +925,9 @@ export const App: React.FC = () => {
                 })
                 .catch(() => {});
             } else if (currentAct && currentAct.name) {
-              let currentIconUrl = currentAct.icon_url;
-              if (currentAct.name.toLowerCase() === 'minecraft') {
-                if (!currentIconUrl || currentIconUrl.includes('java') || currentIconUrl.startsWith('data:image/x-icon') || currentIconUrl.includes('games/minecraft')) {
-                  currentIconUrl = '/assets/minecraft.webp';
-                  currentAct.icon_url = currentIconUrl;
-                }
+              const currentIconUrl = resolveActivityIconOverride(currentAct.name, currentAct.icon_url);
+              if (currentIconUrl !== currentAct.icon_url) {
+                currentAct.icon_url = currentIconUrl;
               }
               useRegisteredGamesStore.getState().addOrUpdateGame(currentAct.name, true, undefined, currentIconUrl);
               const isEnabled = useRegisteredGamesStore.getState().isGameEnabled(currentAct.name);
@@ -963,14 +961,11 @@ export const App: React.FC = () => {
           if (!currentUser || currentUser.auto_detect_activity === false) return;
 
           let resolvedActivity = detectedActivity;
-          if (detectedActivity && (detectedActivity.name === 'OBS Studio' || detectedActivity.name?.toLowerCase().includes('obs'))) {
+          if (detectedActivity && isIgnoredActivityName(detectedActivity.name)) {
             resolvedActivity = null;
           } else if (detectedActivity && detectedActivity.name) {
-            let iconUrl = detectedActivity.icon_url;
-            if (detectedActivity.name.toLowerCase() === 'minecraft') {
-              if (!iconUrl || iconUrl.includes('java') || iconUrl.startsWith('data:image/x-icon') || iconUrl.includes('games/minecraft')) {
-                iconUrl = '/assets/minecraft.webp';
-              }
+            let iconUrl = resolveActivityIconOverride(detectedActivity.name, detectedActivity.icon_url);
+            if (iconUrl !== detectedActivity.icon_url) {
               resolvedActivity = { ...detectedActivity, icon_url: iconUrl };
             } else if (!iconUrl) {
               try {

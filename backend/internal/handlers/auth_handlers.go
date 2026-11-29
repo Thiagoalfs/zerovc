@@ -13,14 +13,14 @@ import (
 	"net/mail"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
+	"github.com/zerovc/zerovc/backend/internal/cache"
+	"github.com/zerovc/zerovc/backend/internal/config"
 	"github.com/zerovc/zerovc/backend/internal/database"
 	"github.com/zerovc/zerovc/backend/internal/email"
 	"github.com/zerovc/zerovc/backend/internal/gateway"
@@ -29,49 +29,31 @@ import (
 	"github.com/zerovc/zerovc/backend/internal/ratelimit"
 )
 
-var validUsernameRegex = regexp.MustCompile(`^[a-z0-9_]+$`)
-
 type failed2FAAttempt struct {
 	count    int
 	lockedAt time.Time
 }
 
 type AuthHandler struct {
-	db            *database.DB
-	auth          *auth.Service
-	email         *email.Service
-	csrf          *middleware.CSRFService
-	hub           *gateway.Hub
-	twoFAMutex    sync.Mutex
-	twoFAAttempts map[uuid.UUID]*failed2FAAttempt
+	db               *database.DB
+	auth             *auth.Service
+	email            *email.Service
+	csrf             *middleware.CSRFService
+	hub              *gateway.Hub
+	twoFAAttempts    *cache.TTLCache[uuid.UUID, failed2FAAttempt]
+	desktopAuthCodes *cache.TTLCache[string, uuid.UUID]
 }
 
 func NewAuthHandler(db *database.DB, authService *auth.Service, emailService *email.Service, csrfService *middleware.CSRFService, hub *gateway.Hub) *AuthHandler {
-	handler := &AuthHandler{
-		db:            db,
-		auth:          authService,
-		email:         emailService,
-		csrf:          csrfService,
-		hub:           hub,
-		twoFAAttempts: make(map[uuid.UUID]*failed2FAAttempt),
+	return &AuthHandler{
+		db:               db,
+		auth:             authService,
+		email:            emailService,
+		csrf:             csrfService,
+		hub:              hub,
+		twoFAAttempts:    cache.NewTTLCache[uuid.UUID, failed2FAAttempt](10000, 15*time.Minute),
+		desktopAuthCodes: cache.NewTTLCache[string, uuid.UUID](1000, 5*time.Minute),
 	}
-
-	// Periodic cleanup of stale 2FA lockout entries every 15 minutes
-	go func() {
-		ticker := time.NewTicker(15 * time.Minute)
-		for range ticker.C {
-			handler.twoFAMutex.Lock()
-			now := time.Now()
-			for id, att := range handler.twoFAAttempts {
-				if now.Sub(att.lockedAt) > 30*time.Minute {
-					delete(handler.twoFAAttempts, id)
-				}
-			}
-			handler.twoFAMutex.Unlock()
-		}
-	}()
-
-	return handler
 }
 
 // ContextWithUserID injects a user ID into the context (helper function).
@@ -107,14 +89,7 @@ func (h *AuthHandler) GetTurnstileConfig(w http.ResponseWriter, r *http.Request)
 	secretKey := strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
 	siteKey := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
 
-	isConfigured := secretKey != "" &&
-		secretKey != "sua_turnstile_secret_key_aqui" &&
-		secretKey != "your_turnstile_secret_key_here" &&
-		!strings.HasPrefix(secretKey, "sua_") &&
-		!strings.HasPrefix(secretKey, "your_") &&
-		siteKey != "" &&
-		siteKey != "sua_turnstile_site_key_aqui" &&
-		!strings.HasPrefix(siteKey, "sua_")
+	isConfigured := config.IsTurnstileSecretConfigured(secretKey) && config.IsTurnstileSiteKeyConfigured(siteKey)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
@@ -158,7 +133,7 @@ func (h *AuthHandler) GetTurnstileWidget(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	if !isDesktop {
-		w.Header().Set("Content-Security-Policy", "frame-ancestors https://zerovc.safiroko.xyz http://localhost:5173 http://tauri.localhost https://tauri.localhost tauri://localhost;")
+		w.Header().Set("Content-Security-Policy", fmt.Sprintf("frame-ancestors %s http://localhost:5173 http://tauri.localhost https://tauri.localhost tauri://localhost;", config.AppURL()))
 	}
 
 	pageStyle := `html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; display: flex; justify-content: center; align-items: center; min-height: 68px; }`
@@ -257,23 +232,19 @@ func (h *AuthHandler) GetTurnstileWidget(w http.ResponseWriter, r *http.Request)
 </html>`, pageStyle, cardStart, string(siteKeyJSON), string(actionJSON), string(isDesktopJSON), string(callbackJSON))
 }
 
-func verifyTurnstileToken(token string, remoteIP string) bool {
+func verifyTurnstileToken(token string) bool {
 	secretKey := strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
 	siteKey := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
 
 	// Se nenhuma chave secreta foi configurada no ambiente (.env) ou está com o placeholder de exemplo,
 	// permite passar (modo de compatibilidade/desenvolvimento local).
-	if secretKey == "" ||
-		secretKey == "sua_turnstile_secret_key_aqui" ||
-		secretKey == "your_turnstile_secret_key_here" ||
-		strings.HasPrefix(secretKey, "sua_") ||
-		strings.HasPrefix(secretKey, "your_") {
+	if !config.IsTurnstileSecretConfigured(secretKey) {
 		return true
 	}
 
 	// Se a chave pública (site key) não foi configurada no servidor e o token veio em branco,
 	// significa que o widget não pôde ser renderizado para o usuário; libera o acesso sem bloquear.
-	if (siteKey == "" || siteKey == "sua_turnstile_site_key_aqui" || strings.HasPrefix(siteKey, "sua_")) && strings.TrimSpace(token) == "" {
+	if !config.IsTurnstileSiteKeyConfigured(siteKey) && strings.TrimSpace(token) == "" {
 		log.Printf("[Turnstile] TURNSTILE_SITE_KEY não configurada no servidor e token vazio; liberando autenticação.")
 		return true
 	}
@@ -358,7 +329,7 @@ func isSecureRequest(r *http.Request) bool {
 			return true
 		}
 	}
-	return os.Getenv("APP_ENV") == "production" || strings.HasPrefix(os.Getenv("APP_URL"), "https://")
+	return config.IsProduction() || strings.HasPrefix(os.Getenv("APP_URL"), "https://")
 }
 
 func setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
@@ -393,8 +364,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := getClientIP(r)
-	if !verifyTurnstileToken(req.TurnstileToken, clientIP) {
+	if !verifyTurnstileToken(req.TurnstileToken) {
 		http.Error(w, `{"error":"Falha na verificação de segurança (Turnstile). Por favor, tente novamente."}`, http.StatusBadRequest)
 		return
 	}
@@ -402,7 +372,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 
-	if len(req.Username) < 2 || len(req.Username) > 32 || !validUsernameRegex.MatchString(req.Username) {
+	if len(req.Username) < 2 || len(req.Username) > 32 || !config.UsernameRegex.MatchString(req.Username) {
 		http.Error(w, `{"error":"O nome de usuário (@) deve conter apenas letras minúsculas, números ou sublinhado (_) (2 a 32 caracteres), sem espaços, acentos, maiúsculas ou caracteres especiais"}`, http.StatusBadRequest)
 		return
 	}
@@ -755,40 +725,13 @@ func (h *AuthHandler) VerifyResetToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) recordFailed2FAAttempt(userID uuid.UUID) int {
-	h.twoFAMutex.Lock()
-	defer h.twoFAMutex.Unlock()
-
 	now := time.Now()
-	att, ok := h.twoFAAttempts[userID]
-	if !ok {
-		if len(h.twoFAAttempts) >= 10000 {
-			for id, a := range h.twoFAAttempts {
-				if now.Sub(a.lockedAt) > 30*time.Minute {
-					delete(h.twoFAAttempts, id)
-				}
-			}
-			for len(h.twoFAAttempts) >= 10000 {
-				var oldestID uuid.UUID
-				var oldestTime time.Time
-				first := true
-				for id, a := range h.twoFAAttempts {
-					if first || a.lockedAt.Before(oldestTime) {
-						oldestID = id
-						oldestTime = a.lockedAt
-						first = false
-					}
-				}
-				if first {
-					break
-				}
-				delete(h.twoFAAttempts, oldestID)
-			}
+	att := h.twoFAAttempts.Update(userID, 30*time.Minute, func(cur failed2FAAttempt, exists bool) failed2FAAttempt {
+		if !exists {
+			return failed2FAAttempt{count: 1, lockedAt: now}
 		}
-		att = &failed2FAAttempt{count: 0, lockedAt: now}
-		h.twoFAAttempts[userID] = att
-	}
-	att.count++
-	att.lockedAt = now
+		return failed2FAAttempt{count: cur.count + 1, lockedAt: now}
+	})
 	return att.count
 }
 
@@ -897,7 +840,6 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	cleanCode := strings.TrimSpace(req.Code)
-	clientIP := getClientIP(r)
 
 	challengeToken := strings.TrimSpace(req.TwoFAChallenge)
 	if challengeToken == "" {
@@ -912,7 +854,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Always verify Turnstile before touching DB/password unless a valid signed 2FA challenge from step 1 is presented
-	if !validChallenge && !verifyTurnstileToken(req.TurnstileToken, clientIP) {
+	if !validChallenge && !verifyTurnstileToken(req.TurnstileToken) {
 		http.Error(w, `{"error":"Falha na verificação de segurança (Turnstile). Por favor, tente novamente."}`, http.StatusBadRequest)
 		return
 	}
@@ -975,20 +917,16 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Check if user is currently locked out from 2FA
-		h.twoFAMutex.Lock()
-		attempt, exists := h.twoFAAttempts[user.ID]
-		if exists && attempt.count >= 5 {
-			lockoutDuration := 15 * time.Minute
+		if attempt, exists := h.twoFAAttempts.Get(user.ID); exists && attempt.count >= 5 {
+			const lockoutDuration = 15 * time.Minute
 			elapsed := time.Since(attempt.lockedAt)
 			if elapsed < lockoutDuration {
 				remainingMins := int((lockoutDuration - elapsed).Minutes()) + 1
-				h.twoFAMutex.Unlock()
 				http.Error(w, fmt.Sprintf(`{"error":"Muitas tentativas incorretas de 2FA. Conta temporariamente bloqueada. Tente novamente em %d minutos."}`, remainingMins), http.StatusTooManyRequests)
 				return
 			}
-			delete(h.twoFAAttempts, user.ID)
+			h.twoFAAttempts.Delete(user.ID)
 		}
-		h.twoFAMutex.Unlock()
 
 		if twoFAErr := verifyUser2FA(r.Context(), h.db, user.ID, cleanCode); twoFAErr != nil {
 			count := h.recordFailed2FAAttempt(user.ID)
@@ -1002,9 +940,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Successful 2FA verification: reset attempt counter
-		h.twoFAMutex.Lock()
-		delete(h.twoFAAttempts, user.ID)
-		h.twoFAMutex.Unlock()
+		h.twoFAAttempts.Delete(user.ID)
 	}
 
 	http.SetCookie(w, &http.Cookie{
@@ -1126,16 +1062,6 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
-type desktopAuthEntry struct {
-	userID    uuid.UUID
-	expiresAt time.Time
-}
-
-var (
-	desktopAuthMu    sync.Mutex
-	desktopAuthCodes = make(map[string]desktopAuthEntry)
-)
-
 // CreateDesktopAuthCode issues a short-lived, single-use code for handing off an
 // authenticated browser session to the desktop client via zerovc://auth?code=...
 func (h *AuthHandler) CreateDesktopAuthCode(w http.ResponseWriter, r *http.Request) {
@@ -1152,34 +1078,7 @@ func (h *AuthHandler) CreateDesktopAuthCode(w http.ResponseWriter, r *http.Reque
 	}
 	code := hex.EncodeToString(raw)
 
-	now := time.Now()
-	desktopAuthMu.Lock()
-	for k, v := range desktopAuthCodes {
-		if now.After(v.expiresAt) {
-			delete(desktopAuthCodes, k)
-		}
-	}
-	for len(desktopAuthCodes) >= 1000 {
-		var oldestKey string
-		var oldestExp time.Time
-		first := true
-		for k, v := range desktopAuthCodes {
-			if first || v.expiresAt.Before(oldestExp) {
-				oldestKey = k
-				oldestExp = v.expiresAt
-				first = false
-			}
-		}
-		if first {
-			break
-		}
-		delete(desktopAuthCodes, oldestKey)
-	}
-	desktopAuthCodes[code] = desktopAuthEntry{
-		userID:    userID,
-		expiresAt: now.Add(2 * time.Minute),
-	}
-	desktopAuthMu.Unlock()
+	h.desktopAuthCodes.Set(code, userID, 2*time.Minute)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
@@ -1199,16 +1098,8 @@ func (h *AuthHandler) ExchangeDesktopAuthCode(w http.ResponseWriter, r *http.Req
 	}
 
 	code := strings.TrimSpace(req.Code)
-	now := time.Now()
-
-	desktopAuthMu.Lock()
-	entry, exists := desktopAuthCodes[code]
-	if exists {
-		delete(desktopAuthCodes, code)
-	}
-	desktopAuthMu.Unlock()
-
-	if !exists || now.After(entry.expiresAt) {
+	entryUserID, exists := h.desktopAuthCodes.Take(code)
+	if !exists {
 		http.Error(w, `{"error":"código expirado ou inválido. Tente entrar novamente."}`, http.StatusUnauthorized)
 		return
 	}
@@ -1226,7 +1117,7 @@ func (h *AuthHandler) ExchangeDesktopAuthCode(w http.ResponseWriter, r *http.Req
 		FROM users
 		WHERE id = $1
 	`
-	err := h.db.Pool.QueryRow(r.Context(), query, entry.userID).Scan(
+	err := h.db.Pool.QueryRow(r.Context(), query, entryUserID).Scan(
 		&user.ID, &user.Username, &user.Email, &user.PhoneNumber, &user.DisplayName, &user.AvatarURL, &user.BannerURL, &user.Bio, &user.Status, &user.CustomStatus,
 		&user.TwoFactorSecret, &user.EmailVerified,
 		&user.CustomActivity, &user.ShowActivityStatus, &user.AutoDetectActivity,

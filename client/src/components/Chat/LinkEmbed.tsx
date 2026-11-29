@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { ExternalLink, Globe, Play } from 'lucide-react';
 import { LinkMetadata } from '../../types';
-import { api } from '../../lib/api';
+import {
+  fetchLinkMetadataCached,
+  getCachedLinkMetadata,
+  hasCachedLinkMetadata,
+} from '../../lib/linkMetadataCache';
 
 interface LinkEmbedProps {
   url: string;
@@ -9,18 +13,14 @@ interface LinkEmbedProps {
   className?: string;
 }
 
-// Global in-memory cache to prevent re-fetching the same link multiple times in chat
-const metadataCache = new Map<string, LinkMetadata | null>();
-const pendingRequests = new Map<string, Promise<LinkMetadata | null>>();
-
 export const LinkEmbed: React.FC<LinkEmbedProps> = ({ url, onPreviewImage, className = '' }) => {
-  const [metadata, setMetadata] = useState<LinkMetadata | null>(() => metadataCache.get(url) || null);
-  const [loading, setLoading] = useState<boolean>(() => !metadataCache.has(url));
+  const [metadata, setMetadata] = useState<LinkMetadata | null>(() => getCachedLinkMetadata(url));
+  const [loading, setLoading] = useState<boolean>(() => !hasCachedLinkMetadata(url));
   const [isVideoPlaying, setIsVideoPlaying] = useState(false);
 
   useEffect(() => {
-    if (metadataCache.has(url)) {
-      setMetadata(metadataCache.get(url) || null);
+    if (hasCachedLinkMetadata(url)) {
+      setMetadata(getCachedLinkMetadata(url));
       setLoading(false);
       return;
     }
@@ -28,17 +28,7 @@ export const LinkEmbed: React.FC<LinkEmbedProps> = ({ url, onPreviewImage, class
     let isMounted = true;
     setLoading(true);
 
-    let fetchPromise = pendingRequests.get(url);
-    if (!fetchPromise) {
-      fetchPromise = api.linkPreview.getMetadata(url).then((res) => {
-        metadataCache.set(url, res);
-        pendingRequests.delete(url);
-        return res;
-      });
-      pendingRequests.set(url, fetchPromise);
-    }
-
-    fetchPromise
+    fetchLinkMetadataCached(url)
       .then((data) => {
         if (isMounted) {
           setMetadata(data);
@@ -47,7 +37,6 @@ export const LinkEmbed: React.FC<LinkEmbedProps> = ({ url, onPreviewImage, class
       })
       .catch(() => {
         if (isMounted) {
-          metadataCache.set(url, null);
           setMetadata(null);
           setLoading(false);
         }

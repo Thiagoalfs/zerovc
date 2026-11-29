@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
+	"github.com/zerovc/zerovc/backend/internal/config"
 )
 
 type UploadHandler struct {
@@ -249,5 +250,5 @@ func getPublicBaseURL(r *http.Request) string {
 	if r != nil && (r.Host == "localhost" || strings.HasPrefix(r.Host, "localhost:") || r.Host == "127.0.0.1" || strings.HasPrefix(r.Host, "127.0.0.1:")) {
 		return fmt.Sprintf("http://%s", r.Host)
 	}
-	return "https://zerovc.safiroko.xyz"
+	return config.AppURL()
 }

@@ -1,8 +1,9 @@
 package middleware
 
 import (
-	"os"
 	"strings"
+
+	"github.com/zerovc/zerovc/backend/internal/config"
 )
 
 // IsAllowedOrigin validates HTTP/WebSocket Origin headers across CORS, Gateway, and Logout.
@@ -13,20 +14,14 @@ func IsAllowedOrigin(origin string) bool {
 	}
 
 	switch origin {
-	case "https://zerovc.safiroko.xyz",
+	case config.DefaultAppURL,
 		"http://tauri.localhost",
 		"https://tauri.localhost",
 		"tauri://localhost":
 		return true
 	case "http://localhost:5173":
-		return strings.TrimSpace(os.Getenv("APP_ENV")) != "production"
+		return !config.IsProduction()
 	}
 
-	if appURL := strings.TrimRight(strings.TrimSpace(os.Getenv("APP_URL")), "/"); appURL != "" {
-		if origin == appURL {
-			return true
-		}
-	}
-
-	return false
+	return origin == config.AppURL()
 }

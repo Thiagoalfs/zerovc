@@ -10,7 +10,8 @@ import { livekit } from '../../lib/livekit';
 import { ContextMenu, useContextMenu, ContextMenuItem } from '../ContextMenu';
 import { UserAvatar } from '../Common/UserAvatar';
 import { VoiceConnectionPopout } from '../Voice/VoiceConnectionPopout';
-import { useActivityElapsedTime, getActivityColorClass } from '../../utils/userActivity';
+import { useActivityElapsedTime, getActivityColorClass, isIgnoredActivityName } from '../../utils/userActivity';
+import { getStatusColor, getStatusLabel } from '../../utils/userStatus';
 import { getFormattedUsername, useStreamerModeStore } from '../../stores/streamerModeStore';
 import { findBestSourceForGameFamily } from '../../utils/gameFamilyManager';
 import { useSettingsStore } from '../../stores/settingsStore';
@@ -204,8 +205,7 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
   const isGameActive = Boolean(
     user?.status !== 'offline' &&
     user?.custom_activity &&
-    user.custom_activity.name !== 'OBS Studio' &&
-    !user.custom_activity.name.toLowerCase().includes('obs') &&
+    !isIgnoredActivityName(user.custom_activity.name) &&
     user?.show_activity_status !== false &&
     user.custom_activity.type === 'playing' &&
     user.custom_activity.name
@@ -223,24 +223,6 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
   }, [user?.custom_activity]);
 
   const elapsedGameTime = useActivityElapsedTime(userActivityObj, user?.id);
-
-  const getStatusColor = (status?: string) => {
-    switch (status) {
-      case 'online': return 'bg-online';
-      case 'idle': return 'bg-idle';
-      case 'dnd': return 'bg-dnd';
-      default: return 'bg-offline';
-    }
-  };
-
-  const getStatusLabel = (status?: string) => {
-    switch (status) {
-      case 'online': return 'Disponível';
-      case 'idle': return 'Ausente';
-      case 'dnd': return 'Não Perturbe';
-      default: return 'Invisível';
-    }
-  };
 
   const handleSetStatus = async (newStatus: 'online' | 'idle' | 'dnd' | 'offline') => {
     try {
@@ -733,7 +715,7 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
                 </span>
               </div>
               <span className="text-[11px] md:text-[12px] text-gray-400 truncate leading-tight mt-0.5 block min-w-0 w-full">
-                {user?.status !== 'offline' && user?.custom_activity && user.custom_activity.name !== 'OBS Studio' && !user.custom_activity.name.toLowerCase().includes('obs') && user?.show_activity_status !== false && !isGameActive ? (
+                {user?.status !== 'offline' && user?.custom_activity && !isIgnoredActivityName(user.custom_activity.name) && user?.show_activity_status !== false && !isGameActive ? (
                   <span className={`font-medium flex items-center gap-1 truncate ${getActivityColorClass({ type: user.custom_activity.type })}`}>
                     <span className="truncate">
                       {user.custom_activity.type === 'playing' ? 'Jogando ' :

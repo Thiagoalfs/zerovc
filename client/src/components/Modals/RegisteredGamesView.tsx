@@ -10,6 +10,7 @@ import { AppInput } from '@/components/ui/app-input';
 import { api, formatAssetUrl } from '../../lib/api';
 import { getDesktopAPI } from '../../lib/desktopBridge';
 import { GameSearchResult } from '../../types';
+import { isIgnoredActivityName, resolveActivityIconOverride } from '../../utils/userActivity';
 import {
   MODAL_TOGGLE_HEADER_CLASS,
   MODAL_SECTION_HEADER_CLASS,
@@ -101,11 +102,9 @@ export const RegisteredGamesView: React.FC = () => {
   }, [isAddingGame]);
 
   const activeActivity = user?.custom_activity;
-  const isMinecraft = (name?: string) => (name || '').toLowerCase() === 'minecraft';
-  const isObs = (name?: string) => (name || '').toLowerCase().includes('obs');
-  const validGames = games.filter((g) => !isObs(g.name));
+  const validGames = games.filter((g) => !isIgnoredActivityName(g.name));
 
-  const currentRunningGame = isObs(activeActivity?.name) ? null : (validGames.find(
+  const currentRunningGame = isIgnoredActivityName(activeActivity?.name) ? null : (validGames.find(
     (g) => g.name.toLowerCase() === activeActivity?.name?.toLowerCase()
   ) || (activeActivity?.name ? {
     id: 'current-live-game',
@@ -113,9 +112,7 @@ export const RegisteredGamesView: React.FC = () => {
     lastPlayed: Date.now(),
     enabled: true,
     isVerified: true,
-    icon_url: isMinecraft(activeActivity.name)
-      ? (activeActivity.icon_url && !activeActivity.icon_url.includes('java') && !activeActivity.icon_url.startsWith('data:image/x-icon') && !activeActivity.icon_url.includes('games/minecraft') ? activeActivity.icon_url : '/assets/minecraft.webp')
-      : activeActivity.icon_url,
+    icon_url: resolveActivityIconOverride(activeActivity.name, activeActivity.icon_url),
   } : null));
 
   const handleToggleGame = async (game: RegisteredGame) => {
@@ -138,9 +135,7 @@ export const RegisteredGamesView: React.FC = () => {
       }
     } else if (willBeEnabled && !activeActivity) {
       // If no game is active and user enabled this, set as current activity
-      const finalIcon = isMinecraft(game.name)
-        ? (game.icon_url && !game.icon_url.includes('java') && !game.icon_url.startsWith('data:image/x-icon') && !game.icon_url.includes('games/minecraft') ? game.icon_url : '/assets/minecraft.webp')
-        : game.icon_url;
+      const finalIcon = resolveActivityIconOverride(game.name, game.icon_url);
       const newActivity = {
         name: game.name,
         type: 'playing' as const,
@@ -161,9 +156,8 @@ export const RegisteredGamesView: React.FC = () => {
   };
 
   const handleSelectRawgGame = async (game: GameSearchResult) => {
-    const iconUrl = isMinecraft(game.name)
-      ? '/assets/minecraft.webp'
-      : (game.icon_url || game.background_image || '');
+    const iconUrl =
+      resolveActivityIconOverride(game.name) || game.icon_url || game.background_image || '';
     addOrUpdateGame(game.name, true, undefined, iconUrl);
     setCustomGameName('');
     setRawgResults([]);
@@ -195,13 +189,13 @@ export const RegisteredGamesView: React.FC = () => {
 
     // Check if the top rawg match matches the exact name
     const topMatch = rawgResults[0];
-    const iconUrl = isMinecraft(name)
-      ? '/assets/minecraft.webp'
-      : (topMatch && topMatch.name.toLowerCase() === name.toLowerCase()
+    const rawgFallback =
+      topMatch && topMatch.name.toLowerCase() === name.toLowerCase()
         ? topMatch.icon_url || topMatch.background_image
-        : undefined);
+        : undefined;
+    const iconUrl = resolveActivityIconOverride(name) || rawgFallback;
 
-    addOrUpdateGame(name, !!iconUrl || isMinecraft(name), undefined, iconUrl);
+    addOrUpdateGame(name, !!iconUrl, undefined, iconUrl);
     setCustomGameName('');
     setRawgResults([]);
     setIsAddingGame(false);
@@ -262,23 +256,23 @@ export const RegisteredGamesView: React.FC = () => {
         {currentRunningGame ? (
           <div className={`${MODAL_ITEM_ROW_PADDING_CLASS} flex items-center justify-between gap-4`}>
             <div className="flex items-center gap-3 min-w-0">
-              {currentRunningGame.icon_url || isMinecraft(currentRunningGame.name) ? (
-                <img
-                  src={formatAssetUrl(
-                    isMinecraft(currentRunningGame.name)
-                      ? (currentRunningGame.icon_url && !currentRunningGame.icon_url.includes('java') && !currentRunningGame.icon_url.startsWith('data:image/x-icon') && !currentRunningGame.icon_url.includes('games/minecraft')
-                        ? currentRunningGame.icon_url
-                        : '/assets/minecraft.webp')
-                      : currentRunningGame.icon_url
-                  )}
-                  alt=""
-                  className="w-9 h-9 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
-                />
-              ) : (
-                <div className="w-9 h-9 rounded-xl bg-white/5 text-brand-400 flex items-center justify-center shrink-0">
-                  <Gamepad2 className="w-5 h-5" />
-                </div>
-              )}
+              {(() => {
+                const runningIcon = resolveActivityIconOverride(
+                  currentRunningGame.name,
+                  currentRunningGame.icon_url
+                );
+                return runningIcon ? (
+                  <img
+                    src={formatAssetUrl(runningIcon)}
+                    alt=""
+                    className="w-9 h-9 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
+                  />
+                ) : (
+                  <div className="w-9 h-9 rounded-xl bg-white/5 text-brand-400 flex items-center justify-center shrink-0">
+                    <Gamepad2 className="w-5 h-5" />
+                  </div>
+                );
+              })()}
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span id="current-running-game-label" className={`${MODAL_TOGGLE_HEADER_CLASS} truncate`}>{currentRunningGame.name}</span>
@@ -411,21 +405,23 @@ export const RegisteredGamesView: React.FC = () => {
                       className="group/item flex items-center justify-between p-2 bg-background-darkest hover:bg-brand-500/15 border border-white/5 hover:border-brand-500/40 rounded-xl transition-all cursor-pointer"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        {rawgGame.icon_url || rawgGame.background_image || isMinecraft(rawgGame.name) ? (
-                          <img
-                            src={formatAssetUrl(
-                              isMinecraft(rawgGame.name)
-                                ? '/assets/minecraft.webp'
-                                : (rawgGame.icon_url || rawgGame.background_image)
-                            )}
-                            alt=""
-                            className="w-11 h-11 rounded-lg object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
-                          />
-                        ) : (
-                          <div className="w-11 h-11 rounded-lg bg-white/5 text-gray-400 flex items-center justify-center shrink-0">
-                            <Gamepad2 className="w-5 h-5" />
-                          </div>
-                        )}
+                        {(() => {
+                          const rawgIcon =
+                            resolveActivityIconOverride(rawgGame.name) ||
+                            rawgGame.icon_url ||
+                            rawgGame.background_image;
+                          return rawgIcon ? (
+                            <img
+                              src={formatAssetUrl(rawgIcon)}
+                              alt=""
+                              className="w-11 h-11 rounded-lg object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
+                            />
+                          ) : (
+                            <div className="w-11 h-11 rounded-lg bg-white/5 text-gray-400 flex items-center justify-center shrink-0">
+                              <Gamepad2 className="w-5 h-5" />
+                            </div>
+                          );
+                        })()}
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <span className={`${MODAL_TOGGLE_HEADER_CLASS} group-hover/item:text-brand-300 truncate transition-colors`}>
@@ -509,23 +505,20 @@ export const RegisteredGamesView: React.FC = () => {
               className={`group ${MODAL_ITEM_ROW_PADDING_CLASS} flex items-center justify-between gap-3 hover:bg-white/[0.02] px-2 rounded-xl transition-colors`}
             >
               <div className="flex items-center gap-3 min-w-0 flex-1">
-                {game.icon_url || isMinecraft(game.name) ? (
-                  <img
-                    src={formatAssetUrl(
-                      isMinecraft(game.name)
-                        ? (game.icon_url && !game.icon_url.includes('java') && !game.icon_url.startsWith('data:image/x-icon') && !game.icon_url.includes('games/minecraft')
-                          ? game.icon_url
-                          : '/assets/minecraft.webp')
-                        : game.icon_url
-                    )}
-                    alt=""
-                    className="w-8 h-8 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0"
-                  />
-                ) : (
-                  <div className="w-8 h-8 rounded-xl bg-white/5 text-gray-400 flex items-center justify-center shrink-0">
-                    <Gamepad2 className="w-4 h-4" />
-                  </div>
-                )}
+                {(() => {
+                  const gameIcon = resolveActivityIconOverride(game.name, game.icon_url);
+                  return gameIcon ? (
+                    <img
+                      src={formatAssetUrl(gameIcon)}
+                      alt=""
+                      className="w-8 h-8 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-8 h-8 rounded-xl bg-white/5 text-gray-400 flex items-center justify-center shrink-0">
+                      <Gamepad2 className="w-4 h-4" />
+                    </div>
+                  );
+                })()}
 
                 {editingGameId === game.id ? (
                   <div className="flex items-center gap-2 flex-1 max-w-xs">

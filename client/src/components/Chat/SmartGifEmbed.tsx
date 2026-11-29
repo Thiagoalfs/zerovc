@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { ExternalLink, Film, Loader2 } from 'lucide-react';
 import { LinkMetadata } from '../../types';
-import { api } from '../../lib/api';
+import {
+  fetchLinkMetadataCached,
+  getCachedLinkMetadata,
+  hasCachedLinkMetadata,
+} from '../../lib/linkMetadataCache';
 import { GifEmbed } from './GifEmbed';
 import { LinkEmbed } from './LinkEmbed';
 
@@ -12,23 +16,19 @@ interface SmartGifEmbedProps {
   className?: string;
 }
 
-// In-memory cache for fast reuse and deduplication across chat messages
-const gifMetadataCache = new Map<string, LinkMetadata | null>();
-const pendingGifRequests = new Map<string, Promise<LinkMetadata | null>>();
-
 export const SmartGifEmbed: React.FC<SmartGifEmbedProps> = ({
   url,
   onPreviewImage,
   onImageLoad,
   className = '',
 }) => {
-  const [metadata, setMetadata] = useState<LinkMetadata | null>(() => gifMetadataCache.get(url) || null);
-  const [loading, setLoading] = useState<boolean>(() => !gifMetadataCache.has(url));
+  const [metadata, setMetadata] = useState<LinkMetadata | null>(() => getCachedLinkMetadata(url));
+  const [loading, setLoading] = useState<boolean>(() => !hasCachedLinkMetadata(url));
   const [hasError, setHasError] = useState<boolean>(false);
 
   useEffect(() => {
-    if (gifMetadataCache.has(url)) {
-      setMetadata(gifMetadataCache.get(url) || null);
+    if (hasCachedLinkMetadata(url)) {
+      setMetadata(getCachedLinkMetadata(url));
       setLoading(false);
       return;
     }
@@ -37,24 +37,7 @@ export const SmartGifEmbed: React.FC<SmartGifEmbedProps> = ({
     setLoading(true);
     setHasError(false);
 
-    let fetchPromise = pendingGifRequests.get(url);
-    if (!fetchPromise) {
-      fetchPromise = api.linkPreview
-        .getMetadata(url)
-        .then((res) => {
-          gifMetadataCache.set(url, res);
-          pendingGifRequests.delete(url);
-          return res;
-        })
-        .catch((err) => {
-          gifMetadataCache.set(url, null);
-          pendingGifRequests.delete(url);
-          throw err;
-        });
-      pendingGifRequests.set(url, fetchPromise);
-    }
-
-    fetchPromise
+    fetchLinkMetadataCached(url)
       .then((data) => {
         if (isMounted) {
           setMetadata(data);

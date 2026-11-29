@@ -20,6 +20,7 @@ import (
 	"github.com/go-chi/httprate"
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
+	"github.com/zerovc/zerovc/backend/internal/config"
 	"github.com/zerovc/zerovc/backend/internal/database"
 	"github.com/zerovc/zerovc/backend/internal/email"
 	"github.com/zerovc/zerovc/backend/internal/gateway"
@@ -245,7 +246,7 @@ func main() {
 	// 4. Initialize Services & Handlers
 	resendAPIKey := getEnv("RESEND_API_KEY", "")
 	resendFromEmail := getEnv("RESEND_FROM_EMAIL", "ZeroVC <noreply@safiroko.xyz>")
-	appURL := getEnv("APP_URL", "https://zerovc.safiroko.xyz")
+	appURL := config.AppURL()
 	emailService := email.NewService(resendAPIKey, resendFromEmail, appURL)
 
 	authHandler := handlers.NewAuthHandler(db, authService, emailService, csrfService, hub)
@@ -762,12 +763,12 @@ func main() {
 				if err := db.Pool.QueryRow(r.Context(), q, code).Scan(&guildName, &guildIcon, &memberCount); err == nil {
 					inviteTitle := fmt.Sprintf("Você foi convidado para participar do servidor %s no ZeroVC!", guildName)
 					inviteDesc := fmt.Sprintf("Junte-se a %d membros no servidor %s. Converse por voz, vídeo e texto com latência zero.", memberCount, guildName)
-					inviteImg := "https://zerovc.safiroko.xyz/icon.png"
+					inviteImg := appURL + "/icon.png"
 					if guildIcon != nil && *guildIcon != "" {
 						if strings.HasPrefix(*guildIcon, "http") {
 							inviteImg = *guildIcon
 						} else {
-							inviteImg = fmt.Sprintf("https://zerovc.safiroko.xyz%s", *guildIcon)
+							inviteImg = fmt.Sprintf("%s%s", appURL, *guildIcon)
 						}
 					}
 
@@ -775,7 +776,7 @@ func main() {
 					htmlStr = strings.ReplaceAll(htmlStr, "<title>ZeroVC | Voz, Vídeo e Mensagens em Tempo Real</title>", fmt.Sprintf("<title>%s | Convite ZeroVC</title>", html.EscapeString(guildName)))
 					htmlStr = strings.ReplaceAll(htmlStr, `content="ZeroVC | Voz, Vídeo e Mensagens em Tempo Real"`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteTitle)))
 					htmlStr = strings.ReplaceAll(htmlStr, `content="Comunicação por voz, vídeo e texto ultrarrápida, moderna e sem limites para suas comunidades e amigos."`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteDesc)))
-					htmlStr = strings.ReplaceAll(htmlStr, `content="https://zerovc.safiroko.xyz/icon.png"`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteImg)))
+					htmlStr = strings.ReplaceAll(htmlStr, fmt.Sprintf(`content="%s/icon.png"`, config.DefaultAppURL), fmt.Sprintf(`content="%s"`, html.EscapeString(inviteImg)))
 				}
 			} else if trimmedPath == "download" {
 				downloadTitle := "Baixar o ZeroVC para Windows | Cliente Desktop Oficial"

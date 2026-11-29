@@ -16,6 +16,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 use zeroize::Zeroize;
 
+use crate::config::E2EE_RATCHET_SALT;
 use crate::media_audio_in::{
     list_input_devices, AudioInputConfig, AudioInputController, TARGET_SAMPLE_RATE,
 };
@@ -23,8 +24,6 @@ use crate::media_audio_out::{list_output_devices, AudioDeviceInfo, AudioOutputMi
 use crate::media_camera::{list_video_devices, CameraController};
 use crate::media_video_hub::VideoFrameHub;
 use crate::screenshare::{send_e2ee_key as ss_send_e2ee_key, send_ratchet_e2ee_key as ss_send_ratchet, ScreenShareState};
-
-pub const E2EE_RATCHET_SALT: &[u8] = b"LK_RATCHET_SALT_V1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

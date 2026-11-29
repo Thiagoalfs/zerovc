@@ -1,5 +1,5 @@
 import { formatAssetUrl } from './api';
-import { isTauri } from './platform';
+import { desktopBridge, isTauri } from './platform';
 import { useAuthStore } from '../stores/authStore';
 import { useStreamerModeStore } from '../stores/streamerModeStore';
 
@@ -64,15 +64,13 @@ export const sendNativeNotification = ({ title, body, icon, tag, onClick }: Noti
 
   if (tauri) {
     // shortcut: tauri-plugin-notification v2 on desktop has no onClick callback; add if plugin adds action handlers on desktop.
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) =>
-        invoke('send_native_notification', {
-          title,
-          body,
-          tag: tag || 'zerovc-notification',
-          icon: icon && !icon.startsWith('http') && !icon.startsWith('data:') ? icon : null,
-        })
-      )
+    void desktopBridge
+      .sendNativeNotification({
+        title,
+        body,
+        tag: tag || 'zerovc-notification',
+        icon: icon && !icon.startsWith('http') && !icon.startsWith('data:') ? icon : null,
+      })
       .catch((err) => {
         console.warn('[Notification] Failed to display native notification:', err);
       });

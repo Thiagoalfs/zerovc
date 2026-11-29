@@ -7,12 +7,10 @@ import {
   Participant,
   DisconnectReason,
   E2EEOptions,
-  LocalVideoTrack,
   LocalAudioTrack,
   RemoteTrackPublication,
   VideoQuality,
 } from 'livekit-client';
-import { processAudioBridge } from './processAudioBridge';
 import {
   audioProcessor,
   AudioProcessorManager,
@@ -1146,7 +1144,6 @@ class LiveKitManager {
           if (this.room) {
             await this.room.localParticipant.setScreenShareEnabled(false);
           }
-          await processAudioBridge.stopCapture();
 
           this.nativePreviewInfo = null;
           this.nativeScreenShareUnsubscribe?.();
@@ -1205,177 +1202,74 @@ class LiveKitManager {
         return false;
       }
 
-      if (resolvedSourceId && resolvedSourceId !== 'screen:wayland-portal' && desktopAPI) {
-        const nativeIncludeAudio = config?.includeAudio !== false;
-
-        // Stop any previous process audio bridge capture
-        await processAudioBridge.stopCapture();
-
-        // Electron Screen Capture API with Hardware Accelerated capture & Flexible Framerate constraints
-        // Capture clean video stream from desktopCapturer sourceId
-        let stream: MediaStream;
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: {
-              // @ts-ignore
-              mandatory: {
-                chromeMediaSource: 'desktop',
-                chromeMediaSourceId: resolvedSourceId,
-                maxWidth: dims.width,
-                maxHeight: dims.height,
-                maxFrameRate: frameRate,
-              },
-            },
-          });
-        } catch (captureErr) {
-          console.error('[LiveKit] Failed to capture window/screen stream for source:', resolvedSourceId, captureErr);
-          this.stopGameFamilyWindowWatcher();
-          this.activeGameFamily = null;
-          this.currentScreenShareSourceId = null;
-          this.currentScreenShareConfig = undefined;
-          throw captureErr;
-        }
-
-        // Register video tracks for cleanup
-        stream.getTracks().forEach((t) => this.activeMediaStreamTracks.add(t));
-
-        const videoTrack = stream.getVideoTracks()[0];
-        videoTrack.contentHint = frameRate >= 60 ? 'motion' : 'detail';
-        videoTrack.onended = () => {
-          void this.handleScreenShareTrackEnded();
-        };
-
-        // Cleanly stop and unpublish previous screen/audio tracks before publishing new ones (seamless switch)
-        const oldScreenPub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
-        if (oldScreenPub?.track) {
-          try { oldScreenPub.track.stop(); } catch {}
-          await this.room.localParticipant.unpublishTrack(oldScreenPub.track);
-        }
-        const oldAudioPub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
-        if (oldAudioPub?.track) {
-          try { oldAudioPub.track.stop(); } catch {}
-          await this.room.localParticipant.unpublishTrack(oldAudioPub.track);
-        }
-
-        // Publish using H.264 HW encode when available (with VP8 backupCodec for viewers without H.264 decode)
-        let pub;
-        try {
-          pub = await this.room.localParticipant.publishTrack(videoTrack, {
-            name: 'screen_share',
-            source: Track.Source.ScreenShare,
-            simulcast: false,
-            videoCodec: selectedCodec,
-            backupCodec: false,
-            videoEncoding: {
-              maxBitrate: maxBitrate,
-              maxFramerate: frameRate,
-              priority: 'high',
-            },
-          });
-        } catch (pubErr) {
-          console.error('[LiveKit] Failed to publish screen share track:', pubErr);
-        }
-
-        // Publish captured process/system audio via WASAPI Loopback (zero voice echo)
-        // SEM fallback para loopback do Chromium: o loopback de desktop captura o mix do PC
-        // inteiro (incluindo as vozes da call) e é a causa do eco. Se a ponte nativa falhar,
-        // seguimos apenas com vídeo (sem áudio) em vez de vazar áudio com eco.
-        if (nativeIncludeAudio) {
-          try {
-            const processAudioTrack = await processAudioBridge.startCapture(resolvedSourceId);
-            if (processAudioTrack) {
-              this.activeMediaStreamTracks.add(processAudioTrack);
-              processAudioTrack.onended = () => {
-                const audioPub = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
-                if (audioPub?.track) {
-                  this.room?.localParticipant.unpublishTrack(audioPub.track);
-                }
-              };
-              await this.room.localParticipant.publishTrack(processAudioTrack, {
-                name: 'screen_share_audio',
-                source: Track.Source.ScreenShareAudio,
-                audioPreset: AudioPresets.musicHighQualityStereo,
-                dtx: false,
-                red: false,
-              });
-            }
-          } catch (audioErr) {
-            console.error('[LiveKit] Error publishing screen share audio track:', audioErr);
-          }
-        }
-
-        await this.applyScreenShareSenderParams(pub?.track, maxBitrate, frameRate);
-      } else {
-        // Native W3C getDisplayMedia for Web Browsers (excluding own surface to avoid infinite audio loop)
-        const shouldIncludeAudio = config?.includeAudio !== false;
-        const pub = await this.room.localParticipant.setScreenShareEnabled(
-          true,
-          {
-            audio: shouldIncludeAudio
-              ? ({
-                  echoCancellation: false,
-                  noiseSuppression: false,
-                  autoGainControl: false,
-                  restrictOwnAudio: true,
-                  channelCount: 2,
-                  sampleRate: 48000,
-                } as any)
-              : false,
-            selfBrowserSurface: 'exclude',
-            surfaceSwitching: 'include',
-            systemAudio: 'include',
-            resolution: {
-              width: dims.width,
-              height: dims.height,
-              frameRate: frameRate,
-            },
-            contentHint: frameRate >= 60 ? 'motion' : 'detail',
+      // Native W3C getDisplayMedia for Web Browsers (excluding own surface to avoid infinite audio loop)
+      const shouldIncludeAudio = config?.includeAudio !== false;
+      const pub = await this.room.localParticipant.setScreenShareEnabled(
+        true,
+        {
+          audio: shouldIncludeAudio
+            ? ({
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                restrictOwnAudio: true,
+                channelCount: 2,
+                sampleRate: 48000,
+              } as any)
+            : false,
+          selfBrowserSurface: 'exclude',
+          surfaceSwitching: 'include',
+          systemAudio: 'include',
+          resolution: {
+            width: dims.width,
+            height: dims.height,
+            frameRate: frameRate,
           },
-          {
-            simulcast: false,
-            videoCodec: selectedCodec,
-            backupCodec: false,
-            audioPreset: AudioPresets.musicHighQualityStereo,
-            dtx: false,
-            videoEncoding: {
-              maxBitrate: maxBitrate,
-              maxFramerate: frameRate,
-              priority: 'high',
-            },
-          }
-        );
-
-        if (pub && pub.track) {
-          const mediaStreamTrack = pub.track.mediaStreamTrack;
-          if (mediaStreamTrack) {
-            // Enforce user-chosen cap on Web getDisplayMedia (browsers often ignore ideal hints)
-            await mediaStreamTrack
-              .applyConstraints({
-                width: { max: dims.width },
-                height: { max: dims.height },
-                frameRate: { max: frameRate },
-              })
-              .catch(() => {});
-            this.activeMediaStreamTracks.add(mediaStreamTrack);
-            mediaStreamTrack.onended = () => {
-              this.setScreenShareEnabled(false);
-              this.onScreenShareEnded?.();
-            };
-          }
-          await this.applyScreenShareSenderParams(pub.track, maxBitrate, frameRate);
+          contentHint: frameRate >= 60 ? 'motion' : 'detail',
+        },
+        {
+          simulcast: false,
+          videoCodec: selectedCodec,
+          backupCodec: false,
+          audioPreset: AudioPresets.musicHighQualityStereo,
+          dtx: false,
+          videoEncoding: {
+            maxBitrate: maxBitrate,
+            maxFramerate: frameRate,
+            priority: 'high',
+          },
         }
+      );
 
-        // Only reroute call audio when capturing full monitor audio on browsers without restrictOwnAudio
-        const nativeAudioPub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
-        if (nativeAudioPub) {
-          const displaySurface = (pub?.track?.mediaStreamTrack?.getSettings?.() as any)?.displaySurface;
-          const supportsRestrictOwnAudio = Boolean(
-            (navigator.mediaDevices?.getSupportedConstraints?.() as any)?.restrictOwnAudio
-          );
-          if (displaySurface !== 'browser' && !supportsRestrictOwnAudio) {
-            void this.setCallAudioRoutingForCapture(true);
-          }
+      if (pub && pub.track) {
+        const mediaStreamTrack = pub.track.mediaStreamTrack;
+        if (mediaStreamTrack) {
+          // Enforce user-chosen cap on Web getDisplayMedia (browsers often ignore ideal hints)
+          await mediaStreamTrack
+            .applyConstraints({
+              width: { max: dims.width },
+              height: { max: dims.height },
+              frameRate: { max: frameRate },
+            })
+            .catch(() => {});
+          this.activeMediaStreamTracks.add(mediaStreamTrack);
+          mediaStreamTrack.onended = () => {
+            this.setScreenShareEnabled(false);
+            this.onScreenShareEnded?.();
+          };
+        }
+        await this.applyScreenShareSenderParams(pub.track, maxBitrate, frameRate);
+      }
+
+      // Only reroute call audio when capturing full monitor audio on browsers without restrictOwnAudio
+      const nativeAudioPub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
+      if (nativeAudioPub) {
+        const displaySurface = (pub?.track?.mediaStreamTrack?.getSettings?.() as any)?.displaySurface;
+        const supportsRestrictOwnAudio = Boolean(
+          (navigator.mediaDevices?.getSupportedConstraints?.() as any)?.restrictOwnAudio
+        );
+        if (displaySurface !== 'browser' && !supportsRestrictOwnAudio) {
+          void this.setCallAudioRoutingForCapture(true);
         }
       }
     } else {
@@ -1412,7 +1306,6 @@ class LiveKitManager {
         }
       }
 
-      void processAudioBridge.stopCapture();
       void this.setCallAudioRoutingForCapture(false);
     }
 
@@ -1587,174 +1480,8 @@ class LiveKitManager {
     this.onScreenShareEnded?.();
   }
 
-  /**
-   * Handles track ending (e.g. when the match window closes at the end of a game, or client closes to launch the match).
-   * Automatically attempts to recover and switch to companion window silently in-place.
-   */
-  private async handleScreenShareTrackEnded() {
-    if (this.isSwitchingScreenSource || this.isGameFamilyTransitioning) return;
-
-    const desktopAPI = getDesktopAPI();
-    if (this.activeGameFamily && desktopAPI?.getScreenSources) {
-      try {
-        const sources = await desktopAPI.getScreenSources({
-          thumbnail: false,
-          fetchWindowIcons: false,
-        });
-        const best = findBestSourceForGameFamily(
-          this.activeGameFamily,
-          sources,
-          this.currentScreenShareSourceId
-        );
-        if (best && best.source.id !== this.currentScreenShareSourceId) {
-          console.log(
-            `[LiveKit] Window ended, hot-swapping in-place to companion window: ${best.source.name}`
-          );
-          const switched = await this.switchScreenShareSource(best.source.id);
-          if (switched) return;
-        }
-      } catch (err) {
-        console.warn('[LiveKit] Error in handleScreenShareTrackEnded immediate recovery:', err);
-      }
-
-      // Check if any game process is still alive (distinguish: game launching vs user exited)
-      if (desktopAPI.isProcessRunning && this.activeGameFamily.processes?.length) {
-        try {
-          const isRunning = await desktopAPI.isProcessRunning(this.activeGameFamily.processes);
-          if (!isRunning) {
-            console.log(`[LiveKit] User quit ${this.activeGameFamily.name} (all processes exited). Ending screen share immediately.`);
-            await this.setScreenShareEnabled(false);
-            this.onScreenShareEnded?.();
-            return;
-          }
-        } catch {}
-      }
-
-      // Enter silent transition grace period - keep track published!
-      void this.handleGameFamilyTransition();
-      return;
-    }
-
-    // No game family active, standard window closed
-    this.setScreenShareEnabled(false);
-    this.onScreenShareEnded?.();
-  }
-
-  /**
-   * Seamlessly switches the active screen share source track in-place via WebRTC replaceTrack.
-   * NEVER unpublishes or republishes the track, avoiding sound alerts, UI flickering, or interruptions.
-   */
-  async switchScreenShareSource(newSourceId: string): Promise<boolean> {
-    if (!this.room || (!this.currentScreenShareSourceId && !this.isGameFamilyTransitioning) || this.isSwitchingScreenSource) return false;
-    this.isSwitchingScreenSource = true;
-
-    try {
-      const config = this.currentScreenShareConfig;
-      const res = config?.resolution || '720p';
-      const frameRate = config?.fps || 30;
-
-      const dims = (() => {
-        switch (res) {
-          case '480p': return { width: 854, height: 480 };
-          case '1080p': return { width: 1920, height: 1080 };
-          default: return { width: 1280, height: 720 };
-        }
-      })();
-
-      const maxBitrate = (() => {
-        if (res === '480p') return frameRate === 15 ? 600_000 : frameRate === 30 ? 1_200_000 : 2_000_000;
-        if (res === '1080p') return frameRate === 15 ? 3_000_000 : frameRate === 30 ? 5_000_000 : 7_500_000;
-        return frameRate === 15 ? 1_500_000 : frameRate === 30 ? 2_500_000 : 4_000_000;
-      })();
-
-      // Acquire new desktop media stream
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: false,
-          video: {
-            // @ts-ignore
-            mandatory: {
-              chromeMediaSource: 'desktop',
-              chromeMediaSourceId: newSourceId,
-              maxWidth: dims.width,
-              maxHeight: dims.height,
-              maxFrameRate: frameRate,
-            },
-          },
-        });
-      } catch (streamErr) {
-        console.warn('[LiveKit] switchScreenShareSource getUserMedia failed for:', newSourceId, streamErr);
-        return false;
-      }
-
-      this.currentScreenShareSourceId = newSourceId;
-      this.isGameFamilyTransitioning = false;
-
-      const newVideoTrack = stream.getVideoTracks()[0];
-      newVideoTrack.contentHint = frameRate >= 60 ? 'motion' : 'detail';
-      newVideoTrack.onended = () => {
-        void this.handleScreenShareTrackEnded();
-      };
-
-      this.activeMediaStreamTracks.add(newVideoTrack);
-
-      // IN-PLACE VIDEO REPLACEMENT: Use replaceTrack on existing publication
-      const gpu = await detectGpuVendor();
-      const screenPub = this.room.localParticipant.getTrackPublication(Track.Source.ScreenShare);
-      if (screenPub?.track) {
-        await (screenPub.track as LocalVideoTrack).replaceTrack(newVideoTrack);
-      } else {
-        await this.room.localParticipant.publishTrack(newVideoTrack, {
-          name: 'screen_share',
-          source: Track.Source.ScreenShare,
-          simulcast: false,
-          videoCodec: gpu.preferredCodec,
-          backupCodec: true,
-          videoEncoding: {
-            maxBitrate: maxBitrate,
-            maxFramerate: frameRate,
-            priority: 'high',
-          },
-        });
-      }
-
-      // IN-PLACE AUDIO REPLACEMENT: Reconnect process audio bridge with new HWND
-      const nativeIncludeAudio = config?.includeAudio !== false;
-      if (nativeIncludeAudio) {
-        try {
-          const processAudioTrack = await processAudioBridge.startCapture(newSourceId);
-          if (processAudioTrack) {
-            this.activeMediaStreamTracks.add(processAudioTrack);
-            const audioPub = this.room?.localParticipant.getTrackPublication(Track.Source.ScreenShareAudio);
-            if (audioPub?.track) {
-              await (audioPub.track as LocalAudioTrack).replaceTrack(processAudioTrack);
-            } else {
-              await this.room.localParticipant.publishTrack(processAudioTrack, {
-                name: 'screen_share_audio',
-                source: Track.Source.ScreenShareAudio,
-                audioPreset: AudioPresets.musicHighQualityStereo,
-                dtx: false,
-                red: false,
-              });
-            }
-          }
-        } catch (audioErr) {
-          console.error('[LiveKit] Error updating screen share audio track on switch:', audioErr);
-        }
-      }
-
-      const targetTrack = screenPub?.track || this.room.localParticipant.getTrackPublication(Track.Source.ScreenShare)?.track;
-      await this.applyScreenShareSenderParams(targetTrack, maxBitrate, frameRate);
-
-      this.onTrackUpdated?.();
-      return true;
-    } catch (err) {
-      console.error('[LiveKit] Failed to switch screen share source:', err);
-      return false;
-    } finally {
-      this.isSwitchingScreenSource = false;
-    }
+  async switchScreenShareSource(_newSourceId: string): Promise<boolean> {
+    return false;
   }
 
   async setCameraEnabled(enabled: boolean) {
@@ -2259,7 +1986,6 @@ class LiveKitManager {
       return;
     }
 
-    void processAudioBridge.stopCapture();
     void this.setCallAudioRoutingForCapture(false);
     this.callAudioProcessor.cleanup();
     if (this.rawMicTrack) {

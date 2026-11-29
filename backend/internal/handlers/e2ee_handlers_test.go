@@ -206,3 +206,32 @@ func TestE2EEVersionMiddleware(t *testing.T) {
 		t.Errorf("Expected HTTP 200 for version 1, got %d", rec3.Code)
 	}
 }
+
+func TestParseRosterMemberIDs(t *testing.T) {
+	u1, u2 := uuid.New(), uuid.New()
+
+	cases := []struct {
+		name    string
+		raw     string
+		wantLen int
+		wantErr bool
+	}{
+		{"null", `null`, 0, false},
+		{"uuid_array", `["` + u1.String() + `","` + u2.String() + `"]`, 2, false},
+		{"object_array", `[{"user_id":"` + u1.String() + `"},{"id":"` + u2.String() + `"}]`, 2, false},
+		{"nil_uuid", `["` + uuid.Nil.String() + `"]`, 0, true},
+		{"bad_entry", `[123]`, 0, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := parseRosterMemberIDs(json.RawMessage(tc.raw))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseRosterMemberIDs(%s) err=%v, wantErr=%v", tc.raw, err, tc.wantErr)
+			}
+			if !tc.wantErr && len(ids) != tc.wantLen {
+				t.Fatalf("parseRosterMemberIDs(%s) len=%d, want %d", tc.raw, len(ids), tc.wantLen)
+			}
+		})
+	}
+}

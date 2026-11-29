@@ -13,6 +13,7 @@ import { Guild, Role, User } from '../../../types';
 import { formatAssetUrl } from '../../../lib/api';
 import { DropdownSelect } from '../../Common/DropdownSelect';
 import { useGuildPermissions } from '../../../hooks/useGuildPermissions';
+import { getStatusColor } from '../../../utils/userStatus';
 import {
   MODAL_SECTION_HEADER_CLASS,
   MODAL_DESCRIPTION_CLASS,
@@ -127,15 +128,9 @@ export const MembersTab: React.FC<MembersTabProps> = ({
                     )}
                   </div>
                   <span
-                    className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-background-darker ${
-                      member.status === 'online'
-                        ? 'bg-emerald-500'
-                        : member.status === 'idle'
-                        ? 'bg-amber-500'
-                        : member.status === 'dnd'
-                        ? 'bg-red-500'
-                        : 'bg-gray-500'
-                    }`}
+                    className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-background-darker ${getStatusColor(
+                      member.status
+                    )}`}
                   />
                 </div>
 

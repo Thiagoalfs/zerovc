@@ -25,6 +25,7 @@ import { ContextMenu } from '../ContextMenu';
 import { UserAvatar } from '../Common/UserAvatar';
 import { useUserContextMenu } from '../../hooks/useUserContextMenu';
 import { getUserActivity, getActivityColorClass } from '../../utils/userActivity';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import { getFormattedUsername, useStreamerModeStore } from '../../stores/streamerModeStore';
 
 interface MemberListProps {
@@ -86,9 +87,9 @@ export const MemberList: React.FC<MemberListProps> = ({
         liveUserMap.set(r.recipient.id, r.recipient);
       }
     });
-    friends.forEach((f) => {
-      if (f.user?.id && f.user.status && f.user.status !== 'offline') {
-        liveUserMap.set(f.user.id, f.user);
+    getUniqueFriendUsers(friends, currentUser?.id).forEach((u) => {
+      if (u.id && u.status && u.status !== 'offline') {
+        liveUserMap.set(u.id, u);
       }
     });
 

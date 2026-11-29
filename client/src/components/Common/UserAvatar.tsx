@@ -2,6 +2,7 @@ import React from 'react';
 import { formatAssetUrl } from '../../lib/api';
 import { User } from '../../types';
 import { AvatarImage } from './AvatarImage';
+import { getStatusColor } from '../../utils/userStatus';
 
 export type UserAvatarSize = 'xs' | 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl';
 
@@ -30,13 +31,6 @@ const SIZE_CONFIGS: Record<
   '3xl': { container: 'w-20 h-20', text: 'text-2xl font-bold', badge: 'w-5 h-5', badgeBorder: 'border-2', badgeOffset: 'bottom-0 right-0', px: 80 },
 };
 
-const STATUS_COLORS: Record<string, string> = {
-  online: 'bg-online',
-  idle: 'bg-idle',
-  dnd: 'bg-dnd',
-  offline: 'bg-offline',
-};
-
 export const UserAvatar: React.FC<UserAvatarProps> = ({
   user,
   size = 'md',
@@ -51,7 +45,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   const cfg = SIZE_CONFIGS[size] || SIZE_CONFIGS.md;
   const initial = user?.display_name?.[0]?.toUpperCase() || user?.username?.[0]?.toUpperCase() || 'U';
   const effectiveStatus = propStatus || user?.status || 'offline';
-  const statusColor = STATUS_COLORS[effectiveStatus] || STATUS_COLORS.offline;
+  const statusColor = getStatusColor(effectiveStatus);
 
   return (
     <div

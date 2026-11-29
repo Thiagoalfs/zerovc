@@ -364,7 +364,7 @@ func (h *RoleHandler) Reorder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_ROLES_REORDER",
+		Type: models.EventGuildRolesReorder,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"roles":    updatedRoles,
@@ -542,7 +542,7 @@ func (h *RoleHandler) AssignRole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_UPDATE",
+		Type: models.EventGuildMemberUpdate,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  targetUserID,
@@ -661,7 +661,7 @@ func (h *RoleHandler) RemoveRole(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_UPDATE",
+		Type: models.EventGuildMemberUpdate,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  targetUserID,

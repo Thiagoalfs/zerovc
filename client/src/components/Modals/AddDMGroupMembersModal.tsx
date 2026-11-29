@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { useFriendStore } from '../../stores/friendStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useAuthStore } from '../../stores/authStore';
-import { DMGroup, User } from '../../types';
+import { DMGroup } from '../../types';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import {
   AppModal,
   AppModalHeader,
@@ -39,14 +40,9 @@ export const AddDMGroupMembersModal: React.FC<AddDMGroupMembersModalProps> = ({
   const availableFriends = React.useMemo(() => {
     if (!group?.members) return [];
     const existingMemberIds = new Set(group.members.map((m) => m.id));
-    const unique = new Map<string, User>();
-    for (const f of friends) {
-      const other = currentUser?.id && f.friend?.id === currentUser.id ? f.user : (f.friend || f.user);
-      if (other && other.id !== currentUser?.id && !existingMemberIds.has(other.id) && !unique.has(other.id)) {
-        unique.set(other.id, other);
-      }
-    }
-    return Array.from(unique.values());
+    return getUniqueFriendUsers(friends, currentUser?.id).filter(
+      (u) => !existingMemberIds.has(u.id)
+    );
   }, [friends, group?.members, currentUser?.id]);
 
   useEffect(() => {

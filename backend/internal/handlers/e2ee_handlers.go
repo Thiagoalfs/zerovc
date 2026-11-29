@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -164,7 +165,8 @@ func CanonicalJSONRosterSigningPayload(
 	return []byte(res), nil
 }
 
-func extractRosterMemberIDs(membersRaw json.RawMessage) ([]uuid.UUID, error) {
+// parseRosterMemberIDs parses polymorphic roster member JSON arrays ([]uuid.UUID, []string, or []object with user_id/id).
+func parseRosterMemberIDs(membersRaw json.RawMessage) ([]uuid.UUID, error) {
 	trimmed := strings.TrimSpace(string(membersRaw))
 	if trimmed == "" || trimmed == "null" {
 		return nil, nil
@@ -209,48 +211,6 @@ func extractRosterMemberIDs(membersRaw json.RawMessage) ([]uuid.UUID, error) {
 		}
 	}
 	return result, nil
-}
-
-// isUserInMembersJSON checks if a user UUID is present in raw members JSON.
-func isUserInMembersJSON(membersRaw json.RawMessage, targetUserID uuid.UUID) bool {
-	if len(membersRaw) == 0 {
-		return false
-	}
-	var uids []uuid.UUID
-	if err := json.Unmarshal(membersRaw, &uids); err == nil {
-		for _, u := range uids {
-			if u == targetUserID {
-				return true
-			}
-		}
-	}
-	var strList []string
-	if err := json.Unmarshal(membersRaw, &strList); err == nil {
-		targetStr := targetUserID.String()
-		for _, s := range strList {
-			if s == targetStr {
-				return true
-			}
-		}
-	}
-	var anyList []any
-	if err := json.Unmarshal(membersRaw, &anyList); err == nil {
-		targetStr := targetUserID.String()
-		for _, item := range anyList {
-			if s, ok := item.(string); ok && s == targetStr {
-				return true
-			}
-			if m, ok := item.(map[string]any); ok {
-				if uid, ok := m["user_id"].(string); ok && uid == targetStr {
-					return true
-				}
-				if uid, ok := m["id"].(string); ok && uid == targetStr {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // ComputeRosterHash computes the SHA-256 digest of a roster for chaining (colon format).
@@ -1113,100 +1073,41 @@ func (h *E2EEHandler) SubmitRoster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rosterMembers, err := extractRosterMemberIDs(req.Members)
+	rosterMembers, err := parseRosterMemberIDs(req.Members)
 	if err != nil {
 		http.Error(w, `{"error":"invalid_roster_members"}`, http.StatusBadRequest)
 		return
 	}
 
 	// 2. Verify signer authorization and member list for conversation
-	switch req.ConversationType {
-	case models.ConversationTypeDM:
-		var user1ID, user2ID uuid.UUID
-		err = h.db.Pool.QueryRow(ctx, `
-			SELECT user1_id, user2_id
-			FROM dm_rooms WHERE id = $1
-		`, req.ConversationID).Scan(&user1ID, &user2ID)
-		if err != nil || (user1ID != userID && user2ID != userID) {
-			http.Error(w, `{"error":"forbidden_dm_access"}`, http.StatusForbidden)
-			return
-		}
-		for _, mID := range rosterMembers {
-			if mID != user1ID && mID != user2ID {
-				http.Error(w, `{"error":"forbidden_roster_member"}`, http.StatusForbidden)
-				return
-			}
-		}
+	if !h.userCanAccessTypedConversation(ctx, req.ConversationType, req.ConversationID, userID) {
+		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+		return
+	}
 
-	case models.ConversationTypeDMGroup:
-		var authorized bool
-		err = h.db.Pool.QueryRow(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM dm_group_members
-				WHERE group_id = $1 AND user_id = $2
-			)
-		`, req.ConversationID, userID).Scan(&authorized)
-		if err != nil || !authorized {
-			http.Error(w, `{"error":"forbidden_group_access"}`, http.StatusForbidden)
-			return
-		}
-		if len(rosterMembers) > 0 {
-			rows, mErr := h.db.Pool.Query(ctx, "SELECT user_id FROM dm_group_members WHERE group_id = $1", req.ConversationID)
-			if mErr != nil {
-				http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
-				return
-			}
-			allowedSet := make(map[uuid.UUID]bool)
-			for rows.Next() {
-				var uid uuid.UUID
-				if rows.Scan(&uid) == nil {
-					allowedSet[uid] = true
-				}
-			}
-			rows.Close()
-			for _, mID := range rosterMembers {
-				if !allowedSet[mID] {
-					http.Error(w, `{"error":"forbidden_roster_member"}`, http.StatusForbidden)
-					return
-				}
-			}
-		}
-
-	case models.ConversationTypeChannel:
+	if req.ConversationType == models.ConversationTypeChannel {
 		var guildID uuid.UUID
-		err = h.db.Pool.QueryRow(ctx, "SELECT guild_id FROM channels WHERE id = $1", req.ConversationID).Scan(&guildID)
-		if err != nil {
+		if err := h.db.Pool.QueryRow(ctx, "SELECT guild_id FROM channels WHERE id = $1", req.ConversationID).Scan(&guildID); err != nil {
 			http.Error(w, `{"error":"channel_not_found"}`, http.StatusNotFound)
 			return
 		}
-
-		canAccess, accessErr := canUserAccessChannel(ctx, h.db, guildID, req.ConversationID, userID)
-		if accessErr != nil || !canAccess {
-			http.Error(w, `{"error":"forbidden_channel_access"}`, http.StatusForbidden)
-			return
-		}
-
 		canManage, manageErr := canUserManageChannel(ctx, h.db, guildID, req.ConversationID, userID)
 		if manageErr != nil || !canManage {
 			http.Error(w, `{"error":"forbidden: manage_channels permission required"}`, http.StatusForbidden)
 			return
 		}
+	}
 
-		if len(rosterMembers) > 0 {
-			allowedUIDs, listErr := GetPrivateChannelAllowedUserIDs(ctx, h.db, guildID, req.ConversationID)
-			if listErr != nil {
-				http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
+	if len(rosterMembers) > 0 {
+		allowedSet, err := h.typedConversationMemberSet(ctx, req.ConversationType, req.ConversationID)
+		if err != nil {
+			http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
+			return
+		}
+		for _, mID := range rosterMembers {
+			if !allowedSet[mID] {
+				http.Error(w, `{"error":"forbidden_roster_member"}`, http.StatusForbidden)
 				return
-			}
-			allowedSet := make(map[uuid.UUID]bool, len(allowedUIDs))
-			for _, uid := range allowedUIDs {
-				allowedSet[uid] = true
-			}
-			for _, mID := range rosterMembers {
-				if !allowedSet[mID] {
-					http.Error(w, `{"error":"forbidden_roster_member"}`, http.StatusForbidden)
-					return
-				}
 			}
 		}
 	}
@@ -1408,26 +1309,9 @@ func (h *E2EEHandler) SubmitRoster(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if h.hub != nil {
-		var memberUIDs []uuid.UUID
-		if len(req.Members) > 0 {
-			var uids []uuid.UUID
-			if err := json.Unmarshal(req.Members, &uids); err == nil {
-				memberUIDs = append(memberUIDs, uids...)
-			} else {
-				var strList []string
-				if err := json.Unmarshal(req.Members, &strList); err == nil {
-					for _, s := range strList {
-						if u, err := uuid.Parse(s); err == nil && u != uuid.Nil {
-							memberUIDs = append(memberUIDs, u)
-						}
-					}
-				}
-			}
-		}
-		memberUIDs = append(memberUIDs, userID)
-		seen := make(map[uuid.UUID]bool, len(memberUIDs))
-		uniqueUIDs := make([]uuid.UUID, 0, len(memberUIDs))
-		for _, u := range memberUIDs {
+		seen := map[uuid.UUID]bool{userID: true}
+		uniqueUIDs := []uuid.UUID{userID}
+		for _, u := range rosterMembers {
 			if u != uuid.Nil && !seen[u] {
 				seen[u] = true
 				uniqueUIDs = append(uniqueUIDs, u)
@@ -1498,46 +1382,10 @@ func (h *E2EEHandler) GetLatestRoster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify authorization to view roster
-	authorized := false
-	switch roster.ConversationType {
-	case models.ConversationTypeDM:
-		var convExists bool
-		_ = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_rooms WHERE id = $1)", roster.ConversationID).Scan(&convExists)
-		if convExists {
-			var isPart bool
-			err = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_rooms WHERE id = $1 AND (user1_id = $2 OR user2_id = $2))", roster.ConversationID, userID).Scan(&isPart)
-			authorized = (err == nil && isPart)
-		} else {
-			authorized = isUserInMembersJSON(roster.Members, userID) || roster.SignerUserID == userID
-		}
-
-	case models.ConversationTypeDMGroup:
-		var convExists bool
-		_ = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_groups WHERE id = $1)", roster.ConversationID).Scan(&convExists)
-		if convExists {
-			var isMember bool
-			err = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_group_members WHERE group_id = $1 AND user_id = $2)", roster.ConversationID, userID).Scan(&isMember)
-			authorized = (err == nil && isMember)
-		} else {
-			authorized = isUserInMembersJSON(roster.Members, userID) || roster.SignerUserID == userID
-		}
-
-	case models.ConversationTypeChannel:
-		var guildID uuid.UUID
-		err = h.db.Pool.QueryRow(ctx, "SELECT guild_id FROM channels WHERE id = $1", roster.ConversationID).Scan(&guildID)
-		if err == nil {
-			var isGuildMember bool
-			err = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM guild_members WHERE guild_id = $1 AND user_id = $2)", guildID, userID).Scan(&isGuildMember)
-			if err == nil && isGuildMember {
-				canAccess, errAccess := canUserAccessChannel(ctx, h.db, guildID, roster.ConversationID, userID)
-				authorized = (errAccess == nil && canAccess)
-			}
-		} else if errors.Is(err, pgx.ErrNoRows) {
-			authorized = isUserInMembersJSON(roster.Members, userID) || roster.SignerUserID == userID
-		}
-
-	default:
-		authorized = isUserInMembersJSON(roster.Members, userID) || roster.SignerUserID == userID
+	authorized := h.userCanAccessTypedConversation(ctx, roster.ConversationType, roster.ConversationID, userID)
+	if !authorized && !h.typedConversationExists(ctx, roster.ConversationType, roster.ConversationID) {
+		ids, parseErr := parseRosterMemberIDs(roster.Members)
+		authorized = (parseErr == nil && slices.Contains(ids, userID)) || roster.SignerUserID == userID
 	}
 
 	if !authorized {
@@ -1912,35 +1760,12 @@ func (h *E2EEHandler) SubmitKeyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Audience validation: verify requester belongs to conversation
-	var channelGuildID uuid.UUID
-	switch req.ConversationType {
-	case models.ConversationTypeDM:
-		var isParticipant bool
-		h.db.Pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM dm_rooms WHERE id = $1 AND (user1_id = $2 OR user2_id = $2))", req.ConversationID, userID).Scan(&isParticipant)
-		if !isParticipant {
-			http.Error(w, `{"error":"forbidden: not a participant of conversation"}`, http.StatusForbidden)
-			return
-		}
-	case models.ConversationTypeDMGroup:
-		var isMember bool
-		h.db.Pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM dm_group_members WHERE group_id = $1 AND user_id = $2)", req.ConversationID, userID).Scan(&isMember)
-		if !isMember {
-			http.Error(w, `{"error":"forbidden: not a member of dm group"}`, http.StatusForbidden)
-			return
-		}
-	case models.ConversationTypeChannel:
-		err := h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", req.ConversationID).Scan(&channelGuildID)
-		if err != nil {
-			http.Error(w, `{"error":"channel not found"}`, http.StatusNotFound)
-			return
-		}
-		canAccess, err := canUserAccessChannel(r.Context(), h.db, channelGuildID, req.ConversationID, userID)
-		if err != nil || !canAccess {
-			http.Error(w, `{"error":"forbidden: no access to channel"}`, http.StatusForbidden)
-			return
-		}
-	default:
+	if !req.ConversationType.IsValid() {
 		http.Error(w, `{"error":"invalid conversation type"}`, http.StatusBadRequest)
+		return
+	}
+	if !h.userCanAccessTypedConversation(r.Context(), req.ConversationType, req.ConversationID, userID) {
+		http.Error(w, `{"error":"forbidden: no access to conversation"}`, http.StatusForbidden)
 		return
 	}
 
@@ -1982,20 +1807,23 @@ func (h *E2EEHandler) SubmitKeyRequest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case models.ConversationTypeChannel:
-		allowedUsers, errAllowed := GetPrivateChannelAllowedUserIDs(r.Context(), h.db, channelGuildID, req.ConversationID)
-		if errAllowed == nil && len(allowedUsers) > 0 {
-			query := `
-				SELECT d.id
-				FROM e2ee_devices d
-				WHERE d.user_id = ANY($1) AND d.revoked_at IS NULL AND d.id != $2
-			`
-			rows, err := h.db.Pool.Query(r.Context(), query, allowedUsers, req.RequesterDeviceID)
-			if err == nil {
-				defer rows.Close()
-				for rows.Next() {
-					var devID uuid.UUID
-					if err := rows.Scan(&devID); err == nil {
-						recipientDeviceIDs = append(recipientDeviceIDs, devID)
+		var channelGuildID uuid.UUID
+		if err := h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", req.ConversationID).Scan(&channelGuildID); err == nil {
+			allowedUsers, errAllowed := GetPrivateChannelAllowedUserIDs(r.Context(), h.db, channelGuildID, req.ConversationID)
+			if errAllowed == nil && len(allowedUsers) > 0 {
+				query := `
+					SELECT d.id
+					FROM e2ee_devices d
+					WHERE d.user_id = ANY($1) AND d.revoked_at IS NULL AND d.id != $2
+				`
+				rows, err := h.db.Pool.Query(r.Context(), query, allowedUsers, req.RequesterDeviceID)
+				if err == nil {
+					defer rows.Close()
+					for rows.Next() {
+						var devID uuid.UUID
+						if err := rows.Scan(&devID); err == nil {
+							recipientDeviceIDs = append(recipientDeviceIDs, devID)
+						}
 					}
 				}
 			}
@@ -2042,6 +1870,60 @@ func (h *E2EEHandler) SubmitKeyRequest(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------
 // 7. E2EE Room Keys
 // ---------------------------------------------------------------------
+
+func (h *E2EEHandler) typedConversationExists(ctx context.Context, convType models.ConversationType, convID uuid.UUID) bool {
+	if h.db == nil || h.db.Pool == nil {
+		return false
+	}
+	var exists bool
+	switch convType {
+	case models.ConversationTypeDM:
+		_ = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_rooms WHERE id = $1)", convID).Scan(&exists)
+	case models.ConversationTypeDMGroup:
+		_ = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_groups WHERE id = $1)", convID).Scan(&exists)
+	case models.ConversationTypeChannel:
+		_ = h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1)", convID).Scan(&exists)
+	}
+	return exists
+}
+
+func (h *E2EEHandler) typedConversationMemberSet(ctx context.Context, convType models.ConversationType, convID uuid.UUID) (map[uuid.UUID]bool, error) {
+	allowedSet := make(map[uuid.UUID]bool)
+	switch convType {
+	case models.ConversationTypeDM:
+		var user1ID, user2ID uuid.UUID
+		if err := h.db.Pool.QueryRow(ctx, "SELECT user1_id, user2_id FROM dm_rooms WHERE id = $1", convID).Scan(&user1ID, &user2ID); err != nil {
+			return nil, err
+		}
+		allowedSet[user1ID] = true
+		allowedSet[user2ID] = true
+	case models.ConversationTypeDMGroup:
+		rows, err := h.db.Pool.Query(ctx, "SELECT user_id FROM dm_group_members WHERE group_id = $1", convID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var uid uuid.UUID
+			if rows.Scan(&uid) == nil {
+				allowedSet[uid] = true
+			}
+		}
+	case models.ConversationTypeChannel:
+		var guildID uuid.UUID
+		if err := h.db.Pool.QueryRow(ctx, "SELECT guild_id FROM channels WHERE id = $1", convID).Scan(&guildID); err != nil {
+			return nil, err
+		}
+		allowedUIDs, err := GetPrivateChannelAllowedUserIDs(ctx, h.db, guildID, convID)
+		if err != nil {
+			return nil, err
+		}
+		for _, uid := range allowedUIDs {
+			allowedSet[uid] = true
+		}
+	}
+	return allowedSet, nil
+}
 
 func (h *E2EEHandler) userCanAccessTypedConversation(ctx context.Context, convType models.ConversationType, convID, userID uuid.UUID) bool {
 	if h.db == nil || h.db.Pool == nil {

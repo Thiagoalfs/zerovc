@@ -9,10 +9,20 @@ export function isGif(file: File): boolean {
   return file.type === 'image/gif' || file.name.toLowerCase().endsWith('.gif');
 }
 
+export interface ConvertImageOptions {
+  quality?: number;
+  maxWidth?: number;
+  maxHeight?: number;
+  targetMimeType?: 'image/webp' | 'image/jpeg';
+  preserveWebP?: boolean;
+  keepSmallerOriginal?: boolean;
+}
+
 export async function convertToWebP(
   file: File,
-  options?: { quality?: number; maxWidth?: number; maxHeight?: number }
+  options?: ConvertImageOptions
 ): Promise<File> {
+  const preserveWebP = options?.preserveWebP ?? true;
   // If it's not an image, or if it's GIF/SVG/ICO, preserve original format
   if (
     !file.type.startsWith('image/') ||
@@ -24,14 +34,16 @@ export async function convertToWebP(
     return file;
   }
 
-  // If it's already WebP, return as is
-  if (file.type === 'image/webp') {
+  // If it's already WebP and caller wants to preserve it as-is, return immediately
+  if (preserveWebP && file.type === 'image/webp') {
     return file;
   }
 
   const quality = options?.quality ?? 0.88;
   const maxWidth = options?.maxWidth ?? 2560;
   const maxHeight = options?.maxHeight ?? 2560;
+  const targetMimeType = options?.targetMimeType ?? 'image/webp';
+  const keepSmallerOriginal = options?.keepSmallerOriginal ?? false;
 
   return new Promise((resolve) => {
     const img = new Image();
@@ -42,6 +54,11 @@ export async function convertToWebP(
 
       let width = img.naturalWidth || img.width;
       let height = img.naturalHeight || img.height;
+
+      if (!width || !height) {
+        resolve(file);
+        return;
+      }
 
       // Maintain aspect ratio while respecting maximum dimensions
       if (width > maxWidth || height > maxHeight) {
@@ -70,14 +87,24 @@ export async function convertToWebP(
             resolve(file);
             return;
           }
+          if (
+            keepSmallerOriginal &&
+            blob.size >= file.size &&
+            width === img.naturalWidth &&
+            height === img.naturalHeight
+          ) {
+            resolve(file);
+            return;
+          }
           const baseName = file.name.replace(/\.[^/.]+$/, '');
-          const newFile = new File([blob], `${baseName}.webp`, {
-            type: 'image/webp',
+          const ext = targetMimeType === 'image/webp' ? '.webp' : '.jpg';
+          const newFile = new File([blob], `${baseName}${ext}`, {
+            type: targetMimeType,
             lastModified: Date.now(),
           });
           resolve(newFile);
         },
-        'image/webp',
+        targetMimeType,
         quality
       );
     };

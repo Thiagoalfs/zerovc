@@ -997,7 +997,7 @@ func (h *DMHandler) InviteCall(w http.ResponseWriter, r *http.Request) {
 
 	// Send CALL_INCOMING event to recipient
 	h.hub.SendToUser(recipientID, models.WSEvent{
-		Type: "CALL_INCOMING",
+		Type: models.EventCallIncoming,
 		Data: map[string]any{
 			"room_id":      roomID,
 			"caller":       caller,
@@ -1101,7 +1101,7 @@ func (h *DMHandler) AcceptCall(w http.ResponseWriter, r *http.Request) {
 
 	// Notify caller via WS with token and URL
 	h.hub.SendToUser(otherUserID, models.WSEvent{
-		Type: "CALL_ACCEPT",
+		Type: models.EventCallAccept,
 		Data: map[string]any{
 			"room_id":           roomID,
 			"room_name":         livekitRoomName,
@@ -1156,7 +1156,7 @@ func (h *DMHandler) RejectCall(w http.ResponseWriter, r *http.Request) {
 	h.callInvitesMu.Unlock()
 
 	h.hub.SendToUser(otherUserID, models.WSEvent{
-		Type: "CALL_REJECT",
+		Type: models.EventCallReject,
 		Data: map[string]any{
 			"room_id": roomID,
 			"user_id": userID,
@@ -1198,7 +1198,7 @@ func (h *DMHandler) LeaveCall(w http.ResponseWriter, r *http.Request) {
 	h.callInvitesMu.Unlock()
 
 	h.hub.SendToUser(otherUserID, models.WSEvent{
-		Type: "CALL_LEAVE",
+		Type: models.EventCallLeave,
 		Data: map[string]any{
 			"room_id": roomID,
 			"user_id": userID,

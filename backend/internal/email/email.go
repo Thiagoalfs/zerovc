@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/zerovc/zerovc/backend/internal/config"
 )
 
 type Service struct {
@@ -25,7 +27,7 @@ func NewService(apiKey, fromEmail, appURL string) *Service {
 		fromEmail = "ZeroVC <noreply@safiroko.xyz>"
 	}
 	if appURL == "" {
-		appURL = "https://zerovc.safiroko.xyz"
+		appURL = config.AppURL()
 	}
 	appURL = strings.TrimRight(appURL, "/")
 

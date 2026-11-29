@@ -22,6 +22,7 @@ import { useGuildStore } from '../../stores/guildStore';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useFriendStore } from '../../stores/friendStore';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import { User } from '../../types';
 import { formatAssetUrl } from '../../lib/api';
 import { livekit } from '../../lib/livekit';
@@ -210,7 +211,9 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     : null;
 
   const friends = useFriendStore.getState().friends;
-  const friendUser = friends?.find((f) => f.user?.id === participant.identity || f.id === participant.identity)?.user;
+  const friendUser = getUniqueFriendUsers(friends, user?.id).find(
+    (u) => u.id === participant.identity
+  );
 
   const resolvedUser: User | null =
     (isLocal || participant.identity === user?.id ? user : null) ||

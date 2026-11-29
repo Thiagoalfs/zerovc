@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zerovc/zerovc/backend/internal/models"
 )
 
 //go:embed schema.sql
@@ -45,6 +46,12 @@ func Connect(databaseURL string) (*DB, error) {
 	return &DB{Pool: pool}, nil
 }
 
+func (db *DB) execMigration(ctx context.Context, query string, args ...any) {
+	if _, err := db.Pool.Exec(ctx, query, args...); err != nil {
+		log.Printf("[AutoMigrate] warning: %v", err)
+	}
+}
+
 func (db *DB) AutoMigrate(ctx context.Context) error {
 	_, err := db.Pool.Exec(ctx, SchemaSQL)
 	if err != nil {
@@ -52,33 +59,34 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 	}
 
 	// Clean up any stale voice sessions on server startup
-	db.Pool.Exec(ctx, "DELETE FROM voice_sessions")
+	db.execMigration(ctx, "DELETE FROM voice_sessions")
 
 	// Defensive cleanup of legacy bot Gork
-	db.Pool.Exec(ctx, "UPDATE messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
-	db.Pool.Exec(ctx, "DELETE FROM messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
-	db.Pool.Exec(ctx, "UPDATE dm_messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
-	db.Pool.Exec(ctx, "DELETE FROM dm_messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
-	db.Pool.Exec(ctx, "UPDATE dm_group_messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
-	db.Pool.Exec(ctx, "DELETE FROM dm_group_messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
-	db.Pool.Exec(ctx, "DELETE FROM users WHERE id = '00000000-0000-0000-0000-000000000001' OR LOWER(username) = 'gork'")
+	db.execMigration(ctx, "UPDATE messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
+	db.execMigration(ctx, "DELETE FROM messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
+	db.execMigration(ctx, "UPDATE dm_messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
+	db.execMigration(ctx, "DELETE FROM dm_messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
+	db.execMigration(ctx, "UPDATE dm_group_messages SET author_id = invoker_id WHERE author_id = '00000000-0000-0000-0000-000000000001' AND invoker_id IS NOT NULL")
+	db.execMigration(ctx, "DELETE FROM dm_group_messages WHERE author_id = '00000000-0000-0000-0000-000000000001'")
+	db.execMigration(ctx, "DELETE FROM users WHERE id = '00000000-0000-0000-0000-000000000001' OR LOWER(username) = 'gork'")
 
 	// Ensure guild_roles columns exist
-	db.Pool.Exec(ctx, "ALTER TABLE guild_roles ADD COLUMN IF NOT EXISTS hoist BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE guild_roles ADD COLUMN IF NOT EXISTS mentionable BOOLEAN DEFAULT FALSE")
-	// Backfill PermUseCommands (524288) for existing roles that already have PermSendMessages (128)
-	db.Pool.Exec(ctx, "UPDATE guild_roles SET permissions = permissions | 524288 WHERE (permissions & 128) != 0 AND (permissions & 524288) = 0")
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, "ALTER TABLE guild_roles ADD COLUMN IF NOT EXISTS hoist BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE guild_roles ADD COLUMN IF NOT EXISTS mentionable BOOLEAN DEFAULT FALSE")
+	// Backfill PermUseCommands for existing roles that already have PermSendMessages
+	db.execMigration(ctx, "UPDATE guild_roles SET permissions = permissions | $1 WHERE (permissions & $2) != 0 AND (permissions & $1) = 0", models.PermUseCommands, models.PermSendMessages)
+	db.execMigration(ctx, `
 		INSERT INTO guild_roles (guild_id, name, color, position, permissions)
-		SELECT g.id, '@everyone', '#99aab5', 9999, 642688
+		SELECT g.id, '@everyone', '#99aab5', 9999, $1
 		FROM guilds g
 		WHERE NOT EXISTS (
 			SELECT 1 FROM guild_roles r WHERE r.guild_id = g.id AND r.name = '@everyone'
 		)
-	`)
-	db.Pool.Exec(ctx, "UPDATE guild_roles SET permissions = permissions | 16384 | 32768 | 65536 WHERE name = '@everyone' AND (permissions & (16384 | 32768 | 65536)) != (16384 | 32768 | 65536)")
-	db.Pool.Exec(ctx, "UPDATE guild_roles SET permissions = permissions | 16384 WHERE (permissions & 128) != 0 AND (permissions & 16384) = 0")
-	db.Pool.Exec(ctx, `
+	`, models.DefaultEveryonePermissions)
+	everyoneRequired := models.PermViewChannel | models.PermStreamVoice | models.PermCreateInstantInvite
+	db.execMigration(ctx, "UPDATE guild_roles SET permissions = permissions | $1 WHERE name = '@everyone' AND (permissions & $1) != $1", everyoneRequired)
+	db.execMigration(ctx, "UPDATE guild_roles SET permissions = permissions | $1 WHERE (permissions & $2) != 0 AND (permissions & $1) = 0", models.PermViewChannel, models.PermSendMessages)
+	db.execMigration(ctx, `
 		INSERT INTO guild_member_roles (guild_id, user_id, role_id)
 		SELECT gm.guild_id, gm.user_id, gr.id
 		FROM guild_members gm
@@ -87,43 +95,43 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 	`)
 
 	// Ensure guild_invites columns exist
-	db.Pool.Exec(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS max_uses INT DEFAULT 0")
-	db.Pool.Exec(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE")
+	db.execMigration(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS max_uses INT DEFAULT 0")
+	db.execMigration(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE")
 
 	// Ensure all usernames are lowercase and create unique index on LOWER(username)
-	db.Pool.Exec(ctx, "UPDATE users SET username = LOWER(username) WHERE username != LOWER(username)")
-	db.Pool.Exec(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))")
+	db.execMigration(ctx, "UPDATE users SET username = LOWER(username) WHERE username != LOWER(username)")
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))")
 
 	// Ensure email_verified column exists
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE")
 	// E2EE Backup Opt-out enforcement for all users (default true and force all existing accounts to true)
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS e2ee_backup_enabled BOOLEAN NOT NULL DEFAULT TRUE")
-	db.Pool.Exec(ctx, "UPDATE users SET e2ee_backup_enabled = TRUE WHERE e2ee_backup_enabled IS NOT TRUE")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS e2ee_backup_enabled BOOLEAN NOT NULL DEFAULT TRUE")
+	db.execMigration(ctx, "UPDATE users SET e2ee_backup_enabled = TRUE WHERE e2ee_backup_enabled IS NOT TRUE")
 
 	// Ensure email_verifications attempts column exists
-	db.Pool.Exec(ctx, "ALTER TABLE email_verifications ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")
+	db.execMigration(ctx, "ALTER TABLE email_verifications ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0")
 
 	// Ensure performance indexes exist
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_voice_sessions_user ON voice_sessions (user_id)")
-	db.Pool.Exec(ctx, "ALTER TABLE voice_sessions ADD COLUMN IF NOT EXISTS server_muted BOOLEAN NOT NULL DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE voice_sessions ADD COLUMN IF NOT EXISTS server_deafened BOOLEAN NOT NULL DEFAULT FALSE")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_guild_member_roles_lookup ON guild_member_roles (guild_id, user_id)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_guild_member_roles_role ON guild_member_roles (role_id)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages (reply_to_id) WHERE reply_to_id IS NOT NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS search_vector tsvector GENERATED ALWAYS AS (to_tsvector('portuguese', coalesce(content, ''))) STORED")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_messages_search_vector ON messages USING gin(search_vector)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_voice_sessions_user ON voice_sessions (user_id)")
+	db.execMigration(ctx, "ALTER TABLE voice_sessions ADD COLUMN IF NOT EXISTS server_muted BOOLEAN NOT NULL DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE voice_sessions ADD COLUMN IF NOT EXISTS server_deafened BOOLEAN NOT NULL DEFAULT FALSE")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_guild_member_roles_lookup ON guild_member_roles (guild_id, user_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_guild_member_roles_role ON guild_member_roles (role_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages (reply_to_id) WHERE reply_to_id IS NOT NULL")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS search_vector tsvector GENERATED ALWAYS AS (to_tsvector('portuguese', coalesce(content, ''))) STORED")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_messages_search_vector ON messages USING gin(search_vector)")
 
 	// Ensure user custom_activity and server_folders exist
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_activity JSONB DEFAULT NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS show_activity_status BOOLEAN DEFAULT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_detect_activity BOOLEAN DEFAULT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS server_folders JSONB DEFAULT '[]'::jsonb")
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS guild_positions JSONB DEFAULT '[]'::jsonb")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS user1_closed_at TIMESTAMP WITH TIME ZONE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS user2_closed_at TIMESTAMP WITH TIME ZONE")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS custom_activity JSONB DEFAULT NULL")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS show_activity_status BOOLEAN DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS auto_detect_activity BOOLEAN DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS server_folders JSONB DEFAULT '[]'::jsonb")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS guild_positions JSONB DEFAULT '[]'::jsonb")
+	db.execMigration(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS user1_closed_at TIMESTAMP WITH TIME ZONE")
+	db.execMigration(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS user2_closed_at TIMESTAMP WITH TIME ZONE")
 
 	// Ensure user_sessions table and indexes exist
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		CREATE TABLE IF NOT EXISTS user_sessions (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -137,10 +145,10 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		)
 	`)
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_token_hash ON user_sessions (token_hash)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_token_hash ON user_sessions (token_hash)")
 	// Ensure all dm_groups have a valid owner who is a member of that group
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		UPDATE dm_groups g
 		SET owner_id = (
 			SELECT gm.user_id
@@ -156,33 +164,33 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 	`)
 
 	// Clean up any empty dm_groups with no members
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		DELETE FROM dm_groups
 		WHERE id NOT IN (SELECT DISTINCT group_id FROM dm_group_members)
 	`)
 
 	// Ensure bot and embeds columns exist, and drop legacy LoL/Riot columns/tables
-	db.Pool.Exec(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_bot BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_game_name")
-	db.Pool.Exec(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_tag_line")
-	db.Pool.Exec(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_region")
-	db.Pool.Exec(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_puuid")
-	db.Pool.Exec(ctx, "DROP TABLE IF EXISTS lol_accounts")
+	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_bot BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_game_name")
+	db.execMigration(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_tag_line")
+	db.execMigration(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_region")
+	db.execMigration(ctx, "ALTER TABLE users DROP COLUMN IF EXISTS riot_puuid")
+	db.execMigration(ctx, "DROP TABLE IF EXISTS lol_accounts")
 
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
 
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
 
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS embeds JSONB DEFAULT '[]'::jsonb")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS invoker_id UUID REFERENCES users(id) ON DELETE SET NULL")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS is_tts BOOLEAN DEFAULT FALSE")
 
 	// Ensure bot_temp_files table exists
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		CREATE TABLE IF NOT EXISTS bot_temp_files (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			file_url TEXT NOT NULL,
@@ -195,42 +203,42 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		)
 	`)
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_bot_temp_files_expires_at ON bot_temp_files (expires_at)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_bot_temp_files_expires_at ON bot_temp_files (expires_at)")
 
 	// Ensure E2EE conversation flags and rotation epochs exist (default TRUE for DMs and DM Groups)
-	db.Pool.Exec(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_rooms ALTER COLUMN e2ee_enabled SET DEFAULT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_groups ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_groups ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_groups ALTER COLUMN e2ee_enabled SET DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE dm_rooms ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
+	db.execMigration(ctx, "ALTER TABLE dm_rooms ALTER COLUMN e2ee_enabled SET DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE dm_groups ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT TRUE")
+	db.execMigration(ctx, "ALTER TABLE dm_groups ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
+	db.execMigration(ctx, "ALTER TABLE dm_groups ALTER COLUMN e2ee_enabled SET DEFAULT TRUE")
 	// Activate E2EE for all active DMs and groups
-	db.Pool.Exec(ctx, "UPDATE dm_rooms SET e2ee_enabled = TRUE, rotation_epoch = COALESCE(rotation_epoch, 1) WHERE e2ee_enabled IS NOT TRUE")
-	db.Pool.Exec(ctx, "UPDATE dm_groups SET e2ee_enabled = TRUE, rotation_epoch = COALESCE(rotation_epoch, 1) WHERE e2ee_enabled IS NOT TRUE")
-	db.Pool.Exec(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
-	db.Pool.Exec(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience_limit INT DEFAULT 15")
-	db.Pool.Exec(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience_hash TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS slowmode_seconds INT DEFAULT 0")
+	db.execMigration(ctx, "UPDATE dm_rooms SET e2ee_enabled = TRUE, rotation_epoch = COALESCE(rotation_epoch, 1) WHERE e2ee_enabled IS NOT TRUE")
+	db.execMigration(ctx, "UPDATE dm_groups SET e2ee_enabled = TRUE, rotation_epoch = COALESCE(rotation_epoch, 1) WHERE e2ee_enabled IS NOT TRUE")
+	db.execMigration(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS e2ee_enabled BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS rotation_epoch INT DEFAULT 1")
+	db.execMigration(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience_limit INT DEFAULT 15")
+	db.execMigration(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS audience_hash TEXT")
+	db.execMigration(ctx, "ALTER TABLE channels ADD COLUMN IF NOT EXISTS slowmode_seconds INT DEFAULT 0")
 
 	// Ensure E2EE message ciphertext and metadata columns exist
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
-	db.Pool.Exec(ctx, "ALTER TABLE message_reactions ADD COLUMN IF NOT EXISTS dm_group_message_id UUID REFERENCES dm_group_messages(id) ON DELETE CASCADE")
-	db.Pool.Exec(ctx, "ALTER TABLE message_reactions ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE message_reactions ALTER COLUMN emoji DROP NOT NULL")
-	db.Pool.Exec(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_group_reaction ON message_reactions (dm_group_message_id, user_id, emoji) WHERE dm_group_message_id IS NOT NULL")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_message_reactions_dm_group ON message_reactions (dm_group_message_id)")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
+	db.execMigration(ctx, "ALTER TABLE messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
+	db.execMigration(ctx, "ALTER TABLE dm_messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS encrypted BOOLEAN DEFAULT FALSE")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
+	db.execMigration(ctx, "ALTER TABLE dm_group_messages ADD COLUMN IF NOT EXISTS e2ee_meta JSONB")
+	db.execMigration(ctx, "ALTER TABLE message_reactions ADD COLUMN IF NOT EXISTS dm_group_message_id UUID REFERENCES dm_group_messages(id) ON DELETE CASCADE")
+	db.execMigration(ctx, "ALTER TABLE message_reactions ADD COLUMN IF NOT EXISTS e2ee_ciphertext TEXT")
+	db.execMigration(ctx, "ALTER TABLE message_reactions ALTER COLUMN emoji DROP NOT NULL")
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_group_reaction ON message_reactions (dm_group_message_id, user_id, emoji) WHERE dm_group_message_id IS NOT NULL")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_message_reactions_dm_group ON message_reactions (dm_group_message_id)")
 
 	// Ensure E2EE attachments table exists
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		CREATE TABLE IF NOT EXISTS e2ee_attachments (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			uploader_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -241,22 +249,22 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		)
 	`)
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_attachments_uploader ON e2ee_attachments (uploader_id)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_attachments_created ON e2ee_attachments (created_at)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_attachments_uploader ON e2ee_attachments (uploader_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_attachments_created ON e2ee_attachments (created_at)")
 
 	// Ensure composite unique indexes for message idempotency exist
-	db.Pool.Exec(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_msg_room_id ON dm_messages (dm_room_id, id)")
-	db.Pool.Exec(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_group_msg_group_id ON dm_group_messages (group_id, id)")
-	db.Pool.Exec(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_channel_msg_channel_id ON messages (channel_id, id)")
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_msg_room_id ON dm_messages (dm_room_id, id)")
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_dm_group_msg_group_id ON dm_group_messages (group_id, id)")
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_uniq_channel_msg_channel_id ON messages (channel_id, id)")
 
 	// Ensure E2EE performance indexes exist
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_devices_user ON e2ee_devices (user_id) WHERE revoked_at IS NULL")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_one_time_keys_device ON e2ee_one_time_keys (device_id) WHERE claimed_at IS NULL")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_to_device_recipient ON e2ee_to_device (recipient_device_id, created_at ASC)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_rosters_latest ON e2ee_rosters (conversation_type, conversation_id, version DESC)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_devices_user ON e2ee_devices (user_id) WHERE revoked_at IS NULL")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_one_time_keys_device ON e2ee_one_time_keys (device_id) WHERE claimed_at IS NULL")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_to_device_recipient ON e2ee_to_device (recipient_device_id, created_at ASC)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_rosters_latest ON e2ee_rosters (conversation_type, conversation_id, version DESC)")
 
 	// Ensure E2EE key backups table and envelope columns exist
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		CREATE TABLE IF NOT EXISTS e2ee_key_backups (
 			user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
 			backup_public_key TEXT NOT NULL DEFAULT '',
@@ -270,15 +278,15 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 			updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		)
 	`)
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS ciphertext TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS iv TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS salt TEXT")
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS key_count INT DEFAULT 0")
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ALTER COLUMN backup_public_key DROP NOT NULL")
-	db.Pool.Exec(ctx, "ALTER TABLE e2ee_key_backups ALTER COLUMN wrapped_private_key DROP NOT NULL")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS ciphertext TEXT")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS iv TEXT")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS salt TEXT")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ADD COLUMN IF NOT EXISTS key_count INT DEFAULT 0")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ALTER COLUMN backup_public_key DROP NOT NULL")
+	db.execMigration(ctx, "ALTER TABLE e2ee_key_backups ALTER COLUMN wrapped_private_key DROP NOT NULL")
 
 	// Ensure E2EE room keys table and indexes exist
-	db.Pool.Exec(ctx, `
+	db.execMigration(ctx, `
 		CREATE TABLE IF NOT EXISTS e2ee_room_keys (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			conversation_type VARCHAR(16) NOT NULL CHECK (conversation_type IN ('dm', 'dm_group', 'channel')),
@@ -292,8 +300,8 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 			CONSTRAINT uq_e2ee_room_keys_conv_session UNIQUE (conversation_id, session_id)
 		)
 	`)
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_conv ON e2ee_room_keys (conversation_id)")
-	db.Pool.Exec(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_session ON e2ee_room_keys (session_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_conv ON e2ee_room_keys (conversation_id)")
+	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_session ON e2ee_room_keys (session_id)")
 
 	log.Println("Database schema migration executed successfully")
 	return nil

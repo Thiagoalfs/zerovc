@@ -278,6 +278,42 @@ async function request<T>(endpoint: string, options: RequestInit = {}, isRetry =
   return data as T;
 }
 
+export async function uploadMultipart<T = { url: string; filename: string; size: number }>(
+  path: string,
+  formData: FormData,
+  fallbackError = 'Falha ao enviar arquivo'
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  const csrf = getCsrfToken();
+  if (csrf) headers['X-CSRF-Token'] = csrf;
+  const res = await fetch(`${getApiBaseUrl()}${path}`, {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: formData,
+  });
+  if (!res.ok) {
+    let msg = fallbackError;
+    try {
+      const err = await res.json();
+      if (err.error) msg = err.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+async function uploadWebPImage(path: string, file: File, fallbackError: string) {
+  const optimizedFile = await convertToWebP(file);
+  const formData = new FormData();
+  formData.append('file', optimizedFile);
+  return uploadMultipart<{ url: string; filename: string; size: number }>(
+    path,
+    formData,
+    fallbackError
+  );
+}
+
 export const api = {
   auth: {
     register: (data: { username: string; email: string; password: string; turnstile_token?: string }) =>
@@ -828,121 +864,11 @@ export const api = {
   },
 
   upload: {
-    avatar: async (file: File) => {
-      const optimizedFile = await convertToWebP(file);
-      const formData = new FormData();
-      formData.append('file', optimizedFile);
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-      const res = await fetch(`${getApiBaseUrl()}/api/upload/avatar`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: formData,
-      });
-      if (!res.ok) {
-        let msg = 'Falha ao enviar avatar';
-        try {
-          const err = await res.json();
-          if (err.error) msg = err.error;
-        } catch {}
-        throw new Error(msg);
-      }
-      return res.json() as Promise<{ url: string; filename: string; size: number }>;
-    },
-    guildIcon: async (file: File) => {
-      const optimizedFile = await convertToWebP(file);
-      const formData = new FormData();
-      formData.append('file', optimizedFile);
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-      const res = await fetch(`${getApiBaseUrl()}/api/upload/guild-icon`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: formData,
-      });
-      if (!res.ok) {
-        let msg = 'Falha ao enviar ícone do servidor';
-        try {
-          const err = await res.json();
-          if (err.error) msg = err.error;
-        } catch {}
-        throw new Error(msg);
-      }
-      return res.json() as Promise<{ url: string; filename: string; size: number }>;
-    },
-    groupIcon: async (file: File) => {
-      const optimizedFile = await convertToWebP(file);
-      const formData = new FormData();
-      formData.append('file', optimizedFile);
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-      const res = await fetch(`${getApiBaseUrl()}/api/upload/guild-icon`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: formData,
-      });
-      if (!res.ok) {
-        let msg = 'Falha ao enviar ícone do grupo';
-        try {
-          const err = await res.json();
-          if (err.error) msg = err.error;
-        } catch {}
-        throw new Error(msg);
-      }
-      return res.json() as Promise<{ url: string; filename: string; size: number }>;
-    },
-    guildBanner: async (file: File) => {
-      const optimizedFile = await convertToWebP(file);
-      const formData = new FormData();
-      formData.append('file', optimizedFile);
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-      const res = await fetch(`${getApiBaseUrl()}/api/upload/guild-banner`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: formData,
-      });
-      if (!res.ok) {
-        let msg = 'Falha ao enviar banner do servidor';
-        try {
-          const err = await res.json();
-          if (err.error) msg = err.error;
-        } catch {}
-        throw new Error(msg);
-      }
-      return res.json() as Promise<{ url: string; filename: string; size: number }>;
-    },
-    banner: async (file: File) => {
-      const optimizedFile = await convertToWebP(file);
-      const formData = new FormData();
-      formData.append('file', optimizedFile);
-      const headers: Record<string, string> = {};
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-      const res = await fetch(`${getApiBaseUrl()}/api/upload/banner`, {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: formData,
-      });
-      if (!res.ok) {
-        let msg = 'Falha ao enviar banner';
-        try {
-          const err = await res.json();
-          if (err.error) msg = err.error;
-        } catch {}
-        throw new Error(msg);
-      }
-      return res.json() as Promise<{ url: string; filename: string; size: number }>;
-    },
+    avatar: (file: File) => uploadWebPImage('/api/upload/avatar', file, 'Falha ao enviar avatar'),
+    guildIcon: (file: File) => uploadWebPImage('/api/upload/guild-icon', file, 'Falha ao enviar ícone do servidor'),
+    groupIcon: (file: File) => uploadWebPImage('/api/upload/guild-icon', file, 'Falha ao enviar ícone do grupo'),
+    guildBanner: (file: File) => uploadWebPImage('/api/upload/guild-banner', file, 'Falha ao enviar banner do servidor'),
+    banner: (file: File) => uploadWebPImage('/api/upload/banner', file, 'Falha ao enviar banner'),
     attachment: async (
       file: File,
       options?: {

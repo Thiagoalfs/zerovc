@@ -87,10 +87,10 @@ func (h *GuildHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var everyoneRoleID uuid.UUID
 	everyoneRoleQuery := `
 		INSERT INTO guild_roles (guild_id, name, color, position, permissions)
-		VALUES ($1, '@everyone', '#99aab5', 9999, 642688)
+		VALUES ($1, '@everyone', '#99aab5', 9999, $2)
 		RETURNING id
 	`
-	if err := tx.QueryRow(r.Context(), everyoneRoleQuery, guild.ID).Scan(&everyoneRoleID); err != nil {
+	if err := tx.QueryRow(r.Context(), everyoneRoleQuery, guild.ID, models.DefaultEveryonePermissions).Scan(&everyoneRoleID); err != nil {
 		http.Error(w, `{"error":"failed to create @everyone role"}`, http.StatusInternalServerError)
 		return
 	}
@@ -594,7 +594,7 @@ func (h *GuildHandler) KickMember(w http.ResponseWriter, r *http.Request) {
 	// Post-Commit Side Effects
 	h.hub.RemoveGuildMember(guildID, targetUserID)
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_REMOVE",
+		Type: models.EventGuildMemberRemove,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  targetUserID,
@@ -683,7 +683,7 @@ func (h *GuildHandler) BanMember(w http.ResponseWriter, r *http.Request) {
 	// Post-Commit Side Effects
 	h.hub.RemoveGuildMember(guildID, req.UserID)
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_BAN_ADD",
+		Type: models.EventGuildBanAdd,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  req.UserID,
@@ -751,7 +751,7 @@ func (h *GuildHandler) UnbanMember(w http.ResponseWriter, r *http.Request) {
 	h.db.Pool.Exec(r.Context(), "DELETE FROM guild_bans WHERE guild_id = $1 AND user_id = $2", guildID, targetUserID)
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_BAN_REMOVE",
+		Type: models.EventGuildBanRemove,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  targetUserID,
@@ -817,7 +817,7 @@ func (h *GuildHandler) MuteMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_UPDATE",
+		Type: models.EventGuildMemberUpdate,
 		Data: map[string]any{
 			"guild_id":    guildID,
 			"user_id":     targetUserID,
@@ -942,7 +942,7 @@ func (h *GuildHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 	// Broadcast update to all guild members
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_UPDATE",
+		Type: models.EventGuildUpdate,
 		Data: guild,
 	})
 
@@ -1025,7 +1025,7 @@ func (h *GuildHandler) Delete(w http.ResponseWriter, r *http.Request) {
 
 	// Broadcast GUILD_DELETE to all connected members before deleting
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_DELETE",
+		Type: models.EventGuildDelete,
 		Data: map[string]any{
 			"guild_id": guildID,
 		},
@@ -1080,7 +1080,7 @@ func (h *GuildHandler) Leave(w http.ResponseWriter, r *http.Request) {
 	// Remove from hub and broadcast member remove
 	h.hub.RemoveGuildMember(guildID, userID)
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_REMOVE",
+		Type: models.EventGuildMemberRemove,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  userID,
@@ -1089,7 +1089,7 @@ func (h *GuildHandler) Leave(w http.ResponseWriter, r *http.Request) {
 
 	// Also send GUILD_DELETE specifically to the user so their sidebar removes the server immediately
 	h.hub.SendToUser(userID, models.WSEvent{
-		Type: "GUILD_DELETE",
+		Type: models.EventGuildDelete,
 		Data: map[string]any{
 			"guild_id": guildID,
 		},
@@ -1441,7 +1441,7 @@ func (h *GuildHandler) TransferOwnership(w http.ResponseWriter, r *http.Request)
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_UPDATE",
+		Type: models.EventGuildUpdate,
 		Data: map[string]any{
 			"id":       guildID,
 			"owner_id": req.NewOwnerID,
@@ -1612,7 +1612,7 @@ func (h *GuildHandler) CreateEmoji(w http.ResponseWriter, r *http.Request) {
 	emoji.Creator = &creator
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_EMOJI_CREATE",
+		Type: models.EventGuildEmojiCreate,
 		Data: emoji,
 	})
 
@@ -1671,7 +1671,7 @@ func (h *GuildHandler) DeleteEmoji(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_EMOJI_DELETE",
+		Type: models.EventGuildEmojiDelete,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"id":       emojiID,
@@ -1760,7 +1760,7 @@ func (h *GuildHandler) UpdateEmoji(w http.ResponseWriter, r *http.Request) {
 	emoji.Creator = &creator
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_EMOJI_UPDATE",
+		Type: models.EventGuildEmojiUpdate,
 		Data: emoji,
 	})
 

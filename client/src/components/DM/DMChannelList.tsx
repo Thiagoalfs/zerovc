@@ -147,15 +147,6 @@ export const DMChannelList: React.FC<DMChannelListProps> = ({
     await closeRoom(roomId);
   };
 
-  const getStatusColor = (s?: string) => {
-    switch (s) {
-      case 'online': return 'bg-online';
-      case 'idle': return 'bg-idle';
-      case 'dnd': return 'bg-dnd';
-      default: return 'bg-offline';
-    }
-  };
-
   const handleUserContextMenu = (e: React.MouseEvent, targetUser?: User, roomId?: string) => {
     if (!targetUser) return;
     const isMe = targetUser.id === currentUser?.id;

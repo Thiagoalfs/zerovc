@@ -9,8 +9,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/zerovc/zerovc/backend/internal/cache"
 )
 
 type GIFItem struct {
@@ -52,16 +53,10 @@ type klipyResponse struct {
 	Data   json.RawMessage `json:"data"`
 }
 
-type cachedGIFSearch struct {
-	items     []GIFItem
-	expiresAt time.Time
-}
-
 type GIFHandler struct {
 	apiKey string
 	client *http.Client
-	cache  map[string]cachedGIFSearch
-	mu     sync.RWMutex
+	cache  *cache.TTLCache[string, []GIFItem]
 }
 
 func NewGIFHandler(apiKey string) *GIFHandler {
@@ -70,7 +65,7 @@ func NewGIFHandler(apiKey string) *GIFHandler {
 		client: &http.Client{
 			Timeout: 8 * time.Second,
 		},
-		cache: make(map[string]cachedGIFSearch),
+		cache: cache.NewTTLCache[string, []GIFItem](1000, 0),
 	}
 }
 
@@ -147,14 +142,10 @@ func (h *GIFHandler) Trending(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := fmt.Sprintf("trending_%d_%d", page, perPage)
 
-	h.mu.RLock()
-	cached, found := h.cache[cacheKey]
-	h.mu.RUnlock()
-
-	if found && time.Now().Before(cached.expiresAt) {
+	if cached, found := h.cache.Get(cacheKey); found {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Cache", "HIT")
-		_ = json.NewEncoder(w).Encode(cached.items)
+		_ = json.NewEncoder(w).Encode(cached)
 		return
 	}
 
@@ -174,23 +165,7 @@ func (h *GIFHandler) Trending(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.mu.Lock()
-	if len(h.cache) > 1000 {
-		now := time.Now()
-		for k, v := range h.cache {
-			if now.After(v.expiresAt) {
-				delete(h.cache, k)
-			}
-		}
-		if len(h.cache) > 1000 {
-			h.cache = make(map[string]cachedGIFSearch)
-		}
-	}
-	h.cache[cacheKey] = cachedGIFSearch{
-		items:     items,
-		expiresAt: time.Now().Add(10 * time.Minute),
-	}
-	h.mu.Unlock()
+	h.cache.Set(cacheKey, items, 10*time.Minute)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Cache", "MISS")
@@ -226,14 +201,10 @@ func (h *GIFHandler) Search(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := fmt.Sprintf("search_%s_%d_%d", strings.ToLower(query), page, perPage)
 
-	h.mu.RLock()
-	cached, found := h.cache[cacheKey]
-	h.mu.RUnlock()
-
-	if found && time.Now().Before(cached.expiresAt) {
+	if cached, found := h.cache.Get(cacheKey); found {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Cache", "HIT")
-		_ = json.NewEncoder(w).Encode(cached.items)
+		_ = json.NewEncoder(w).Encode(cached)
 		return
 	}
 
@@ -253,23 +224,7 @@ func (h *GIFHandler) Search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.mu.Lock()
-	if len(h.cache) > 1000 {
-		now := time.Now()
-		for k, v := range h.cache {
-			if now.After(v.expiresAt) {
-				delete(h.cache, k)
-			}
-		}
-		if len(h.cache) > 1000 {
-			h.cache = make(map[string]cachedGIFSearch)
-		}
-	}
-	h.cache[cacheKey] = cachedGIFSearch{
-		items:     items,
-		expiresAt: time.Now().Add(5 * time.Minute),
-	}
-	h.mu.Unlock()
+	h.cache.Set(cacheKey, items, 5*time.Minute)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Cache", "MISS")

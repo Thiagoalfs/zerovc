@@ -28,6 +28,7 @@ import { copyToClipboard } from '../../utils/clipboard';
 import { api, formatAssetUrl } from '../../lib/api';
 import { AvatarImage } from '../Common/AvatarImage';
 import { getUserActivity, useActivityElapsedTime, getActivityColorClass } from '../../utils/userActivity';
+import { getStatusColor } from '../../utils/userStatus';
 import { UserRolesSection } from './UserRolesSection';
 import { ModalButton } from '@/components/ui/modal-button';
 
@@ -178,32 +179,6 @@ export const UserProfileModalFocus: React.FC<UserProfileModalFocusProps> = ({
   if (!isOpen || !user) return null;
 
   const isBot = Boolean(user.is_bot);
-
-  const getStatusColor = (s?: string) => {
-    switch (s) {
-      case 'online':
-        return 'bg-online';
-      case 'idle':
-        return 'bg-idle';
-      case 'dnd':
-        return 'bg-dnd';
-      default:
-        return 'bg-offline';
-    }
-  };
-
-  const getStatusLabel = (s?: string) => {
-    switch (s) {
-      case 'online':
-        return 'Disponível';
-      case 'idle':
-        return 'Ausente';
-      case 'dnd':
-        return 'Não Perturbe';
-      default:
-        return 'Invisível / Offline';
-    }
-  };
 
   const handleSelectMutualGuild = async (guildId: string) => {
     onClose();

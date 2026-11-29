@@ -14,6 +14,7 @@ import { UserAvatar } from '../Common/UserAvatar';
 import { socket } from '../../lib/socket';
 import { useGuildStore } from '../../stores/guildStore';
 import { setActiveChat, getActiveChat } from '../../utils/activeChat';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import { User } from '../../types';
 
 interface DMChatAreaProps {
@@ -113,9 +114,8 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
       });
     }
 
-    for (const f of friends) {
-      const u = f.friend;
-      if (!u || u.id === recipient?.id) continue;
+    for (const u of getUniqueFriendUsers(friends, user?.id)) {
+      if (u.id === recipient?.id) continue;
       list.push({
         id: u.id,
         name: u.display_name || u.username,
@@ -125,7 +125,7 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
     }
 
     return list;
-  }, [recipient, friends]);
+  }, [recipient, friends, user?.id]);
 
   if (!activeRoom || !recipient) {
     return (

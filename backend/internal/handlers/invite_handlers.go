@@ -6,34 +6,28 @@ import (
 	"math/big"
 	"net/http"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
+	"github.com/zerovc/zerovc/backend/internal/cache"
 	"github.com/zerovc/zerovc/backend/internal/database"
 	"github.com/zerovc/zerovc/backend/internal/gateway"
 	"github.com/zerovc/zerovc/backend/internal/models"
 )
 
-type cachedInvite struct {
-	payload   []byte
-	expiresAt time.Time
-}
-
 type InviteHandler struct {
 	db    *database.DB
 	hub   *gateway.Hub
-	cache map[string]cachedInvite
-	mu    sync.RWMutex
+	cache *cache.TTLCache[string, []byte]
 }
 
 func NewInviteHandler(db *database.DB, hub *gateway.Hub) *InviteHandler {
 	return &InviteHandler{
 		db:    db,
 		hub:   hub,
-		cache: make(map[string]cachedInvite),
+		cache: cache.NewTTLCache[string, []byte](2000, 0),
 	}
 }
 
@@ -282,9 +276,7 @@ func (h *InviteHandler) DeleteInvite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.mu.Lock()
-	delete(h.cache, code)
-	h.mu.Unlock()
+	h.cache.Delete(code)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "code": code})
@@ -299,14 +291,11 @@ func (h *InviteHandler) GetInvite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. Check in-memory cache
-	h.mu.RLock()
-	if cached, ok := h.cache[code]; ok && time.Now().Before(cached.expiresAt) {
-		h.mu.RUnlock()
+	if payload, ok := h.cache.Get(code); ok {
 		w.Header().Set("Content-Type", "application/json")
-		w.Write(cached.payload)
+		w.Write(payload)
 		return
 	}
-	h.mu.RUnlock()
 
 	var invite models.GuildInvite
 	var guild models.Guild
@@ -350,36 +339,7 @@ func (h *InviteHandler) GetInvite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Store in cache (60s TTL, hard cap at 2000 entries)
-	now := time.Now()
-	h.mu.Lock()
-	if _, exists := h.cache[code]; !exists && len(h.cache) >= 2000 {
-		for k, v := range h.cache {
-			if now.After(v.expiresAt) {
-				delete(h.cache, k)
-			}
-		}
-		for len(h.cache) >= 2000 {
-			var oldestKey string
-			var oldestExp time.Time
-			first := true
-			for k, v := range h.cache {
-				if first || v.expiresAt.Before(oldestExp) {
-					oldestKey = k
-					oldestExp = v.expiresAt
-					first = false
-				}
-			}
-			if first {
-				break
-			}
-			delete(h.cache, oldestKey)
-		}
-	}
-	h.cache[code] = cachedInvite{
-		payload:   payload,
-		expiresAt: now.Add(60 * time.Second),
-	}
-	h.mu.Unlock()
+	h.cache.Set(code, payload, 60*time.Second)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write(payload)
@@ -476,9 +436,7 @@ func (h *InviteHandler) JoinByInvite(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if maxUses > 0 && uses+1 >= maxUses {
-			h.mu.Lock()
-			delete(h.cache, code)
-			h.mu.Unlock()
+			h.cache.Delete(code)
 		}
 	}
 
@@ -505,7 +463,7 @@ func (h *InviteHandler) JoinByInvite(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: "GUILD_MEMBER_ADD",
+		Type: models.EventGuildMemberAdd,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"member":   newMem,

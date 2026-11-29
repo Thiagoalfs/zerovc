@@ -199,26 +199,10 @@ function createTauriBridge(): ElectronAPI {
     onTrayCheckUpdates: (callback) => createTauriEventListener<void>('tray-check-updates', () => callback()),
     onUpdateProgress: (callback) => createTauriEventListener<UpdateProgress>('update-progress', callback),
     onUpdateDownloaded: (callback) => createTauriEventListener<UpdateInfo>('update-downloaded', callback),
-    onRepoUpdateAvailable: (callback) => createTauriEventListener<any>('repo-update-available', callback),
 
-    startProcessAudioCapture: async (options) => {
-      try {
-        return await tauriInvoke<{ success: boolean; error?: string }>('start_process_audio_capture', { options });
-      } catch (err: any) {
-        return { success: false, error: err?.message || 'Not supported in Tauri' };
-      }
+    sendNativeNotification: async (payload) => {
+      await tauriInvoke<void>('send_native_notification', payload);
     },
-
-    stopProcessAudioCapture: async () => {
-      try {
-        return await tauriInvoke<{ success: boolean; error?: string }>('stop_process_audio_capture');
-      } catch (err: any) {
-        return { success: false, error: err?.message || 'Not supported in Tauri' };
-      }
-    },
-
-    onProcessAudioChunk: (callback) => createTauriEventListener<Uint8Array>('process-audio-chunk', callback),
-    onProcessAudioFallback: (callback) => createTauriEventListener<{ reason: string }>('process-audio-fallback', callback),
 
     startNativeScreenShare: async (options) => {
       try {
@@ -344,8 +328,6 @@ function createTauriBridge(): ElectronAPI {
         await tauriInvoke('set_splash_colors', { colors });
       } catch {}
     },
-
-    onSplashUpdate: (callback) => createTauriEventListener<any>('splash-update', callback),
   };
 
   return cachedTauriBridge;
@@ -371,6 +353,14 @@ export const desktopBridge = {
   },
   setAudioOutputDevice: async (deviceId: string): Promise<void> => {
     await getDesktopAPI()?.setAudioOutputDevice?.(deviceId);
+  },
+  sendNativeNotification: async (payload: {
+    title: string;
+    body: string;
+    tag?: string;
+    icon?: string | null;
+  }): Promise<void> => {
+    await getDesktopAPI()?.sendNativeNotification?.(payload);
   },
 };
 

@@ -383,7 +383,7 @@ func (h *CommandHandler) processCommand(
 
 		h.hub.RemoveGuildMember(*guildID, targetID)
 		h.hub.BroadcastToGuild(*guildID, models.WSEvent{
-			Type: "GUILD_MEMBER_REMOVE",
+			Type: models.EventGuildMemberRemove,
 			Data: map[string]any{
 				"guild_id": *guildID,
 				"user_id":  targetID,
@@ -507,7 +507,7 @@ func (h *CommandHandler) processCommand(
 
 		h.hub.RemoveGuildMember(*guildID, targetID)
 		h.hub.BroadcastToGuild(*guildID, models.WSEvent{
-			Type: "GUILD_MEMBER_REMOVE",
+			Type: models.EventGuildMemberRemove,
 			Data: map[string]any{
 				"guild_id": *guildID,
 				"user_id":  targetID,
@@ -1104,7 +1104,7 @@ func (h *CommandHandler) ExecuteDMGroupCommand(w http.ResponseWriter, r *http.Re
 		}
 		if len(memberIDs) > 0 {
 			wsEvent := models.WSEvent{
-				Type: "GROUP_MESSAGE_CREATE",
+				Type: models.EventGroupMessageCreate,
 				Data: msg,
 			}
 			h.hub.BroadcastToUsers(memberIDs, wsEvent)

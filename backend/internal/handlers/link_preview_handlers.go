@@ -11,8 +11,9 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/zerovc/zerovc/backend/internal/cache"
 )
 
 type LinkMetadata struct {
@@ -29,13 +30,7 @@ type LinkMetadata struct {
 
 type LinkPreviewHandler struct {
 	client *http.Client
-	cache  map[string]cachedMetadata
-	mu     sync.RWMutex
-}
-
-type cachedMetadata struct {
-	meta      LinkMetadata
-	expiresAt time.Time
+	cache  *cache.TTLCache[string, LinkMetadata]
 }
 
 func NewLinkPreviewHandler() *LinkPreviewHandler {
@@ -106,7 +101,7 @@ func NewLinkPreviewHandler() *LinkPreviewHandler {
 				return nil
 			},
 		},
-		cache: make(map[string]cachedMetadata),
+		cache: cache.NewTTLCache[string, LinkMetadata](2000, 0),
 	}
 }
 
@@ -147,13 +142,10 @@ func (h *LinkPreviewHandler) GetMetadata(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	h.mu.RLock()
-	cached, exists := h.cache[rawTargetURL]
-	h.mu.RUnlock()
-	if exists && time.Now().Before(cached.expiresAt) {
+	if cached, exists := h.cache.Get(rawTargetURL); exists {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=3600")
-		json.NewEncoder(w).Encode(cached.meta)
+		json.NewEncoder(w).Encode(cached)
 		return
 	}
 
@@ -311,15 +303,7 @@ func (h *LinkPreviewHandler) GetMetadata(w http.ResponseWriter, r *http.Request)
 
 	// Only cache valid metadata, never cache failed anti-bot blocks
 	if meta.Title != "" || meta.ImageURL != "" || meta.VideoURL != "" {
-		h.mu.Lock()
-		if len(h.cache) > 2000 {
-			h.cache = make(map[string]cachedMetadata)
-		}
-		h.cache[rawTargetURL] = cachedMetadata{
-			meta:      meta,
-			expiresAt: time.Now().Add(2 * time.Hour),
-		}
-		h.mu.Unlock()
+		h.cache.Set(rawTargetURL, meta, 2*time.Hour)
 	}
 
 	w.Header().Set("Content-Type", "application/json")

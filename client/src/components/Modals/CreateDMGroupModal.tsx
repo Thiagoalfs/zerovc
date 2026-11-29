@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useFriendStore } from '../../stores/friendStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useAuthStore } from '../../stores/authStore';
-import { User } from '../../types';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import {
   AppModal,
   AppModalHeader,
@@ -28,16 +28,10 @@ export const CreateDMGroupModal: React.FC<CreateDMGroupModalProps> = ({
   const { friends, fetchFriends } = useFriendStore();
   const { createGroup } = useDMGroupStore();
 
-  const friendUsers = useMemo(() => {
-    const unique = new Map<string, User>();
-    for (const f of friends) {
-      const other = currentUser?.id && f.friend?.id === currentUser.id ? f.user : (f.friend || f.user);
-      if (other && other.id !== currentUser?.id && !unique.has(other.id)) {
-        unique.set(other.id, other);
-      }
-    }
-    return Array.from(unique.values());
-  }, [friends, currentUser?.id]);
+  const friendUsers = useMemo(
+    () => getUniqueFriendUsers(friends, currentUser?.id),
+    [friends, currentUser?.id]
+  );
 
   const [name, setName] = useState('');
   const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([]);

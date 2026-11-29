@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod auth_vault;
 pub mod commands;
+pub mod config;
 pub mod media_audio_in;
 pub mod media_audio_out;
 pub mod media_bridge;
@@ -12,12 +13,9 @@ pub mod screenshare;
 pub mod tray;
 pub mod updater;
 
-use audio::AudioCaptureState;
 use auth_vault::AuthVault;
-use commands::{
-    extract_valid_deep_link_path, is_allowed_origin, open_url_with_os, SplashColors,
-    REMOTE_SERVER_URL,
-};
+use commands::{extract_valid_deep_link_path, open_url_with_os, SplashColors};
+use config::{is_allowed_origin, APP_IDENTIFIER, REMOTE_SERVER_URL};
 use process_monitor::ProcessMonitorState;
 use screenshare::ScreenShareState;
 use serde::{Deserialize, Serialize};
@@ -53,7 +51,6 @@ impl Default for DesktopSettings {
 
 pub struct AppState {
     pub auth_vault: AuthVault,
-    pub audio_state: Arc<Mutex<AudioCaptureState>>,
     pub screenshare_state: Arc<Mutex<ScreenShareState>>,
     pub media_bridge: Arc<media_bridge::MediaBridge>,
     pub process_monitor: Arc<ProcessMonitorState>,
@@ -94,7 +91,7 @@ fn linux_preinit_settings_path() -> Option<PathBuf> {
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".local").join("share"))
         })?;
-    Some(base.join("xyz.safiroko.zerovc").join("settings.json"))
+    Some(base.join(APP_IDENTIFIER).join("settings.json"))
 }
 
 pub fn load_settings(app: &AppHandle) -> DesktopSettings {
@@ -203,10 +200,15 @@ pub fn run() {
 
     let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
         .on_navigation(|webview, url| {
-            if url.scheme() == "https"
-                && url.host_str() == Some("zerovc.safiroko.xyz")
-                && (url.path() == "/__turnstile_done" || url.path() == "/__turnstile_cancel")
-            {
+            let is_remote_turnstile = Url::parse(REMOTE_SERVER_URL)
+                .map(|remote| {
+                    url.scheme() == remote.scheme()
+                        && url.host_str() == remote.host_str()
+                        && url.port_or_known_default() == remote.port_or_known_default()
+                })
+                .unwrap_or(false)
+                && (url.path() == "/__turnstile_done" || url.path() == "/__turnstile_cancel");
+            if is_remote_turnstile {
                 let token = if url.path() == "/__turnstile_done" {
                     url.query_pairs()
                         .find(|(k, _)| k == "token")
@@ -263,7 +265,6 @@ pub fn run() {
 
     let app_state = AppState {
         auth_vault: AuthVault::new(),
-        audio_state: Arc::new(Mutex::new(AudioCaptureState::default())),
         screenshare_state,
         media_bridge,
         process_monitor: Arc::new(ProcessMonitorState::default()),
@@ -447,8 +448,6 @@ pub fn run() {
             commands::relaunch_app,
             commands::register_global_shortcut,
             commands::unregister_all_shortcuts,
-            commands::start_process_audio_capture,
-            commands::stop_process_audio_capture,
             commands::list_audio_sinks_cmd,
             commands::set_default_audio_sink_cmd,
             commands::start_native_screenshare,
@@ -502,10 +501,6 @@ pub fn run() {
                         {
                             let mut ss = state.screenshare_state.lock().await;
                             ss.stop_immediate().await;
-                        }
-                        {
-                            let mut aud = state.audio_state.lock().await;
-                            aud.stop();
                         }
                         state.media_bridge.disconnect().await;
                     });

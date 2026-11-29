@@ -21,6 +21,7 @@ import { VoiceControlBar } from './VoiceControlBar';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useFriendStore } from '../../stores/friendStore';
+import { getUniqueFriendUsers } from '../../utils/friends';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useGuildStore } from '../../stores/guildStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -282,7 +283,9 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
     : null;
 
   const friends = useFriendStore.getState().friends;
-  const friendUser = friends?.find((f) => f.user?.id === targetParticipant?.identity || f.id === targetParticipant?.identity)?.user;
+  const friendUser = getUniqueFriendUsers(friends, user?.id).find(
+    (u) => u.id === targetParticipant?.identity
+  );
 
   const resolvedUser: User | null =
     (isLocal || targetParticipant?.identity === user?.id ? user : null) ||

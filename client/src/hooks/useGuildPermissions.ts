@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { useAuthStore } from '../stores/authStore';
 import { useGuildStore } from '../stores/guildStore';
 import { Guild, User, Role, Permissions } from '../types';
+import { resolveMemberPermissions } from '../utils/permissions';
 
 export interface GuildPermissionsResult {
   currentUserRoles: Role[];
@@ -63,47 +64,12 @@ export function useGuildPermissions(customGuild?: Guild | null): GuildPermission
       };
     }
 
-    const isCurrentOwner = Boolean(
-      user.id && guild.owner_id && String(user.id).toLowerCase() === String(guild.owner_id).toLowerCase()
-    );
-    const currentMember = guild.members?.find(
-      (m) => String(m.id).toLowerCase() === String(user.id).toLowerCase()
-    );
-    const rawRoles = (currentMember?.roles && currentMember.roles.length > 0)
-      ? currentMember.roles
-      : (user.roles || []);
-
-    const everyoneRole = guild.roles?.find((r) => r.name === '@everyone');
-    let currentUserPerms = Number(everyoneRole?.permissions || 0);
-
-    // Resolve roles against live guild.roles to ensure updated permissions are applied immediately
-    const currentUserRoles: Role[] = [];
-    const seenRoleIds = new Set<string>();
-
-    rawRoles.forEach((r: any) => {
-      if (!r) return;
-      const roleId = typeof r === 'string' ? r : r.id;
-      if (roleId && seenRoleIds.has(String(roleId))) return;
-      if (roleId) seenRoleIds.add(String(roleId));
-
-      const liveRole = guild.roles?.find((gr) => String(gr.id) === String(roleId));
-      const finalRole = liveRole ? { ...r, ...liveRole } : r;
-      currentUserRoles.push(finalRole);
-      currentUserPerms |= Number(finalRole.permissions || 0);
-    });
-
-    // Highest role position (lower number = higher hierarchy).
-    // Owner is always -1. For non-owners, @everyone is excluded so custom roles determine rank.
-    let currentUserHighestPos = isCurrentOwner ? -1 : 999999;
-    if (!isCurrentOwner) {
-      currentUserRoles.forEach((r) => {
-        if (!r || r.name === '@everyone') return;
-        const pos = typeof r.position === 'number' ? r.position : 999999;
-        if (pos < currentUserHighestPos) {
-          currentUserHighestPos = pos;
-        }
-      });
-    }
+    const {
+      isOwner: isCurrentOwner,
+      roles: currentUserRoles,
+      permissions: currentUserPerms,
+      highestPos: currentUserHighestPos,
+    } = resolveMemberPermissions(guild, user);
 
     const hasAdmin = isCurrentOwner || (currentUserPerms & Permissions.ADMINISTRATOR) !== 0;
     const canManageGuild = isCurrentOwner || hasAdmin || (currentUserPerms & Permissions.MANAGE_GUILD) !== 0;
@@ -129,21 +95,9 @@ export function useGuildPermissions(customGuild?: Guild | null): GuildPermission
         };
       }
       const isMe = String(targetUser.id).toLowerCase() === String(user.id).toLowerCase();
-      const isTargetOwner = String(targetUser.id).toLowerCase() === String(guild.owner_id).toLowerCase();
-
-      const targetMember = guild.members?.find((m) => String(m.id).toLowerCase() === String(targetUser.id).toLowerCase()) || targetUser;
-      let targetHighestPos = 999999;
-      const targetRoles = (targetMember as any).roles || [];
-      targetRoles.forEach((r: any) => {
-        if (!r) return;
-        const roleId = typeof r === 'string' ? r : r.id;
-        const liveRole = guild.roles?.find((gr) => String(gr.id) === String(roleId)) || r;
-        if (liveRole.name === '@everyone') return;
-        const pos = typeof liveRole.position === 'number' ? liveRole.position : 999999;
-        if (pos < targetHighestPos) {
-          targetHighestPos = pos;
-        }
-      });
+      const targetResolved = resolveMemberPermissions(guild, targetUser);
+      const isTargetOwner = targetResolved.isOwner;
+      const targetHighestPos = targetResolved.highestPos;
 
       const isHierarchyAllowed = !isMe && !isTargetOwner && (isCurrentOwner || currentUserHighestPos < targetHighestPos);
 

@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use crate::commands::open_url_with_os;
+#[cfg(target_os = "linux")]
+use crate::config::{GITHUB_RELEASE_REPO, REMOTE_SERVER_URL};
 use crate::AppState;
 #[cfg(any(target_os = "linux", test))]
 use base64::Engine;
@@ -185,12 +187,12 @@ async fn download_and_install_linux_package(app: &AppHandle, version: &str) -> R
     use std::os::unix::fs::PermissionsExt;
 
     let Some(pkg_kind) = detect_linux_pkg_kind() else {
-        let _ = open_url_with_os("https://zerovc.safiroko.xyz/download");
+        let _ = open_url_with_os(&format!("{REMOTE_SERVER_URL}/download"));
         return Err("linux-package-manual-update".to_string());
     };
 
     if !command_exists("pkexec") || (!command_exists("curl") && !command_exists("wget")) {
-        let _ = open_url_with_os("https://zerovc.safiroko.xyz/download");
+        let _ = open_url_with_os(&format!("{REMOTE_SERVER_URL}/download"));
         return Err("linux-package-manual-update".to_string());
     }
 
@@ -206,7 +208,7 @@ async fn download_and_install_linux_package(app: &AppHandle, version: &str) -> R
         format!("v{version}")
     };
     let download_url =
-        format!("https://github.com/Thiagoalfs/zerovc/releases/download/{tag}/{file_name}");
+        format!("https://github.com/{GITHUB_RELEASE_REPO}/releases/download/{tag}/{file_name}");
     let sig_url = format!("{download_url}.sig");
 
     let cache_dir = app
@@ -244,7 +246,7 @@ async fn download_and_install_linux_package(app: &AppHandle, version: &str) -> R
     if let Err(err) = download_file_to(&download_url, &dest_path).await {
         let _ = tokio::fs::remove_file(&dest_path).await;
         return Err(if err == "linux-package-manual-update" {
-            let _ = open_url_with_os("https://zerovc.safiroko.xyz/download");
+            let _ = open_url_with_os(&format!("{REMOTE_SERVER_URL}/download"));
             err
         } else {
             format!("Falha ao baixar {file_name} ({tag})")

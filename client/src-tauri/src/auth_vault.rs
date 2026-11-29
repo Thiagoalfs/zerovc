@@ -1,3 +1,4 @@
+use crate::config::{is_allowed_origin, APP_IDENTIFIER, REMOTE_SERVER_URL};
 use rustls::pki_types::ServerName;
 use rustls::ClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
@@ -10,7 +11,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, Semaphore};
 use tokio_rustls::TlsConnector;
 
-const KEYRING_SERVICE: &str = "xyz.safiroko.zerovc";
+const KEYRING_SERVICE: &str = APP_IDENTIFIER;
 const KEYRING_ACCOUNT: &str = "auth-token";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 64;
@@ -333,17 +334,6 @@ struct ParsedHead {
     has_authorization: bool,
 }
 
-fn is_allowed_desktop_origin(origin: &str) -> bool {
-    matches!(
-        origin,
-        "http://tauri.localhost"
-            | "https://tauri.localhost"
-            | "tauri://localhost"
-            | "http://localhost:5173"
-            | "https://zerovc.safiroko.xyz"
-    )
-}
-
 fn extract_path_secret(raw_request_line: &str) -> Result<(String, Option<String>), &'static str> {
     let mut parts = raw_request_line.split(' ');
     let method = parts.next().filter(|s| !s.is_empty()).ok_or("malformed request line")?;
@@ -529,13 +519,11 @@ fn is_allowed_proxy_target(target: &str, configured_upstream: Option<&str>) -> b
     let Ok((t_host, t_port, t_tls)) = parse_upstream_target(target) else {
         return false;
     };
-    if let Some(cfg) = configured_upstream {
-        let Ok((c_host, c_port, c_tls)) = parse_upstream_target(cfg) else {
-            return false;
-        };
-        return t_host.eq_ignore_ascii_case(&c_host) && t_port == c_port && t_tls == c_tls;
-    }
-    t_host.eq_ignore_ascii_case("zerovc.safiroko.xyz") && t_port == 443 && t_tls
+    let cfg = configured_upstream.unwrap_or(REMOTE_SERVER_URL);
+    let Ok((c_host, c_port, c_tls)) = parse_upstream_target(cfg) else {
+        return false;
+    };
+    t_host.eq_ignore_ascii_case(&c_host) && t_port == c_port && t_tls == c_tls
 }
 
 async fn forward_with_cors_headers<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -731,7 +719,7 @@ async fn handle_proxy_connection(
         let Some(allow_origin) = parsed
             .origin
             .as_deref()
-            .filter(|o| is_allowed_desktop_origin(o))
+            .filter(|o| is_allowed_origin(o))
         else {
             let _ = client
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden")

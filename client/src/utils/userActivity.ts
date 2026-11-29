@@ -3,6 +3,36 @@ import { User, Guild, Channel, Permissions, VoiceSession } from '../types';
 import { useVoiceStore } from '../stores/voiceStore';
 import { useGuildStore } from '../stores/guildStore';
 import { serverTimeToClientTime } from './timeSync';
+import { evaluateChannelPermission } from './permissions';
+
+/**
+ * Returns true for process/activity names that should never be broadcast or displayed as a game/activity (e.g. OBS Studio).
+ */
+export function isIgnoredActivityName(name?: string | null): boolean {
+  if (!name) return false;
+  return name.toLowerCase().includes('obs');
+}
+
+/**
+ * Resolves icon overrides for specific games/activities (e.g. replacing Java/ICO/RAWG Minecraft icons with local asset).
+ */
+export function resolveActivityIconOverride(
+  name?: string | null,
+  currentIcon?: string | null
+): string | undefined {
+  const normalized = (name || '').trim().toLowerCase();
+  if (normalized === 'minecraft') {
+    if (
+      !currentIcon ||
+      currentIcon.includes('java') ||
+      currentIcon.startsWith('data:image/x-icon') ||
+      currentIcon.includes('games/minecraft')
+    ) {
+      return '/assets/minecraft.webp';
+    }
+  }
+  return currentIcon ?? undefined;
+}
 
 export interface DisplayedActivity {
   kind: 'game' | 'music' | 'other' | 'call';
@@ -17,103 +47,6 @@ export interface DisplayedActivity {
   guildName?: string;
   guildIcon?: string;
   participantCount?: number;
-}
-
-/**
- * Evaluates whether the current user has a specific permission flag in a guild channel,
- * combining guild role permissions, Administrator bypass, category overwrites, and channel overwrites.
- */
-function evaluateChannelPermission(
-  ch: Channel | null | undefined,
-  guild: Guild | null | undefined,
-  currentUser: User | null | undefined,
-  flag: number,
-  defaultNoChannel?: boolean
-): boolean {
-  if (!guild || !currentUser) return false;
-  if (!ch && defaultNoChannel !== undefined) return defaultNoChannel;
-
-  // Server owner always has full access
-  if (guild.owner_id === currentUser.id) return true;
-
-  const currentMember = (guild.members || []).find((m) => String(m.id) === String(currentUser.id));
-  const userRoles = (currentMember?.roles || []).map((r: any) => {
-    const roleId = typeof r === 'string' ? r : r?.id;
-    const fullRole = (guild.roles || []).find((gr) => String(gr.id) === String(roleId));
-    if (fullRole) {
-      return typeof r === 'object' && r !== null
-        ? { ...r, ...fullRole, id: roleId }
-        : { ...fullRole, id: roleId };
-    }
-    return typeof r === 'object' && r !== null ? r : { id: roleId };
-  });
-
-  const everyoneRole = (guild.roles || []).find((r) => r.name === '@everyone');
-  let userPerms = everyoneRole ? Number(everyoneRole.permissions || 0) : 0;
-  userRoles.forEach((r: any) => {
-    userPerms |= Number(r?.permissions || 0);
-  });
-
-  // Administrator bypasses restrictions
-  if ((userPerms & Permissions.ADMINISTRATOR) !== 0) {
-    return true;
-  }
-
-  let hasPerm: boolean;
-  if (flag === Permissions.VIEW_CHANNEL && ch?.is_private) {
-    hasPerm =
-      ch.role_ids && ch.role_ids.length > 0
-        ? userRoles.some((r: any) => ch.role_ids?.some((id) => String(id) === String(r?.id)))
-        : false;
-  } else {
-    hasPerm = (userPerms & flag) !== 0;
-  }
-
-  const applyOverwrites = (targetCh: Channel | undefined, current: boolean): boolean => {
-    if (!targetCh?.permission_overwrites?.length) return current;
-    let result = current;
-
-    if (everyoneRole) {
-      const ow = targetCh.permission_overwrites.find(
-        (o) => String(o.role_id) === String(everyoneRole.id)
-      );
-      if (ow) {
-        if ((ow.deny & flag) !== 0) result = false;
-        if ((ow.allow & flag) !== 0) result = true;
-      }
-    }
-
-    let roleDeny = false;
-    let roleAllow = false;
-    userRoles.forEach((r: any) => {
-      const roleId = typeof r === 'string' ? r : r?.id;
-      if (!roleId) return;
-      if (everyoneRole && String(roleId) === String(everyoneRole.id)) return;
-      const ow = targetCh.permission_overwrites?.find((o) => String(o.role_id) === String(roleId));
-      if (ow) {
-        if ((ow.deny & flag) !== 0) roleDeny = true;
-        if ((ow.allow & flag) !== 0) roleAllow = true;
-      }
-    });
-
-    if (roleDeny) result = false;
-    if (roleAllow) result = true;
-
-    return result;
-  };
-
-  if (ch?.category_id) {
-    const categoryCh = (guild.channels || []).find(
-      (c) => String(c.id) === String(ch.category_id)
-    );
-    hasPerm = applyOverwrites(categoryCh, hasPerm);
-  }
-
-  if (ch) {
-    hasPerm = applyOverwrites(ch, hasPerm);
-  }
-
-  return hasPerm;
 }
 
 /**
@@ -317,17 +250,12 @@ export function getUserActivity(
   if (user.status === 'offline') return null;
 
   const rawCustomAct = user.custom_activity;
-  const customAct = rawCustomAct && rawCustomAct.name !== 'OBS Studio' ? rawCustomAct : undefined;
+  const customAct = rawCustomAct && !isIgnoredActivityName(rawCustomAct.name) ? rawCustomAct : undefined;
   const showActivity = user.show_activity_status !== false;
 
   // 1. JOGO (Prioridade Máxima)
   if (showActivity && customAct && customAct.type === 'playing' && customAct.name) {
-    let iconUrl = customAct.icon_url;
-    if (customAct.name.toLowerCase() === 'minecraft') {
-      if (!iconUrl || iconUrl.includes('java') || iconUrl.startsWith('data:image/x-icon') || iconUrl.includes('games/minecraft')) {
-        iconUrl = '/assets/minecraft.webp';
-      }
-    }
+    const iconUrl = resolveActivityIconOverride(customAct.name, customAct.icon_url);
     return {
       kind: 'game',
       type: 'playing',

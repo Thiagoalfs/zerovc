@@ -152,6 +152,16 @@ const (
 	PermSendTTS             int64 = 1 << 17 // 131072: Permitir TTS
 	PermMoveMembers         int64 = 1 << 18 // 262144: Mover Membros entre canais de voz
 	PermUseCommands         int64 = 1 << 19 // 524288: Usar Comandos de Barra
+
+	// DefaultEveryonePermissions is the baseline bitmask assigned to @everyone (642688).
+	DefaultEveryonePermissions int64 = PermSendMessages |
+		PermAttachFiles |
+		PermConnectVoice |
+		PermSpeakVoice |
+		PermViewChannel |
+		PermStreamVoice |
+		PermCreateInstantInvite |
+		PermUseCommands
 )
 
 type ChannelPermissionOverwrite struct {
@@ -415,6 +425,17 @@ const (
 	EventPresenceUpdate         WSEventType = "PRESENCE_UPDATE"
 	EventVoiceStateUpdate       WSEventType = "VOICE_STATE_UPDATE"
 	EventGuildCreate            WSEventType = "GUILD_CREATE"
+	EventGuildUpdate            WSEventType = "GUILD_UPDATE"
+	EventGuildDelete            WSEventType = "GUILD_DELETE"
+	EventGuildMemberAdd         WSEventType = "GUILD_MEMBER_ADD"
+	EventGuildMemberUpdate      WSEventType = "GUILD_MEMBER_UPDATE"
+	EventGuildMemberRemove      WSEventType = "GUILD_MEMBER_REMOVE"
+	EventGuildBanAdd            WSEventType = "GUILD_BAN_ADD"
+	EventGuildBanRemove         WSEventType = "GUILD_BAN_REMOVE"
+	EventGuildRolesReorder      WSEventType = "GUILD_ROLES_REORDER"
+	EventGuildEmojiCreate       WSEventType = "GUILD_EMOJI_CREATE"
+	EventGuildEmojiUpdate       WSEventType = "GUILD_EMOJI_UPDATE"
+	EventGuildEmojiDelete       WSEventType = "GUILD_EMOJI_DELETE"
 	EventChannelCreate          WSEventType = "CHANNEL_CREATE"
 	EventChannelUpdate          WSEventType = "CHANNEL_UPDATE"
 	EventChannelDelete          WSEventType = "CHANNEL_DELETE"
@@ -425,6 +446,11 @@ const (
 	EventDMMessageDelete        WSEventType = "DM_MESSAGE_DELETE"
 	EventDMReactionAdd          WSEventType = "DM_REACTION_ADD"
 	EventDMReactionRemove       WSEventType = "DM_REACTION_REMOVE"
+	EventGroupUpdate            WSEventType = "GROUP_UPDATE"
+	EventGroupLeave             WSEventType = "GROUP_LEAVE"
+	EventGroupMessageCreate     WSEventType = "GROUP_MESSAGE_CREATE"
+	EventGroupMessageUpdate     WSEventType = "GROUP_MESSAGE_UPDATE"
+	EventGroupMessageDelete     WSEventType = "GROUP_MESSAGE_DELETE"
 	EventRoleCreate             WSEventType = "ROLE_CREATE"
 	EventRoleUpdate             WSEventType = "ROLE_UPDATE"
 	EventRoleDelete             WSEventType = "ROLE_DELETE"
@@ -432,6 +458,7 @@ const (
 	EventCallIncoming           WSEventType = "CALL_INCOMING"
 	EventCallAccept             WSEventType = "CALL_ACCEPT"
 	EventCallReject             WSEventType = "CALL_REJECT"
+	EventCallLeave              WSEventType = "CALL_LEAVE"
 	EventAuditLogCreate         WSEventType = "AUDIT_LOG_CREATE"
 	EventChannelAck             WSEventType = "CHANNEL_ACK"
 	EventSessionRevoked         WSEventType = "SESSION_REVOKED"

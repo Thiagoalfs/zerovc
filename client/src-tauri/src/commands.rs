@@ -1,7 +1,5 @@
-use crate::audio::{
-    list_audio_sinks, set_default_audio_sink, start_process_audio_capture as audio_start,
-    stop_process_audio_capture as audio_stop, AudioCaptureOptions, AudioCaptureResult, AudioSinkInfo,
-};
+use crate::audio::{list_audio_sinks, set_default_audio_sink, AudioSinkInfo};
+use crate::config::REMOTE_SERVER_URL;
 use crate::process_monitor::{
     collect_running_process_names, is_any_process_running, scan_processes_once, DetectedActivity,
     StreamerSoftwareStatus,
@@ -20,25 +18,6 @@ use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut};
 use tauri_plugin_notification::NotificationExt;
 use url::Url;
-
-pub const REMOTE_SERVER_URL: &str = "https://zerovc.safiroko.xyz";
-pub const ALLOWED_ORIGINS: &[&str] = &[
-    "https://zerovc.safiroko.xyz",
-    "http://localhost:5173",
-    "http://tauri.localhost",
-    "https://tauri.localhost",
-];
-
-pub fn is_allowed_origin(raw_url: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw_url) else {
-        return false;
-    };
-    if parsed.scheme() == "tauri" && parsed.host_str() == Some("localhost") {
-        return true;
-    }
-    let origin = parsed.origin().ascii_serialization();
-    ALLOWED_ORIGINS.contains(&origin.as_str())
-}
 
 pub fn validate_external_url(raw_url: &str) -> Result<Url, String> {
     if raw_url.chars().any(|c| c.is_control()) {
@@ -311,22 +290,6 @@ pub async fn unregister_all_shortcuts(
     let mut map = state.registered_shortcuts.lock().await;
     map.clear();
     Ok(ok)
-}
-
-#[tauri::command]
-pub async fn start_process_audio_capture(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    options: Option<AudioCaptureOptions>,
-) -> Result<AudioCaptureResult, String> {
-    Ok(audio_start(&app, state.audio_state.clone(), options).await)
-}
-
-#[tauri::command]
-pub async fn stop_process_audio_capture(
-    state: State<'_, AppState>,
-) -> Result<AudioCaptureResult, String> {
-    Ok(audio_stop(state.audio_state.clone()).await)
 }
 
 #[tauri::command]
@@ -723,16 +686,6 @@ pub async fn media_get_diagnostic_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_is_allowed_origin() {
-        assert!(is_allowed_origin("https://zerovc.safiroko.xyz/channels/1"));
-        assert!(is_allowed_origin("http://localhost:5173/invite/abc"));
-        assert!(!is_allowed_origin("https://evil.example.com/"));
-        assert!(!is_allowed_origin("http://zerovc.safiroko.xyz/"));
-        assert!(!is_allowed_origin("javascript:alert(1)"));
-        assert!(!is_allowed_origin("not a url"));
-    }
 
     #[test]
     fn test_validate_external_url() {
