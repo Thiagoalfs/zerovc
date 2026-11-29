@@ -77,7 +77,7 @@ export const MessageEmbedCard: React.FC<MessageEmbedCardProps> = ({
   return (
     <div
       style={{ borderLeftColor: borderColor }}
-      className="inline-flex flex-col w-fit max-w-[95%] sm:max-w-[480px] min-w-[240px] bg-background-dark/90 backdrop-blur-sm border border-white/5 border-l-4 rounded-xl p-3.5 sm:p-4 my-1.5 shadow-md gap-2.5 text-xs text-gray-200 select-text"
+      className="inline-flex flex-col w-fit max-w-[95%] sm:max-w-[480px] min-w-[240px] bg-background-dark border border-white/5 border-l-4 rounded-xl p-3.5 sm:p-4 my-1.5 shadow-md gap-2.5 text-xs text-gray-200 select-text"
     >
       {/* Author */}
       {embed.author && (

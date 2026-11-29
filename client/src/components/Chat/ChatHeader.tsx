@@ -81,7 +81,7 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
       className={`h-14 md:h-12 px-3 md:px-4 flex items-center justify-between select-none flex-shrink-0 w-full cursor-default ${
         isCallVariant
           ? 'bg-transparent z-10'
-          : 'border-b border-black/20 md:border-white/5 shadow-sm z-20 bg-background-dark/95 backdrop-blur-sm sticky top-0'
+          : 'border-b border-black/20 md:border-white/5 shadow-sm z-20 bg-background-dark sticky top-0'
       }`}
     >
       {/* Left side: Mobile drawer toggle & identity */}

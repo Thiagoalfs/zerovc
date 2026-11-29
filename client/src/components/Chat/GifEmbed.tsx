@@ -115,7 +115,7 @@ export const GifEmbed: React.FC<GifEmbedProps> = ({
             e.stopPropagation();
             toggleFavorite(src);
           }}
-          className={`absolute top-2 right-2 p-1.5 rounded-xl backdrop-blur-md transition-all shadow-md cursor-pointer z-10 ${
+          className={`absolute top-2 right-2 p-1.5 rounded-xl transition-all shadow-md cursor-pointer z-10 ${
             favorited
               ? 'bg-amber-500 text-white opacity-100'
               : 'bg-black/60 text-white/70 hover:text-white hover:bg-black/90 opacity-0 group-hover/gif:opacity-100'

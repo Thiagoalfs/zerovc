@@ -1,7 +1,8 @@
-import React from 'react';
-import { Check } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Check, Search } from 'lucide-react';
 import { User } from '../../types';
 import { UserAvatar } from '../Common/UserAvatar';
+import { AppInput } from '@/components/ui/app-input';
 import {
   MODAL_DESCRIPTION_CLASS,
   MODAL_FIELD_LABEL_CLASS,
@@ -24,6 +25,18 @@ export const FriendMultiSelect: React.FC<FriendMultiSelectProps> = ({
   emptyMessage,
   label = 'Selecione Amigos',
 }) => {
+  const [search, setSearch] = useState('');
+
+  const filteredFriends = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    if (!query) return friends;
+    return friends.filter((f) => {
+      const displayName = (f.display_name || '').toLowerCase();
+      const username = f.username.toLowerCase();
+      return displayName.includes(query) || username.includes(query);
+    });
+  }, [friends, search]);
+
   return (
     <div>
       <div className="flex items-center justify-between mb-2">
@@ -31,13 +44,28 @@ export const FriendMultiSelect: React.FC<FriendMultiSelectProps> = ({
         <span className={MODAL_DESCRIPTION_CLASS}>{counterText}</span>
       </div>
 
-      {friends.length === 0 ? (
-        <div className="p-6 text-center border border-dashed border-white/10 rounded-xl">
-          <p className="text-xs text-gray-400">{emptyMessage}</p>
-        </div>
-      ) : (
-        <div className="max-h-56 overflow-y-auto space-y-1 pr-1 no-scrollbar">
-          {friends.map((friendUser) => {
+      <AppInput
+        type="text"
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') e.preventDefault();
+        }}
+        placeholder="Buscar amigos..."
+        leftIcon={<Search className="w-4 h-4" />}
+        containerClassName="mb-2.5"
+        className="py-2 text-xs"
+      />
+
+      <div className="h-60 overflow-y-auto space-y-1 pr-1">
+        {filteredFriends.length === 0 ? (
+          <div className="h-full flex items-center justify-center p-6 text-center border border-dashed border-white/10 rounded-xl">
+            <p className="text-xs text-gray-400">
+              {friends.length === 0 ? emptyMessage : 'Nenhum amigo encontrado.'}
+            </p>
+          </div>
+        ) : (
+          filteredFriends.map((friendUser) => {
             const isSelected = selectedIds.includes(friendUser.id);
             return (
               <div
@@ -70,9 +98,9 @@ export const FriendMultiSelect: React.FC<FriendMultiSelectProps> = ({
                 </div>
               </div>
             );
-          })}
-        </div>
-      )}
+          })
+        )}
+      </div>
     </div>
   );
 };

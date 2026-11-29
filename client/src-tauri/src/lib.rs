@@ -321,6 +321,7 @@ pub fn run() {
 
             // Load persisted settings
             let loaded_settings = load_settings(&handle);
+            let hw_accel_enabled = loaded_settings.hardware_acceleration;
             if let Some(state) = handle.try_state::<AppState>() {
                 if let Ok(mut guard) = state.settings.try_lock() {
                     *guard = loaded_settings;
@@ -354,11 +355,11 @@ pub fn run() {
 
             #[cfg(target_os = "linux")]
             if let Some(win) = handle.get_webview_window("main") {
-                let _ = win.with_webview(|platform_webview| {
+                let _ = win.with_webview(move |platform_webview| {
                     use webkit2gtk::glib::ObjectExt;
                     use webkit2gtk::{
-                        DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt,
-                        UserMediaPermissionRequest, WebViewExt,
+                        DeviceInfoPermissionRequest, HardwareAccelerationPolicy,
+                        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt,
                     };
                     let wv = platform_webview.inner();
                     if let Some(settings) = wv.settings() {
@@ -366,6 +367,12 @@ pub fn run() {
                         settings.set_enable_webrtc(true);
                         settings.set_enable_media_stream(true);
                         settings.set_enable_webaudio(true);
+                        settings.set_enable_smooth_scrolling(true);
+                        if hw_accel_enabled {
+                            settings.set_hardware_acceleration_policy(
+                                HardwareAccelerationPolicy::Always,
+                            );
+                        }
                         eprintln!(
                             "[WebKitGTK] WebRTC was={}, now={}",
                             was_webrtc,

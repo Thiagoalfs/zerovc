@@ -128,6 +128,8 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
   const prevKeyRef = useRef<string | null>(null);
   const isAutoScrollingRef = useRef<boolean>(false);
   const cancelRestoreRef = useRef<(() => void) | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const userScrolledRef = useRef<boolean>(false);
   const conversationKeyRef = useRef(conversationKey);
   conversationKeyRef.current = conversationKey;
 
@@ -153,6 +155,10 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
     return () => {
       cancelRestoreRef.current?.();
       cancelRestoreRef.current = null;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
     };
   }, []);
 
@@ -219,39 +225,60 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
     const content = contentRef.current;
     if (!container || !content || typeof ResizeObserver === 'undefined') return;
 
-    // Keep pinned to bottom when async embeds, link previews, E2EE decrypts, or viewport resizes change height
+    userScrolledRef.current = false;
+    const markUserScrolled = () => {
+      userScrolledRef.current = true;
+      observer.disconnect();
+    };
+
+    // Only pin late-loading embeds/previews during the initial settle window, and stop immediately once user scrolls
     const observer = new ResizeObserver(() => {
-      if (isInitialLoadRef.current || prevScrollHeightRef.current !== null) return;
+      if (userScrolledRef.current || isInitialLoadRef.current || prevScrollHeightRef.current !== null) return;
       if (shouldAutoScrollToBottom(conversationKey)) {
         container.scrollTop = container.scrollHeight;
       }
     });
     observer.observe(content);
     observer.observe(container);
-    return () => observer.disconnect();
+    container.addEventListener('wheel', markUserScrolled, { passive: true, once: true });
+    container.addEventListener('touchstart', markUserScrolled, { passive: true, once: true });
+    container.addEventListener('pointerdown', markUserScrolled, { passive: true, once: true });
+
+    const settleTimer = setTimeout(() => observer.disconnect(), 1500);
+    return () => {
+      clearTimeout(settleTimer);
+      observer.disconnect();
+      container.removeEventListener('wheel', markUserScrolled);
+      container.removeEventListener('touchstart', markUserScrolled);
+      container.removeEventListener('pointerdown', markUserScrolled);
+    };
   }, [conversationKey]);
 
   const handleMediaLoad = useCallback(() => {
     const container = scrollContainerRef.current;
     if (!container) return;
     const isNearBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 400;
-    if (isNearBottom || shouldAutoScrollToBottom(conversationKeyRef.current)) {
+    if (isNearBottom || (!userScrolledRef.current && shouldAutoScrollToBottom(conversationKeyRef.current))) {
       scrollToBottom(false);
     }
   }, [scrollToBottom]);
 
   const handleScroll = () => {
-    const container = scrollContainerRef.current;
-    if (!container) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const container = scrollContainerRef.current;
+      if (!container) return;
 
-    if (!isInitialLoadRef.current && !isLoadingMessages) {
-      saveChatScrollPosition(conversationKey, container);
-    }
+      if (!isInitialLoadRef.current && !isLoadingMessages) {
+        saveChatScrollPosition(conversationKey, container);
+      }
 
-    if (container.scrollTop < 60 && !isLoadingMoreMessages && hasMore) {
-      prevScrollHeightRef.current = container.scrollHeight;
-      onLoadMore();
-    }
+      if (container.scrollTop < 60 && !isLoadingMoreMessages && hasMore) {
+        prevScrollHeightRef.current = container.scrollHeight;
+        onLoadMore();
+      }
+    });
   };
 
   const parsedSearch = useMemo(() => parseSearchQuery(appliedSearchQuery), [appliedSearchQuery]);
@@ -332,7 +359,12 @@ export const ConversationView: React.FC<ConversationViewProps> = ({
           <div
             ref={scrollContainerRef}
             onScroll={handleScroll}
-            style={{ overflowAnchor: 'none' }}
+            style={{
+              overflowAnchor: 'none',
+              contain: 'layout paint',
+              willChange: 'scroll-position',
+              transform: 'translateZ(0)',
+            }}
             className="flex-1 overflow-y-auto px-2 md:px-4 py-3 chat-scrollbar"
           >
             <div ref={contentRef}>

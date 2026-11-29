@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { Shield } from 'lucide-react';
 import { useFriendStore } from '../../stores/friendStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -107,15 +106,6 @@ export const AddDMGroupMembersModal: React.FC<AddDMGroupMembersModalProps> = ({
 
       <AppModalBody onSubmit={handleAdd}>
           {error && <InlineAlert variant="error">{error}</InlineAlert>}
-
-          {group.e2ee_enabled && (
-            <InlineAlert variant="info" icon={<Shield className="w-4 h-4 text-brand-400" />}>
-              <p className="font-semibold text-white">Grupo Criptografado (E2EE)</p>
-              <p className="text-[11px] text-gray-300 leading-tight mt-0.5">
-                Novos membros não terão acesso a mensagens anteriores.
-              </p>
-            </InlineAlert>
-          )}
 
           {maxAddable === 0 && (
             <InlineAlert variant="warning">

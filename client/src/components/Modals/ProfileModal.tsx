@@ -2765,8 +2765,26 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose, ini
                 <div className={MODAL_DIVIDER_CLASS} />
 
                 {/* Webcam & Video Section with Live Preview */}
-                <div>
-                  <div className="space-y-3">
+                <div className="flex flex-col sm:flex-row gap-4 items-stretch sm:items-center">
+                  {/* Video preview container */}
+                  <div className="relative w-full sm:w-60 shrink-0 aspect-video rounded-xl overflow-hidden bg-black/40 border border-white/5 flex items-center justify-center">
+                    <video
+                      ref={cameraVideoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className={`w-full h-full object-cover ${isTestingCamera ? 'block' : 'hidden'}`}
+                    />
+                    {!isTestingCamera && (
+                      <div className="text-center p-3 text-gray-500 space-y-1">
+                        <VideoOff className="w-6 h-6 mx-auto text-gray-600" />
+                        <span className="text-[11px] block text-gray-400 font-semibold">Preview desativado</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Camera selector & test action */}
+                  <div className="flex-1 min-w-0 space-y-3">
                     <div>
                       <label className={MODAL_FIELD_LABEL_CLASS}>
                         Dispositivo de Vídeo
@@ -2785,24 +2803,6 @@ export const ProfileModal: React.FC<ProfileModalProps> = ({ isOpen, onClose, ini
                         }
                         placeholder="Nenhuma câmera detectada"
                       />
-                    </div>
-
-                    {/* Video preview container */}
-                    <div className="relative rounded-2xl overflow-hidden bg-black/40 border border-white/5 min-h-[160px] flex items-center justify-center">
-                      <video
-                        ref={cameraVideoRef}
-                        autoPlay
-                        playsInline
-                        muted
-                        className={`w-full h-44 object-cover rounded-2xl ${isTestingCamera ? 'block' : 'hidden'}`}
-                      />
-                      {!isTestingCamera && (
-                        <div className="text-center p-6 text-gray-500 space-y-1">
-                          <VideoOff className="w-8 h-8 mx-auto text-gray-600 mb-1" />
-                          <span className="text-xs block text-gray-400 font-semibold">Preview de Câmera Desativado</span>
-                          <span className="text-[11px] block">Clique abaixo para testar a captura de vídeo</span>
-                        </div>
-                      )}
                     </div>
 
                     <ModalButton

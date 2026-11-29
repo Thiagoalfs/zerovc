@@ -680,13 +680,15 @@ const MessageItemImpl: React.FC<MessageItemProps> = ({
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
         onTouchCancel={handleTouchEnd}
-        style={{
-          transform: swipeOffset > 0 ? `translateX(-${swipeOffset}px)` : undefined,
-          transition: isSwiping ? 'none' : 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
-        }}
-        className={`relative flex flex-col px-3 md:px-4 group rounded transition-colors duration-150 select-text ${
-          !isEditing && !showEmojiPicker && !isDeleteModalOpen ? 'chat-msg-cv' : ''
-        } ${
+        style={
+          swipeOffset > 0
+            ? {
+                transform: `translateX(-${swipeOffset}px)`,
+                transition: isSwiping ? 'none' : 'transform 0.2s cubic-bezier(0.16, 1, 0.3, 1)',
+              }
+            : undefined
+        }
+        className={`relative flex flex-col px-3 md:px-4 group rounded select-text ${
           isFailed
             ? 'bg-red-500/10 hover:bg-red-500/15 border-l-2 border-red-500 text-red-200'
             : isMentioned
@@ -775,7 +777,7 @@ const MessageItemImpl: React.FC<MessageItemProps> = ({
         <div className="flex gap-2.5 md:gap-3.5 relative items-start">
           {/* Quick Action Floating Bar on Hover */}
           {!isEditing && !isSending && !isFailed && (
-            <div className="absolute -top-3 right-4 hidden md:group-hover:flex items-center gap-1 bg-background-darkest border border-white/10 rounded-lg p-1 shadow-lg z-10 animate-in fade-in zoom-in-95">
+            <div className="absolute -top-3 right-4 hidden md:flex opacity-0 pointer-events-none md:group-hover:opacity-100 md:group-hover:pointer-events-auto items-center gap-1 bg-background-darkest border border-white/10 rounded-lg p-1 shadow-lg z-10">
               {/* Reaction Popover Toggle */}
               <div className="relative">
                 <button
