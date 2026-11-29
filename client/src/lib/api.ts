@@ -157,8 +157,6 @@ export const uploadAttachmentFiles = async (
 
 export const CLIENT_E2EE_VERSION = 1;
 
-export const API_BASE_URL = getApiBaseUrl();
-
 export function postKeepalive(endpoint: string): void {
   try {
     const headers: Record<string, string> = {};
@@ -953,9 +951,8 @@ export const api = {
         onProgress?: (percent: number, loaded: number, total: number) => void;
       }
     ) => {
-      const optimizedFile = await convertToWebP(file);
       const formData = new FormData();
-      formData.append('file', optimizedFile);
+      formData.append('file', file);
       const csrf = getCsrfToken();
       const params = new URLSearchParams();
       if (options?.temp) params.append('temp', 'true');

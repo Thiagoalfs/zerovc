@@ -110,16 +110,6 @@ type BackupResponse struct {
 	Status     string        `json:"status,omitempty"`
 }
 
-// E2EEBackupSession stores an encrypted Megolm inbound session key in cloud backup.
-type E2EEBackupSession struct {
-	UserID           uuid.UUID        `json:"user_id"`
-	ConversationType ConversationType `json:"conversation_type"`
-	ConversationID   uuid.UUID        `json:"conversation_id"`
-	MegolmSessionID  string           `json:"megolm_session_id"`
-	SessionData      string           `json:"session_data"`
-	CreatedAt        time.Time        `json:"created_at"`
-}
-
 // E2EERosterDeviceSnapshot represents a device snapshot in a signed roster.
 type E2EERosterDeviceSnapshot struct {
 	UserID        uuid.UUID `json:"user_id"`

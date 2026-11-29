@@ -6,7 +6,6 @@ import { playMessageSound, speakText } from '../utils/audio';
 import { isChatActiveNow } from '../utils/activeChat';
 import { DMGroup, DMGroupMessage, User } from '../types';
 import { useUploadStore } from './uploadStore';
-import { optimizeImageForUpload } from '../lib/imageOptimizer';
 import { messageCodec } from '../messaging/messageCodec';
 import { keyRequestManager } from '../crypto/keyRequestManager';
 import { megolmManager } from '../crypto/megolmSession';

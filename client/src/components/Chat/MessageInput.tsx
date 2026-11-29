@@ -12,7 +12,6 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import { useGuildPermissions } from '../../hooks/useGuildPermissions';
 import { searchEmojiSuggestions, replaceEmojiShortcodes, EmojiSuggestion } from '../../utils/emojis';
 import { canUserSendTTS, canUserUseCommands, canUserSendMessages, canUserAttachFiles } from '../../utils/userActivity';
-import { optimizeImageForUpload } from '../../lib/imageOptimizer';
 import { Button } from '@/components/ui/button';
 import { Spinner } from '@/components/ui/spinner';
 import {

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * ZeroVC Opt-in E2EE - Client-Side Attachments (AES-256-GCM)
  *
  * Implements Milestone M3 (Requirement R3 §8, §10.4):
@@ -8,8 +8,6 @@
  *  - Upload of opaque blobs to /api/e2ee/attachments
  *  - Packaging cryptographic secrets strictly inside the Megolm envelope
  */
-
-import { EnvelopeAttachment } from './envelope';
 
 /**
  * Encodes Uint8Array to standard Base64 string across Node.js and Browser environments.
@@ -53,7 +51,7 @@ export async function computeSha256Hex(data: ArrayBuffer | Uint8Array): Promise<
     .join('');
 }
 
-export interface EncryptedAttachmentPayload {
+interface EncryptedAttachmentPayload {
   ciphertext: ArrayBuffer;
   key: string;       // Base64 256-bit key
   iv: string;        // Base64 96-bit IV
@@ -142,34 +140,5 @@ export async function decryptAttachmentData(
   );
 
   return plaintextBuffer;
-}
-
-/**
- * Helper to decrypt an EnvelopeAttachment given either pre-loaded ciphertext or by fetching from attachment.url.
- */
-export async function decryptEnvelopeAttachment(
-  attachment: EnvelopeAttachment,
-  preloadedCiphertext?: ArrayBuffer | Uint8Array
-): Promise<Blob> {
-  let ciphertextBuffer: ArrayBuffer | Uint8Array;
-
-  if (preloadedCiphertext) {
-    ciphertextBuffer = preloadedCiphertext;
-  } else {
-    const res = await fetch(attachment.url);
-    if (!res.ok) {
-      throw new Error(`Falha ao baixar anexo criptografado: HTTP ${res.status}`);
-    }
-    ciphertextBuffer = await res.arrayBuffer();
-  }
-
-  const decryptedBuffer = await decryptAttachmentData(
-    ciphertextBuffer,
-    attachment.key,
-    attachment.iv,
-    attachment.sha256
-  );
-
-  return new Blob([decryptedBuffer], { type: attachment.mime || 'application/octet-stream' });
 }
 

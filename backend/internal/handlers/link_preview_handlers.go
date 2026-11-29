@@ -120,6 +120,8 @@ var (
 	themeColorRegex = regexp.MustCompile(`(?i)<meta\s+[^>]*?name=["']theme-color["'][^>]*?content=["']([^"']*)["']|<meta\s+[^>]*?content=["']([^"']*)["'][^>]*?name=["']theme-color["']`)
 	htmlTitleRegex  = regexp.MustCompile(`(?i)<title[^>]*>([^<]+)</title>`)
 	faviconRegex    = regexp.MustCompile(`(?i)<link\s+[^>]*?rel=["'](?:shortcut icon|icon|apple-touch-icon)["'][^>]*?href=["']([^"']*)["']|<link\s+[^>]*?href=["']([^"']*)["'][^>]*?rel=["'](?:shortcut icon|icon|apple-touch-icon)["']`)
+	jsonLDRegex     = regexp.MustCompile(`(?i)<script[^>]*?type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>`)
+	contentUrlRegex = regexp.MustCompile(`"contentUrl"\s*:\s*"([^"]+)"`)
 )
 
 func (h *LinkPreviewHandler) GetMetadata(w http.ResponseWriter, r *http.Request) {
@@ -263,9 +265,7 @@ func (h *LinkPreviewHandler) GetMetadata(w http.ResponseWriter, r *http.Request)
 
 	// Schema.org / JSON-LD fallback (used by Klipy, Pinterest, etc.)
 	if meta.ImageURL == "" || !strings.Contains(strings.ToLower(meta.ImageURL), ".gif") {
-		jsonLDRegex := regexp.MustCompile(`(?i)<script[^>]*?type=["']application/ld\+json["'][^>]*>([\s\S]*?)</script>`)
 		if matches := jsonLDRegex.FindAllStringSubmatch(htmlContent, -1); len(matches) > 0 {
-			contentUrlRegex := regexp.MustCompile(`"contentUrl"\s*:\s*"([^"]+)"`)
 			for _, m := range matches {
 				if cuMatch := contentUrlRegex.FindStringSubmatch(m[1]); len(cuMatch) > 1 {
 					if resolved := resolveAbsoluteURL(parsedURL, cuMatch[1]); resolved != "" {

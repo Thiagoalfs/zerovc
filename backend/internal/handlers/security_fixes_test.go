@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
 	"github.com/zerovc/zerovc/backend/internal/middleware"
@@ -189,5 +190,64 @@ func TestE2EE_BatchCapsAndUploadConversationValidation(t *testing.T) {
 	h.UploadAttachment(upRec, upReq)
 	if upRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid conversation_type, got %d", upRec.Code)
+	}
+}
+
+func TestGenerateSixDigitCode_RangeAndFormat(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		code, err := generateSixDigitCode()
+		if err != nil {
+			t.Fatalf("generateSixDigitCode() failed: %v", err)
+		}
+		if len(code) != 6 || code[0] < '1' || code[0] > '9' {
+			t.Fatalf("unexpected 6-digit code %q", code)
+		}
+		for _, ch := range code {
+			if ch < '0' || ch > '9' {
+				t.Fatalf("non-digit character in code %q", code)
+			}
+		}
+	}
+}
+
+func TestHandlers_InvalidUUIDParamsReturn400(t *testing.T) {
+	ctx := auth.SetUserIDInContext(context.Background(), uuid.New())
+	validID := uuid.New().String()
+	gh := &GuildHandler{}
+	dmh := &DMGroupHandler{}
+
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		params  map[string]string
+	}{
+		{"KickMember invalid guild", gh.KickMember, map[string]string{"id": "bad", "userID": validID}},
+		{"KickMember invalid user", gh.KickMember, map[string]string{"id": validID, "userID": "bad"}},
+		{"BanMember invalid guild", gh.BanMember, map[string]string{"id": "bad"}},
+		{"UnbanMember invalid guild", gh.UnbanMember, map[string]string{"id": "bad", "userID": validID}},
+		{"UnbanMember invalid user", gh.UnbanMember, map[string]string{"id": validID, "userID": "bad"}},
+		{"MuteMember invalid guild", gh.MuteMember, map[string]string{"id": "bad", "userID": validID}},
+		{"MuteMember invalid user", gh.MuteMember, map[string]string{"id": validID, "userID": "bad"}},
+		{"DeleteEmoji invalid guild", gh.DeleteEmoji, map[string]string{"id": "bad", "emojiID": validID}},
+		{"UpdateEmoji invalid guild", gh.UpdateEmoji, map[string]string{"id": "bad", "emojiID": validID}},
+		{"RemoveMember invalid group", dmh.RemoveMember, map[string]string{"id": "bad", "userID": validID}},
+		{"RemoveMember invalid user", dmh.RemoveMember, map[string]string{"id": validID, "userID": "bad"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rctx := chi.NewRouteContext()
+			for k, v := range tc.params {
+				rctx.URLParams.Add(k, v)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(
+				context.WithValue(ctx, chi.RouteCtxKey, rctx),
+			)
+			rec := httptest.NewRecorder()
+			tc.handler(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

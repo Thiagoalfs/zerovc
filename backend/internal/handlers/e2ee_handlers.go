@@ -1729,7 +1729,6 @@ func (h *E2EEHandler) DeleteBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(ctx)
 
-	_, _ = tx.Exec(ctx, "DELETE FROM e2ee_backup_sessions WHERE user_id = $1", userID)
 	_, _ = tx.Exec(ctx, "DELETE FROM e2ee_key_backups WHERE user_id = $1", userID)
 
 	if err := tx.Commit(ctx); err != nil {

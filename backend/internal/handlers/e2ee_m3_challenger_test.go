@@ -595,8 +595,12 @@ func TestChallengerM3_E2EEAttachment_SecurityHardening(t *testing.T) {
 	})
 
 	t.Run("Strict Download Security Headers Verification", func(t *testing.T) {
-		uploadDir := filepath.Join("uploads", "e2ee_attachments")
-		_ = os.MkdirAll(uploadDir, 0755)
+		tmpBase := t.TempDir()
+		t.Setenv("UPLOAD_DIR", tmpBase)
+		uploadDir := filepath.Join(tmpBase, "e2ee_attachments")
+		if err := os.MkdirAll(uploadDir, 0755); err != nil {
+			t.Fatalf("Failed to create temp upload dir: %v", err)
+		}
 
 		testID := uuid.New()
 		testPayload := []byte("v1.aes-256-gcm.raw-binary-test-stream")
@@ -604,7 +608,6 @@ func TestChallengerM3_E2EEAttachment_SecurityHardening(t *testing.T) {
 		if err := os.WriteFile(filePath, testPayload, 0644); err != nil {
 			t.Fatalf("Failed to create temporary test file: %v", err)
 		}
-		defer os.Remove(filePath)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/e2ee/attachments/"+testID.String(), nil).WithContext(ctx)
 		rec := httptest.NewRecorder()

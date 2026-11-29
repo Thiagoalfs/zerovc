@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { getDesktopAPI } from '../lib/desktopBridge';
 
-export interface StreamerModeState {
+interface StreamerModeState {
   enabled: boolean;
   autoDetect: boolean;
   censorUsernames: boolean;
@@ -28,7 +28,7 @@ export interface StreamerModeState {
   handleStreamAppsUpdate: (runningApps: string[]) => void;
 }
 
-export function censorUsername(name?: string | null): string {
+function censorUsername(name?: string | null): string {
   if (!name) return '';
   const trimmed = name.trim();
   if (trimmed.length <= 3) {
@@ -41,16 +41,6 @@ export function getFormattedUsername(name?: string | null): string {
   if (!name) return '';
   const state = useStreamerModeStore.getState();
   if (state.enabled && state.censorUsernames) {
-    return censorUsername(name);
-  }
-  return name;
-}
-
-export function useFormattedUsername(name?: string | null): string {
-  const enabled = useStreamerModeStore((s) => s.enabled);
-  const censorUsernames = useStreamerModeStore((s) => s.censorUsernames);
-  if (!name) return '';
-  if (enabled && censorUsernames) {
     return censorUsername(name);
   }
   return name;

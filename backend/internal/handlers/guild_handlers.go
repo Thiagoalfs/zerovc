@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -541,8 +542,16 @@ func (h *GuildHandler) KickMember(w http.ResponseWriter, r *http.Request) {
 
 	guildIDStr := chi.URLParam(r, "id")
 	targetUserIDStr := chi.URLParam(r, "userID")
-	guildID, _ := uuid.Parse(guildIDStr)
-	targetUserID, _ := uuid.Parse(targetUserIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
+	targetUserID, err := uuid.Parse(targetUserIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		return
+	}
 
 	allowed, msg := h.checkModerationHierarchy(r.Context(), guildID, actorID, targetUserID, models.PermKickMembers)
 	if !allowed {
@@ -610,7 +619,11 @@ func (h *GuildHandler) BanMember(w http.ResponseWriter, r *http.Request) {
 	}
 
 	guildIDStr := chi.URLParam(r, "id")
-	guildID, _ := uuid.Parse(guildIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
 
 	var req BanMemberRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.UserID == uuid.Nil {
@@ -697,8 +710,16 @@ func (h *GuildHandler) UnbanMember(w http.ResponseWriter, r *http.Request) {
 
 	guildIDStr := chi.URLParam(r, "id")
 	targetUserIDStr := chi.URLParam(r, "userID")
-	guildID, _ := uuid.Parse(guildIDStr)
-	targetUserID, _ := uuid.Parse(targetUserIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
+	targetUserID, err := uuid.Parse(targetUserIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		return
+	}
 
 	// Check if actor is owner or has PermBanMembers
 	var ownerID uuid.UUID
@@ -756,8 +777,16 @@ func (h *GuildHandler) MuteMember(w http.ResponseWriter, r *http.Request) {
 
 	guildIDStr := chi.URLParam(r, "id")
 	targetUserIDStr := chi.URLParam(r, "userID")
-	guildID, _ := uuid.Parse(guildIDStr)
-	targetUserID, _ := uuid.Parse(targetUserIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
+	targetUserID, err := uuid.Parse(targetUserIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		return
+	}
 
 	allowed, msg := h.checkModerationHierarchy(r.Context(), guildID, actorID, targetUserID, models.PermMuteMembers)
 	if !allowed {
@@ -781,7 +810,7 @@ func (h *GuildHandler) MuteMember(w http.ResponseWriter, r *http.Request) {
 		mutedUntil = &t
 	} // if req.DurationSeconds == 0 -> unmute (mutedUntil = nil)
 
-	_, err := h.db.Pool.Exec(r.Context(), "UPDATE guild_members SET muted_until = $1 WHERE guild_id = $2 AND user_id = $3", mutedUntil, guildID, targetUserID)
+	_, err = h.db.Pool.Exec(r.Context(), "UPDATE guild_members SET muted_until = $1 WHERE guild_id = $2 AND user_id = $3", mutedUntil, guildID, targetUserID)
 	if err != nil {
 		http.Error(w, `{"error":"failed to update mute status"}`, http.StatusInternalServerError)
 		return
@@ -1244,14 +1273,14 @@ func (h *GuildHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
 	argIdx := 2
 
 	if actionFilter != "" && actionFilter != "ALL" {
-		query += ` AND a.action_type = $` + string(rune('0'+argIdx))
+		query += fmt.Sprintf(" AND a.action_type = $%d", argIdx)
 		args = append(args, actionFilter)
 		argIdx++
 	}
 
 	if beforeStr != "" {
 		if beforeTime, err := time.Parse(time.RFC3339, beforeStr); err == nil {
-			query += ` AND a.created_at < $` + string(rune('0'+argIdx))
+			query += fmt.Sprintf(" AND a.created_at < $%d", argIdx)
 			args = append(args, beforeTime)
 			argIdx++
 		}
@@ -1603,7 +1632,11 @@ func (h *GuildHandler) DeleteEmoji(w http.ResponseWriter, r *http.Request) {
 
 	guildIDStr := chi.URLParam(r, "id")
 	emojiIDStr := chi.URLParam(r, "emojiID")
-	guildID, _ := uuid.Parse(guildIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
 	emojiID, err := uuid.Parse(emojiIDStr)
 	if err != nil {
 		http.Error(w, `{"error":"invalid emoji id"}`, http.StatusBadRequest)
@@ -1664,7 +1697,11 @@ func (h *GuildHandler) UpdateEmoji(w http.ResponseWriter, r *http.Request) {
 
 	guildIDStr := chi.URLParam(r, "id")
 	emojiIDStr := chi.URLParam(r, "emojiID")
-	guildID, _ := uuid.Parse(guildIDStr)
+	guildID, err := uuid.Parse(guildIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
+		return
+	}
 	emojiID, err := uuid.Parse(emojiIDStr)
 	if err != nil {
 		http.Error(w, `{"error":"invalid emoji id"}`, http.StatusBadRequest)

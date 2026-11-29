@@ -430,8 +430,12 @@ func TestM3_E2EEAttachment_UploadAndDownload(t *testing.T) {
 	}
 
 	// 4. Download existing attachment file -> 200 OK + strict security headers
-	uploadDir := filepath.Join("uploads", "e2ee_attachments")
-	_ = os.MkdirAll(uploadDir, 0755)
+	tmpBase := t.TempDir()
+	t.Setenv("UPLOAD_DIR", tmpBase)
+	uploadDir := filepath.Join(tmpBase, "e2ee_attachments")
+	if err := os.MkdirAll(uploadDir, 0755); err != nil {
+		t.Fatalf("Failed to create temp upload dir: %v", err)
+	}
 
 	validAttachmentID := uuid.New()
 	testPayload := []byte("ciphertext-encrypted-attachment-binary-payload-test-vector-1234567890")
@@ -439,7 +443,6 @@ func TestM3_E2EEAttachment_UploadAndDownload(t *testing.T) {
 	if err := os.WriteFile(filePath, testPayload, 0644); err != nil {
 		t.Fatalf("Failed to write test attachment: %v", err)
 	}
-	defer os.Remove(filePath)
 
 	downloadReq := httptest.NewRequest(http.MethodGet, "/api/e2ee/attachments/"+validAttachmentID.String(), nil).WithContext(ctx)
 	downloadRec := httptest.NewRecorder()

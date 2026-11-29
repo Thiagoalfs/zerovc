@@ -254,8 +254,8 @@ function createTauriBridge(): ElectronAPI {
       }
     },
 
-    setTrayVoiceState: (state) => {
-      void tauriInvoke('set_tray_voice_state', { state }).catch(() => {});
+    setTrayVoiceState: (voiceState) => {
+      void tauriInvoke('set_tray_voice_state', { voiceState }).catch(() => {});
     },
 
     isCursorInWindow: async () => {

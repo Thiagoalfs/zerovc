@@ -6,7 +6,6 @@ import { isChatActiveNow } from '../utils/activeChat';
 import { useAuthStore } from './authStore';
 import { useSettingsStore } from './settingsStore';
 import { useUploadStore } from './uploadStore';
-import { optimizeImageForUpload } from '../lib/imageOptimizer';
 import { messageCodec } from '../messaging/messageCodec';
 import { keyRequestManager } from '../crypto/keyRequestManager';
 import { deviceManager } from '../crypto/deviceManager';

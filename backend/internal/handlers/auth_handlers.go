@@ -443,12 +443,10 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	user.TwoFactorEnabled = user.TwoFactorSecret != ""
 
 	// Generate 6-digit numeric verification code
-	codeInt, err := rand.Int(rand.Reader, big.NewInt(900000))
-	var code string
+	code, err := generateSixDigitCode()
 	if err != nil {
-		code = fmt.Sprintf("%06d", time.Now().UnixNano()%900000+100000)
-	} else {
-		code = fmt.Sprintf("%06d", codeInt.Int64()+100000)
+		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
+		return
 	}
 	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
 
@@ -630,12 +628,10 @@ func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	codeInt, err := rand.Int(rand.Reader, big.NewInt(900000))
-	var code string
+	code, err := generateSixDigitCode()
 	if err != nil {
-		code = fmt.Sprintf("%06d", time.Now().UnixNano()%900000+100000)
-	} else {
-		code = fmt.Sprintf("%06d", codeInt.Int64()+100000)
+		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
+		return
 	}
 	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
 
@@ -2204,12 +2200,10 @@ func (h *AuthHandler) ChangeEmail(w http.ResponseWriter, r *http.Request) {
 	clearAuthCookie(w, r)
 
 	// Generate 6-digit verification code for new email
-	codeInt, err := rand.Int(rand.Reader, big.NewInt(900000))
-	var code string
+	code, err := generateSixDigitCode()
 	if err != nil {
-		code = fmt.Sprintf("%06d", time.Now().UnixNano()%900000+100000)
-	} else {
-		code = fmt.Sprintf("%06d", codeInt.Int64()+100000)
+		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
+		return
 	}
 	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
 
@@ -2242,4 +2236,12 @@ func (h *AuthHandler) ChangeEmail(w http.ResponseWriter, r *http.Request) {
 		"email":                 newEmail,
 		"requires_verification": true,
 	})
+}
+
+func generateSixDigitCode() (string, error) {
+	codeInt, err := rand.Int(rand.Reader, big.NewInt(900000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", codeInt.Int64()+100000), nil
 }

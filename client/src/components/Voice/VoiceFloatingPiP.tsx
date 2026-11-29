@@ -1,5 +1,4 @@
 import { useUserContextMenu } from '../../hooks/useUserContextMenu';
-import { UserAvatar } from '../Common/UserAvatar';
 import { isDesktop } from '../../lib/desktopBridge';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,26 +10,14 @@ import {
   Maximize2,
   Minimize2,
   EyeOff,
-  Mic,
   MicOff,
-  Headphones,
-  PhoneOff,
   Volume2,
   VolumeX,
   GripHorizontal,
-  User as UserIcon,
-  MessageSquare,
-  Shield,
-  UserMinus,
-  Ban,
-  Check,
-  Clock,
 } from 'lucide-react';
-import { ContextMenu, useContextMenu, ContextMenuItem } from '../ContextMenu';
+import { ContextMenu } from '../ContextMenu';
 import { UserVolumeSlider, StreamVolumeSlider } from './VolumeSliders';
 import { VoiceControlBar } from './VoiceControlBar';
-import { Permissions } from '../../types';
-import { api } from '../../lib/api';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useFriendStore } from '../../stores/friendStore';
@@ -58,14 +45,7 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
     activeGuild,
     guilds,
     selectGuild,
-    selectChannel,
-    kickMember,
-    banMember,
-    muteMember,
-    assignRole,
-    removeRole,
   } = useGuildStore();
-  const { openDMWithUser } = useDMStore();
   const { menu, closeContextMenu, handleUserContextMenu } = useUserContextMenu();
 
   const isElectron = isDesktop();
@@ -74,23 +54,14 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
     voiceType,
     dmGroupId,
     isConnected,
-    isMuted,
-    isDeafened,
     isScreensharing,
     participants,
     speakingUserIds,
-    watchedParticipantId,
     watchedParticipantIds,
     watchParticipant,
     unwatchParticipant,
-    setWatchedParticipant,
-    toggleMute,
-    toggleDeafen,
-    leaveVoice,
     userVolumes,
     streamVolumes,
-    setUserVolume,
-    setStreamVolume,
   } = useVoiceStore();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);

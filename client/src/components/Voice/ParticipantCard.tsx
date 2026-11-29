@@ -1,5 +1,4 @@
 import { useUserContextMenu } from '../../hooks/useUserContextMenu';
-import { UserAvatar } from '../Common/UserAvatar';
 import { HeadphonesOff } from '../Common/HeadphonesOff';
 import { isDesktop } from '../../lib/desktopBridge';
 import React, { useEffect, useRef, useState, useCallback } from 'react';
@@ -8,25 +7,14 @@ import { Participant, Track, RemoteTrackPublication, ParticipantEvent, VideoQual
 import { VoiceControlBar } from './VoiceControlBar';
 import {
   MicOff,
-  Mic,
   Monitor,
   Maximize2,
   Minimize2,
   Eye,
   EyeOff,
-  Radio,
   Video,
   Volume2,
   VolumeX,
-  User as UserIcon,
-  MessageSquare,
-  Shield,
-  UserMinus,
-  Ban,
-  Check,
-  Clock,
-  Headphones,
-  PhoneOff,
 } from 'lucide-react';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -34,12 +22,12 @@ import { useGuildStore } from '../../stores/guildStore';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useFriendStore } from '../../stores/friendStore';
-import { User, Permissions } from '../../types';
-import { api, formatAssetUrl } from '../../lib/api';
+import { User } from '../../types';
+import { formatAssetUrl } from '../../lib/api';
 import { livekit } from '../../lib/livekit';
 import { renderI420StreamToCanvas } from '../../lib/rustMediaAdapter';
 import { getDominantColorFromImage, generateColorFromName } from '../../lib/colorExtractor';
-import { ContextMenu, useContextMenu, ContextMenuItem } from '../ContextMenu';
+import { ContextMenu } from '../ContextMenu';
 import { UserVolumeSlider, StreamVolumeSlider } from './VolumeSliders';
 import { ModalButton } from '@/components/ui/modal-button';
 
@@ -65,15 +53,7 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
   avatarOnly = false,
 }) => {
   const { user } = useAuthStore();
-  const {
-    activeGuild,
-    kickMember,
-    banMember,
-    muteMember,
-    assignRole,
-    removeRole,
-  } = useGuildStore();
-  const { openDMWithUser } = useDMStore();
+  const { activeGuild } = useGuildStore();
   const { menu, closeContextMenu, handleUserContextMenu } = useUserContextMenu();
   const {
     currentChannelId,
@@ -85,8 +65,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     stopScreenShare,
     userVolumes,
     streamVolumes,
-    setUserVolume,
-    setStreamVolume,
     watchedParticipantId,
     watchedParticipantIds,
     watchParticipant,

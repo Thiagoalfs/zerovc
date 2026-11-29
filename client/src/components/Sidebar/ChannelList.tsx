@@ -10,27 +10,13 @@ import {
   ChevronDown,
   ChevronRight,
   FolderPlus,
-  Folder,
   Trash2,
   CheckCheck,
   Lock,
-  User as UserIcon,
-  MessageSquare,
-  Shield,
-  VolumeX,
-  UserMinus,
-  Ban,
-  Check,
-  Clock,
   MicOff,
-  Mic,
-  Headphones,
-  PhoneOff,
-  PhoneForwarded,
-  Monitor,
   Copy,
 } from 'lucide-react';
-import { Channel, User, Permissions, VoiceSession } from '../../types';
+import { Channel, User, VoiceSession } from '../../types';
 import {
   Dropdown,
   DropdownTrigger,
@@ -40,11 +26,9 @@ import {
 import { useGuildStore } from '../../stores/guildStore';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useAuthStore } from '../../stores/authStore';
-import { useDMStore } from '../../stores/dmStore';
-import { api, formatAssetUrl } from '../../lib/api';
+import { formatAssetUrl } from '../../lib/api';
 import { copyToClipboard } from '../../utils/clipboard';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { UserBar } from './UserBar';
 import { SidebarResizer } from './SidebarResizer';
 import { ContextMenu, useContextMenu, ContextMenuItem } from '../ContextMenu';
 import { useUserContextMenu } from '../../hooks/useUserContextMenu';
@@ -52,13 +36,10 @@ import { useGuildPermissions } from '../../hooks/useGuildPermissions';
 import {
   canUserViewChannel,
   canUserManageChannel,
-  canUserMuteVoice,
-  canUserDeafenVoice,
 } from '../../utils/userActivity';
 import { HeadphonesOff } from '../Common/HeadphonesOff';
 import { getFormattedUsername, useStreamerModeStore } from '../../stores/streamerModeStore';
 import { DeleteChannelModal } from '../Modals/DeleteChannelModal';
-import { showConfirm } from '../../stores/confirmModalStore';
 
 interface ChannelListProps {
   isHomeActive: boolean;
@@ -102,24 +83,13 @@ export const ChannelList: React.FC<ChannelListProps> = ({
     markChannelAsRead,
     reorderChannels,
     deleteChannel,
-    deleteGuild,
-    kickMember,
-    banMember,
-    muteMember,
-    assignRole,
-    removeRole,
   } = useGuildStore();
-  const { openDMWithUser } = useDMStore();
   const {
     currentChannelId,
     joinVoice,
     isConnected,
     isConnecting,
     speakingUserIds,
-    userVolumes,
-    streamVolumes,
-    setUserVolume,
-    setStreamVolume,
   } = useVoiceStore();
   const channelListWidth = useSettingsStore((s) => s.channelListWidth);
 

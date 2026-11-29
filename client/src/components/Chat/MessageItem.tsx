@@ -7,36 +7,23 @@ import {
   Reply,
   Pin,
   CornerDownRight,
-  User as UserIcon,
-  MessageSquare,
   Copy,
-  Shield,
   ShieldAlert,
-
   Volume2,
-  VolumeX,
-  UserMinus,
-  Ban,
-  Check,
-  UserX,
-  Star,
 } from 'lucide-react';
-import { Message, User, Permissions, Role } from '../../types';
+import { User, Role } from '../../types';
 import { useAuthStore } from '../../stores/authStore';
 import { useGuildStore } from '../../stores/guildStore';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { messageCodec } from '../../messaging/messageCodec';
-import { useFavoriteGifStore } from '../../stores/favoriteGifStore';
 import { useSettingsStore } from '../../stores/settingsStore';
-import { api, getApiBaseUrl, formatAssetUrl } from '../../lib/api';
-import { ContextMenu, useContextMenu, ContextMenuItem } from '../ContextMenu';
+import { formatAssetUrl } from '../../lib/api';
+import { ContextMenu, ContextMenuItem } from '../ContextMenu';
 import { keyRequestManager } from '../../crypto/keyRequestManager';
 import { megolmManager } from '../../crypto/megolmSession';
 import { backupManager } from '../../crypto/backupManager';
-import { UserVolumeSlider } from '../Voice/VolumeSliders';
 import { FormattedMessage } from './FormattedMessage';
-import { GifEmbed } from './GifEmbed';
 import { DeleteMessageModal } from '../Modals/DeleteMessageModal';
 import { AlertCircle, RotateCcw } from 'lucide-react';
 import { hapticLight, hapticMedium, hapticSuccess } from '../../lib/haptics';
@@ -126,7 +113,6 @@ const MessageItemImpl: React.FC<MessageItemProps> = ({
   useStreamerModeStore((s) => s.enabled && s.censorUsernames);
   const activeGuild = useGuildStore((s) => s.activeGuild);
   const activeChannel = useGuildStore((s) => s.activeChannel);
-  useFavoriteGifStore((s) => s.favoriteGifs);
   const { menu, openContextMenu, closeContextMenu, handleUserContextMenu: openUserMenu } = useUserContextMenu();
   const guildPerms = useGuildPermissions(contextType === 'channel' ? activeGuild : null);
   const chatDensity = useSettingsStore((s) => s.chatDensity);
@@ -458,127 +444,6 @@ const MessageItemImpl: React.FC<MessageItemProps> = ({
     setIsSwiping(false);
     setSwipeOffset(0);
     touchStartRef.current = null;
-  };
-
-  const renderFormattedContent = (content: string) => {
-    const lines = content.split('\n');
-    return lines.map((line, lineIdx) => {
-      const urlRegex = /(https?:\/\/[^\s]+|\/assets\/user\/[^\s]+|\/assets\/guild\/[^\s]+)/g;
-      const mentionRegex = /(@[a-zA-Z0-9_.-]+|@everyone|@here)/g;
-      const combinedRegex = /(https?:\/\/[^\s]+|\/assets\/user\/[^\s]+|\/assets\/guild\/[^\s]+|@[a-zA-Z0-9_.-]+|@everyone|@here)/g;
-
-      const parts = line.split(combinedRegex);
-
-      return (
-        <React.Fragment key={lineIdx}>
-          {parts.map((part, i) => {
-            if (part.match(urlRegex)) {
-              const isImage =
-                part.match(/\.(jpeg|jpg|gif|png|webp)($|\?)/i) ||
-                part.startsWith('/assets/user/') ||
-                part.startsWith('/assets/guild/');
-
-              const fullSrc = formatAssetUrl(part);
-
-              if (isImage) {
-                const isGifImage =
-                  part.match(/\.(gif|webp)($|\?)/i) ||
-                  fullSrc.includes('.gif') ||
-                  fullSrc.includes('.webp') ||
-                  fullSrc.includes('klipy') ||
-                  fullSrc.includes('giphy') ||
-                  fullSrc.includes('tenor');
-
-                const favorited = useFavoriteGifStore.getState().isFavorited(fullSrc);
-
-                return (
-                  <GifEmbed
-                    key={i}
-                    src={fullSrc}
-                    isGif={Boolean(isGifImage)}
-                    onPreviewImage={onPreviewImage}
-                    onImageLoad={onImageLoad}
-                    className="mt-2 mb-1"
-                  />
-                );
-              }
-              return (
-                <a
-                  key={i}
-                  href={fullSrc}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-brand-400 hover:underline break-all inline-block"
-                  onClick={(e) => e.stopPropagation()}
-                >
-                  {part}
-                </a>
-              );
-            }
-
-            if (part.match(mentionRegex)) {
-              const isGlobal = part === '@everyone' || part === '@here';
-              const targetName = part.slice(1).toLowerCase();
-
-              // Check if mention is a role
-              const matchedRole = activeGuild?.roles?.find((r) => r.name.toLowerCase() === targetName);
-
-              const memberExists =
-                isGlobal ||
-                matchedRole !== undefined ||
-                activeGuild?.members?.some(
-                  (m) =>
-                    m.username.toLowerCase() === targetName ||
-                    (m.display_name && m.display_name.toLowerCase() === targetName)
-                );
-
-              if (!memberExists) {
-                return part;
-              }
-
-              const isUserInRole = matchedRole && currentUserRoles.some((r) => r.id === matchedRole.id);
-              const isSelfMention =
-                isUserInRole ||
-                (user &&
-                  (part === `@${user.username}` ||
-                    (user.display_name && part === `@${user.display_name}`) ||
-                    part === '@everyone'));
-
-              if (matchedRole) {
-                return (
-                  <span
-                    key={i}
-                    className="font-medium px-1 py-[1px] rounded-[4px] inline-flex items-center gap-1 align-baseline"
-                    style={{
-                      backgroundColor: `${matchedRole.color}28`,
-                      color: matchedRole.color,
-                    }}
-                  >
-                    <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: matchedRole.color }} />
-                    {part}
-                  </span>
-                );
-              }
-
-              return (
-                <span
-                  key={i}
-                  className={`font-medium px-1 py-[1px] rounded-[4px] inline align-baseline transition-colors duration-100 ${
-                    isSelfMention
-                      ? 'bg-amber-500/20 text-amber-200'
-                      : 'bg-brand-500/25 text-brand-200'
-                  }`}
-                >
-                  {part}
-                </span>
-              );
-            }
-            return part;
-          })}
-          {lineIdx < lines.length - 1 && <br />}
-        </React.Fragment>
-      );
-    });
   };
 
   const isSending = message.status === 'sending';

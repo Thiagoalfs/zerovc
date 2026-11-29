@@ -40,38 +40,9 @@ export function updateServerTime(serverDateHeader?: string | number | Date | nul
 }
 
 /**
- * Returns the estimated offset in milliseconds between server and client:
- * serverTimeOffset = serverTime - clientTime
- */
-export function getServerTimeOffset(): number {
-  return serverTimeOffsetMs;
-}
-
-/**
- * Indicates whether at least one server timestamp has been synced.
- */
-export function isServerTimeSynced(): boolean {
-  return hasSynced;
-}
-
-/**
  * Converts a server-generated UTC timestamp (ms) to the local client's time frame.
  * (serverTimestamp - serverTimeOffset = clientReferenceTime)
  */
 export function serverTimeToClientTime(serverTimestampMs: number): number {
   return serverTimestampMs - serverTimeOffsetMs;
-}
-
-/**
- * Converts a local client timestamp (ms) to estimated server UTC time (ms).
- */
-export function clientTimeToServerTime(clientTimestampMs: number): number {
-  return clientTimestampMs + serverTimeOffsetMs;
-}
-
-/**
- * Returns the estimated current server UTC timestamp in milliseconds.
- */
-export function getEstimatedServerNow(): number {
-  return Date.now() + serverTimeOffsetMs;
 }

@@ -90,9 +90,9 @@ async function run() {
   // Phase 2: keyring token storage (never in localStorage)
   await desktopBridge.setAuthToken('jwt-secret-token');
   assert.deepEqual(
-    invokedCalls.find((c) => c.cmd === 'auth_set_token'),
-    { cmd: 'auth_set_token', args: { token: 'jwt-secret-token' } },
-    'setAuthToken must invoke Tauri auth_set_token command'
+    invokedCalls.find((c) => c.cmd === 'set_auth_token'),
+    { cmd: 'set_auth_token', args: { token: 'jwt-secret-token' } },
+    'setAuthToken must invoke Tauri set_auth_token command'
   );
   assert.equal(mockStorage.getItem('token'), null, 'JWT must never be stored in localStorage.token in Tauri');
   assert.equal(mockStorage.getItem('zerovc_token'), null, 'JWT must never be stored in localStorage.zerovc_token in Tauri');

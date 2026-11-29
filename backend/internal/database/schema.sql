@@ -564,19 +564,6 @@ CREATE TABLE IF NOT EXISTS e2ee_key_backups (
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- 6. Individual Encrypted Backup Sessions
-CREATE TABLE IF NOT EXISTS e2ee_backup_sessions (
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    conversation_type VARCHAR(16) NOT NULL CHECK (conversation_type IN ('dm', 'dm_group', 'channel')),
-    conversation_id UUID NOT NULL,
-    megolm_session_id TEXT NOT NULL,
-    session_data TEXT NOT NULL,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (user_id, megolm_session_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_e2ee_backup_sessions_created ON e2ee_backup_sessions (user_id, created_at);
-
 -- 7. Chained Signed Rosters
 CREATE TABLE IF NOT EXISTS e2ee_rosters (
     conversation_type VARCHAR(16) NOT NULL CHECK (conversation_type IN ('dm', 'dm_group', 'channel')),

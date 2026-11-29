@@ -187,7 +187,7 @@ async function run() {
   assert.equal(mockLocalStorage.getItem('zerovc_device_id'), null, 'logout must remove zerovc_device_id');
   assert.equal(mockLocalStorage.getItem('zerovc_csrf_token'), null, 'logout must remove zerovc_csrf_token');
 
-  // --- #38: LRU cache eviction (max 25) & typing timer debounce ---
+  // --- #38: LRU cache eviction (max 8) & typing timer debounce ---
   let msgCache: Record<string, any[]> = {};
   let fetched: Record<string, boolean> = {};
   const lru: string[] = [];
@@ -198,7 +198,7 @@ async function run() {
     msgCache = res.cache;
     fetched = res.fetched!;
   }
-  assert.equal(Object.keys(msgCache).length, 25, 'LRU cache must cap at 25 entries');
+  assert.equal(Object.keys(msgCache).length, 8, 'LRU cache must cap at 8 entries');
   assert.equal(msgCache['ch-1'], undefined, 'Oldest entry ch-1 must be evicted');
   assert.equal(fetched['ch-1'], undefined, 'Evicted entry ch-1 must be pruned from fetchedMap');
   assert.ok(msgCache['ch-30'], 'Most recent entry ch-30 must be kept');

@@ -308,9 +308,9 @@ func (h *DMGroupHandler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 
 	var g models.DMGroup
 	h.db.Pool.QueryRow(r.Context(), `
-		SELECT id, name, icon_url, owner_id, created_at
+		SELECT id, name, icon_url, owner_id, COALESCE(e2ee_enabled, true), COALESCE(rotation_epoch, 1), created_at
 		FROM dm_groups WHERE id = $1
-	`, groupID).Scan(&g.ID, &g.Name, &g.IconURL, &g.OwnerID, &g.CreatedAt)
+	`, groupID).Scan(&g.ID, &g.Name, &g.IconURL, &g.OwnerID, &g.E2EEEnabled, &g.RotationEpoch, &g.CreatedAt)
 	g.Members = h.getGroupMembers(r.Context(), g.ID)
 
 	for _, m := range g.Members {
@@ -534,9 +534,9 @@ func (h *DMGroupHandler) TransferOwnership(w http.ResponseWriter, r *http.Reques
 
 	var g models.DMGroup
 	h.db.Pool.QueryRow(r.Context(), `
-		SELECT id, name, icon_url, owner_id, created_at
+		SELECT id, name, icon_url, owner_id, COALESCE(e2ee_enabled, true), COALESCE(rotation_epoch, 1), created_at
 		FROM dm_groups WHERE id = $1
-	`, groupID).Scan(&g.ID, &g.Name, &g.IconURL, &g.OwnerID, &g.CreatedAt)
+	`, groupID).Scan(&g.ID, &g.Name, &g.IconURL, &g.OwnerID, &g.E2EEEnabled, &g.RotationEpoch, &g.CreatedAt)
 	g.Members = h.getGroupMembers(r.Context(), g.ID)
 
 	// Broadcast updated group to all members
@@ -560,12 +560,20 @@ func (h *DMGroupHandler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 
 	groupIDStr := chi.URLParam(r, "id")
 	targetUserIDStr := chi.URLParam(r, "userID")
-	groupID, _ := uuid.Parse(groupIDStr)
-	targetUserID, _ := uuid.Parse(targetUserIDStr)
+	groupID, err := uuid.Parse(groupIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid group id"}`, http.StatusBadRequest)
+		return
+	}
+	targetUserID, err := uuid.Parse(targetUserIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
+		return
+	}
 
 	// Can leave self or if owner can remove other
 	var ownerID uuid.UUID
-	err := h.db.Pool.QueryRow(r.Context(), "SELECT owner_id FROM dm_groups WHERE id = $1", groupID).Scan(&ownerID)
+	err = h.db.Pool.QueryRow(r.Context(), "SELECT owner_id FROM dm_groups WHERE id = $1", groupID).Scan(&ownerID)
 	if err != nil {
 		http.Error(w, `{"error":"group not found"}`, http.StatusNotFound)
 		return
