@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Monitor, AppWindow, Volume2, Check } from 'lucide-react';
 import { useVoiceStore } from '../../stores/voiceStore';
-import { useCallStore } from '../../stores/callStore';
 import { matchWindowToGameFamily } from '../../utils/gameFamilyManager';
 import { SquishSwitch } from '../ui/squish-switch';
 import { getDesktopAPI } from '../../lib/desktopBridge';
@@ -57,8 +56,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ isOpen, onCl
     return true;
   });
   const [isLoading, setIsLoading] = useState(true);
-  const { startScreenShare: startVoiceScreenShare } = useVoiceStore();
-  const { callState, startScreenShare: startCallScreenShare } = useCallStore();
+  const startVoiceScreenShare = useVoiceStore((s) => s.startScreenShare);
 
   const desktopAPI = getDesktopAPI();
   const isElectron = !!desktopAPI?.getScreenSources;
@@ -161,11 +159,7 @@ export const ScreenShareModal: React.FC<ScreenShareModalProps> = ({ isOpen, onCl
       onClose();
     }
 
-    if (callState === 'connected' || callState === 'calling') {
-      await startCallScreenShare(selectedSourceId, { resolution, fps, includeAudio }, matchedFamily);
-    } else {
-      await startVoiceScreenShare(selectedSourceId, { resolution, fps, includeAudio }, matchedFamily);
-    }
+    await startVoiceScreenShare(selectedSourceId, { resolution, fps, includeAudio }, matchedFamily);
 
     if (!isExternalPicker) {
       onClose();

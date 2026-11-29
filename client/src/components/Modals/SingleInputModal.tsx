@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
 import {
   AppModal,
   AppModalHeader,
@@ -26,7 +25,6 @@ export interface SingleInputModalProps {
   confirmText: string;
   loadingText?: string;
   footerAlign?: 'between' | 'end';
-  usePortal?: boolean;
   onSubmit: (value: string) => Promise<unknown>;
 }
 
@@ -46,7 +44,6 @@ export const SingleInputModal: React.FC<SingleInputModalProps> = ({
   confirmText,
   loadingText,
   footerAlign = 'between',
-  usePortal = false,
   onSubmit,
 }) => {
   const [value, setValue] = useState(initialValue);
@@ -81,7 +78,7 @@ export const SingleInputModal: React.FC<SingleInputModalProps> = ({
     }
   };
 
-  const modal = (
+  return (
     <AppModal isOpen={isOpen} onClose={onClose} titleId={titleId}>
       <AppModalHeader
         title={title}
@@ -121,6 +118,4 @@ export const SingleInputModal: React.FC<SingleInputModalProps> = ({
       </AppModalBody>
     </AppModal>
   );
-
-  return usePortal ? createPortal(modal, document.body) : modal;
 };

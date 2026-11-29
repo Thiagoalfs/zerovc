@@ -45,6 +45,7 @@ import { useGuildStore } from '../../stores/guildStore';
 import { useAuthStore } from '../../stores/authStore';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useDMStore } from '../../stores/dmStore';
+import { emitNavChannel } from '../../lib/navigation';
 import { User, Permissions, GuildEmoji, Channel, Guild } from '../../types';
 import { isPureEmojiMessage, replaceEmojiShortcodes, SHORTCODE_TO_UNICODE } from '../../utils/emojis';
 
@@ -257,21 +258,13 @@ const FormattedMessageImpl: React.FC<FormattedMessageProps> = ({
     const { selectGuild, selectChannel } = useGuildStore.getState();
     if (activeGuild?.id !== guild.id) {
       selectGuild(guild.id, channel.id);
-      window.dispatchEvent(
-        new CustomEvent('navigate-channel', {
-          detail: { guildId: guild.id, channelId: channel.id },
-        })
-      );
+      emitNavChannel(guild.id, channel.id);
     } else {
       selectChannel(channel);
       if (channel.type === 'voice') {
         useVoiceStore.getState().joinVoice(channel.id, guild.id);
       }
-      window.dispatchEvent(
-        new CustomEvent('navigate-channel', {
-          detail: { guildId: guild.id, channelId: channel.id },
-        })
-      );
+      emitNavChannel(guild.id, channel.id);
     }
   };
 

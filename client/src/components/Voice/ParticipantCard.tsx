@@ -1,35 +1,26 @@
 import { useUserContextMenu } from '../../hooks/useUserContextMenu';
+import { useVoiceParticipantUser } from '../../hooks/useVoiceParticipantUser';
 import { HeadphonesOff } from '../Common/HeadphonesOff';
-import { isDesktop } from '../../lib/desktopBridge';
-import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useRef, useState } from 'react';
 import { Participant, Track, RemoteTrackPublication, ParticipantEvent, VideoQuality } from 'livekit-client';
-import { VoiceControlBar } from './VoiceControlBar';
+import { FullscreenVideoOverlay, attachVideoTrack } from './FullscreenVideoOverlay';
+import { ParticipantVolumePopover } from './ParticipantVolumePopover';
 import {
   MicOff,
   Monitor,
   Maximize2,
-  Minimize2,
   Eye,
-  EyeOff,
   Video,
-  Volume2,
-  VolumeX,
 } from 'lucide-react';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useAuthStore } from '../../stores/authStore';
 import { useGuildStore } from '../../stores/guildStore';
-import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
-import { useFriendStore } from '../../stores/friendStore';
-import { getUniqueFriendUsers } from '../../utils/friends';
 import { User } from '../../types';
 import { formatAssetUrl } from '../../lib/api';
 import { livekit } from '../../lib/livekit';
 import { renderI420StreamToCanvas } from '../../lib/rustMediaAdapter';
-import { getDominantColorFromImage, generateColorFromName } from '../../lib/colorExtractor';
 import { ContextMenu } from '../ContextMenu';
-import { UserVolumeSlider, StreamVolumeSlider } from './VolumeSliders';
 import { ModalButton } from '@/components/ui/modal-button';
 
 interface ParticipantCardProps {
@@ -41,6 +32,7 @@ interface ParticipantCardProps {
   onClick?: () => void;
   isCompact?: boolean;
   avatarOnly?: boolean;
+  showNamePill?: boolean;
 }
 
 export const ParticipantCard: React.FC<ParticipantCardProps> = ({
@@ -52,6 +44,7 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
   onClick,
   isCompact = false,
   avatarOnly = false,
+  showNamePill = true,
 }) => {
   const { user } = useAuthStore();
   const { activeGuild } = useGuildStore();
@@ -64,8 +57,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     deafenedUserIds,
     isDeafened: isLocalDeafened,
     stopScreenShare,
-    userVolumes,
-    streamVolumes,
     watchedParticipantId,
     watchedParticipantIds,
     watchParticipant,
@@ -82,7 +73,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showVolumeSlider, setShowVolumeSlider] = useState(false);
-  const [dominantBg, setDominantBg] = useState<string>('#2b2d31');
   const [hasNativePreviewFrame, setHasNativePreviewFrame] = useState(false);
   const [hasRustScreenFrame, setHasRustScreenFrame] = useState(false);
   const [hasRustCameraFrame, setHasRustCameraFrame] = useState(false);
@@ -115,127 +105,18 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     };
   }, [participant]);
 
-  const isElectron = isDesktop();
-
-  // Keep fullscreen state in sync with ESC key
-  useEffect(() => {
-    if (!isFullscreen) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setIsFullscreen(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isFullscreen]);
-
-  const [areFullscreenControlsVisible, setAreFullscreenControlsVisible] = useState(true);
-  const controlsTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-
-  const resetControlsInactivityTimer = useCallback(() => {
-    setAreFullscreenControlsVisible(true);
-    if (controlsTimeoutRef.current) {
-      clearTimeout(controlsTimeoutRef.current);
-    }
-    controlsTimeoutRef.current = setTimeout(() => {
-      setAreFullscreenControlsVisible(false);
-    }, 10000);
-  }, []);
-
-  useEffect(() => {
-    if (!isFullscreen) {
-      if (controlsTimeoutRef.current) {
-        clearTimeout(controlsTimeoutRef.current);
-        controlsTimeoutRef.current = null;
-      }
-      return;
-    }
-
-    resetControlsInactivityTimer();
-
-    const handleActivity = () => {
-      resetControlsInactivityTimer();
-    };
-
-    window.addEventListener('mousemove', handleActivity, { passive: true });
-    window.addEventListener('pointermove', handleActivity, { passive: true });
-    window.addEventListener('touchstart', handleActivity, { passive: true });
-    window.addEventListener('keydown', handleActivity, { passive: true });
-
-    return () => {
-      if (controlsTimeoutRef.current) {
-        clearTimeout(controlsTimeoutRef.current);
-        controlsTimeoutRef.current = null;
-      }
-      window.removeEventListener('mousemove', handleActivity);
-      window.removeEventListener('pointermove', handleActivity);
-      window.removeEventListener('touchstart', handleActivity);
-      window.removeEventListener('keydown', handleActivity);
-    };
-  }, [isFullscreen, resetControlsInactivityTimer]);
-
-  const isVoiceConnected = useVoiceStore((s) => s.isConnected);
-  useEffect(() => {
-    if (!isVoiceConnected && isFullscreen) {
-      setIsFullscreen(false);
-    }
-  }, [isVoiceConnected, isFullscreen]);
-
   const isLocal = participant.isLocal;
-
-  // Resolve participant profile avatar (store first for realtime updates, meta token as last fallback)
-  const meta = (() => {
-    try {
-      return participant.metadata ? JSON.parse(participant.metadata) : null;
-    } catch {
-      return null;
-    }
-  })();
-
-  const activeDMRecipient = useDMStore.getState().activeRoom?.recipient;
-  const voiceDMRecipient = useVoiceStore.getState().dmRecipient;
-  const allDMRooms = useDMStore.getState().rooms;
-  const roomRecipient = allDMRooms?.find((r) => r.recipient?.id === participant.identity)?.recipient;
-  const dmUser =
-    (activeDMRecipient?.id === participant.identity ? activeDMRecipient : null) ||
-    (voiceDMRecipient?.id === participant.identity ? voiceDMRecipient : null) ||
-    roomRecipient ||
-    null;
-
-  const guildMember = activeGuild?.members?.find((m) => m.id === participant.identity);
-  const activeGroup = useDMGroupStore.getState().activeGroup;
-  const groupMember = activeGroup?.members?.find((m) => m.id === participant.identity);
-  const allGroups = useDMGroupStore.getState().groups;
-  const anyGroupMember = !groupMember
-    ? allGroups?.flatMap((g) => g.members || []).find((m) => m.id === participant.identity)
-    : null;
-
-  const friends = useFriendStore.getState().friends;
-  const friendUser = getUniqueFriendUsers(friends, user?.id).find(
-    (u) => u.id === participant.identity
-  );
-
-  const resolvedUser: User | null =
-    (isLocal || participant.identity === user?.id ? user : null) ||
-    guildMember ||
-    dmUser ||
-    groupMember ||
-    anyGroupMember ||
-    friendUser ||
-    null;
-
-  const displayName =
-    resolvedUser?.display_name ||
-    resolvedUser?.username ||
-    meta?.display_name ||
-    meta?.username ||
-    (participant.name && participant.name !== participant.identity ? participant.name : null) ||
-    'Usuário';
-
-  const avatarUrl =
-    resolvedUser?.avatar_url ||
-    meta?.avatar_url ||
-    null;
+  const {
+    resolvedUser,
+    targetUser,
+    displayName,
+    avatarUrl,
+    dominantBg,
+  } = useVoiceParticipantUser(participant.identity, {
+    metadata: participant.metadata,
+    name: participant.name,
+    isLocal,
+  });
 
   // Check audio mute & deafen status (personal + server moderation)
   const audioPub = participant.getTrackPublication(Track.Source.Microphone);
@@ -266,8 +147,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
   const hasCameraVideoTrack =
     (!!cameraPub?.track && !cameraPub.isMuted) || Boolean(rustCameraStream && isCameraEnabled);
 
-  const currentUVol = userVolumes[participant.identity] ?? 1;
-  const currentSVol = streamVolumes[participant.identity] ?? 1;
   const isWatching =
     (isLocal && isScreenSharing) ||
     (watchedParticipantIds
@@ -276,7 +155,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
   const hasAnyActiveWatch =
     (watchedParticipantIds && watchedParticipantIds.length > 0) || !!watchedParticipantId;
 
-  const fullscreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
   const [isAppFocused, setIsAppFocused] = useState(() =>
     typeof document === 'undefined' ? true : document.hasFocus() && !document.hidden
@@ -460,22 +338,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     };
   }, [useRustCameraStream, rustCameraStream?.url]);
 
-  // Helper to safely attach track to HTMLVideoElement
-  const attachVideoTrack = (el: HTMLVideoElement | null, track: any) => {
-    if (!el || !track) return;
-    try {
-      track.attach(el);
-      const receiver = track?.receiver as (RTCRtpReceiver & { playoutDelayHint?: number; jitterBufferTarget?: number }) | undefined;
-      if (receiver) {
-        if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
-        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
-      }
-      el.play().catch(() => {});
-    } catch (err) {
-      console.warn('[ParticipantCard] Error attaching video track:', err);
-    }
-  };
-
   // Handle Screen Share video track attachment and LiveKit subscription
   useEffect(() => {
     if (useLocalNativePreview || rustScreenStream) {
@@ -534,25 +396,6 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     };
   }, [cameraPub?.track, hasCameraVideoTrack, cameraPub]);
 
-  // Handle Fullscreen video attachment
-  useEffect(() => {
-    const el = fullscreenVideoRef.current;
-    if (!isFullscreen || !el) return;
-
-    const track = (isScreenSharing && isWatching && screenPub?.track) || (hasCameraVideoTrack && cameraPub?.track);
-    if (track) {
-      attachVideoTrack(el, track);
-    }
-
-    return () => {
-      if (track && el) {
-        try {
-          track.detach(el);
-        } catch {}
-      }
-    };
-  }, [isFullscreen, isScreenSharing, isWatching, screenPub?.track, hasCameraVideoTrack, cameraPub?.track]);
-
   const handleToggleWatch = (watch: boolean, mode: 'exclusive' | 'additive' = 'exclusive') => {
     if (watch) {
       if (onWatchStream) {
@@ -575,36 +418,13 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     setIsFullscreen((prev) => !prev);
   };
 
-  useEffect(() => {
-    let isMounted = true;
-    if (avatarUrl) {
-      getDominantColorFromImage(formatAssetUrl(avatarUrl), displayName).then((color) => {
-        if (isMounted) setDominantBg(color);
-      });
-    } else {
-      setDominantBg(generateColorFromName(displayName || participant.identity));
-    }
-    return () => {
-      isMounted = false;
-    };
-  }, [avatarUrl, displayName, participant.identity]);
-
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
     if (!user) return;
 
-    const targetMember: User =
-      resolvedUser || {
-        id: participant.identity,
-        username: meta?.username || (participant.name !== participant.identity ? participant.name : null) || 'Usuário',
-        display_name: displayName,
-        avatar_url: avatarUrl || undefined,
-        status: 'online',
-      };
-
     const cardContextType = voiceType === 'guild' ? 'guild' : (voiceType === 'group' ? 'dm_group' : (voiceType === 'dm' ? 'dm' : (activeGuild ? 'guild' : 'voice')));
-    handleUserContextMenu(e, targetMember, {
+    handleUserContextMenu(e, resolvedUser || targetUser, {
       onOpenUserProfile,
       onOpenDM,
       isMe: isLocal,
@@ -614,7 +434,7 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
       isScreenSharing,
       voiceChannelId: voiceType === 'guild' ? (currentChannelId || undefined) : undefined,
       contextType: cardContextType,
-      groupId: voiceType === 'group' ? (dmGroupId || activeGroup?.id) : undefined,
+      groupId: voiceType === 'group' ? (dmGroupId || useDMGroupStore.getState().activeGroup?.id) : undefined,
     });
   };
 
@@ -864,51 +684,12 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
             )}
 
             {/* Volume Sliders for Remote participants */}
-            <div className="relative flex items-center">
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setShowVolumeSlider(!showVolumeSlider);
-                }}
-                className="p-1 rounded text-gray-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-                aria-label="Ajustar volumes"
-              >
-                {currentUVol === 0 && (!isScreenSharing || currentSVol === 0) ? (
-                  <VolumeX className="w-3.5 h-3.5 text-dnd" />
-                ) : (
-                  <Volume2 className="w-3.5 h-3.5" />
-                )}
-              </button>
-
-              {showVolumeSlider && (
-                <>
-                  <div
-                    className="fixed inset-0 z-40"
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setShowVolumeSlider(false);
-                    }}
-                  />
-                  <div
-                    className="absolute right-0 top-full mt-2 z-50 bg-background-darkest border border-white/10 p-3 rounded-2xl shadow-2xl w-56 flex flex-col gap-2.5 animate-in fade-in zoom-in-95 pointer-events-auto"
-                    onClick={(e) => e.stopPropagation()}
-                    onMouseDown={(e) => e.stopPropagation()}
-                  >
-                    {/* User Mic Volume */}
-                    <UserVolumeSlider userId={participant.identity} label="Volume de Voz" className="p-0" />
-
-                    {/* Stream Audio Volume if Screen Sharing */}
-                    {isScreenSharing && (
-                      <div className="pt-2 border-t border-white/10">
-                        <StreamVolumeSlider userId={participant.identity} label="Volume da Transmissão" className="p-0" />
-                      </div>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
+            <ParticipantVolumePopover
+              userId={participant.identity}
+              showStreamSlider={isScreenSharing}
+              size="sm"
+              onOpenChange={setShowVolumeSlider}
+            />
           </div>
         )}
 
@@ -917,7 +698,9 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
           isCompact
             ? 'bottom-2 left-2 px-2 py-0.5 text-[11px] bg-[#111214]'
             : 'bottom-2.5 left-2.5 px-2.5 py-1 text-xs bg-[#111214]/85 backdrop-blur-md'
-        } rounded-md flex items-center gap-1.5 font-semibold text-white shadow max-w-[85%] z-20 pointer-events-none md:group-data-[hovered=false]/voiceroom:opacity-0 transition-opacity duration-150`}>
+        } rounded-md flex items-center gap-1.5 font-semibold text-white shadow max-w-[85%] z-20 pointer-events-none ${
+          showNamePill ? 'opacity-100' : 'md:opacity-0'
+        } transition-opacity duration-150`}>
           <span className="truncate">{displayName}</span>
           {(isMuted || isParticipantDeafened) && (
             isParticipantDeafened ? (
@@ -929,176 +712,27 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
         </div>
       </div>
 
-      <ContextMenu menu={menu} onClose={closeContextMenu} />
+      <FullscreenVideoOverlay
+        isOpen={isFullscreen}
+        onClose={() => setIsFullscreen(false)}
+        userId={participant.identity}
+        displayName={displayName}
+        avatarUrl={avatarUrl}
+        isLocal={isLocal}
+        showLiveBadge={isScreenSharing}
+        canStopWatching={!isLocal && isScreenSharing && isWatching}
+        onStopWatching={() => handleToggleWatch(false)}
+        canStopScreenShare={isLocal && isScreenSharing && isWatching}
+        onStopScreenShare={stopScreenShare}
+        showStreamVolumeSlider={isScreenSharing}
+        useCanvas={useLocalNativePreview || useRustScreenStream || useRustCameraStream}
+        canvasRef={fullscreenCanvasRef}
+        videoTrack={(isScreenSharing && isWatching && screenPub?.track) || (hasCameraVideoTrack && cameraPub?.track)}
+        videoMuted
+        onContextMenu={handleContextMenu}
+        onOpenScreenShare={onOpenScreenShare}
+      />
 
-      {/* Fullscreen Video Portal (Respects TitleBar in Electron) */}
-      {isFullscreen &&
-        createPortal(
-          <div
-            onContextMenu={handleContextMenu}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              toggleFullscreen();
-            }}
-            onMouseMove={resetControlsInactivityTimer}
-            className={`fixed ${isElectron ? 'top-8' : 'top-0'} inset-x-0 bottom-0 z-[45] bg-black flex items-center justify-center select-none ${
-              areFullscreenControlsVisible ? 'cursor-default' : 'cursor-none'
-            }`}
-          >
-            {useLocalNativePreview || useRustScreenStream || useRustCameraStream ? (
-              <canvas
-                ref={fullscreenCanvasRef}
-                onContextMenu={handleContextMenu}
-                className="w-full h-full object-contain bg-black"
-              />
-            ) : (
-              <video
-                ref={fullscreenVideoRef}
-                onContextMenu={handleContextMenu}
-                autoPlay
-                playsInline
-                muted
-                className="w-full h-full object-contain bg-black"
-              />
-            )}
-
-            {/* Top Fullscreen Controls Overlay */}
-            <div
-              className={`absolute top-4 left-4 right-4 flex items-center justify-between z-10 transition-all duration-500 ease-out transform pointer-events-none ${
-                areFullscreenControlsVisible
-                  ? 'translate-y-0 opacity-100'
-                  : '-translate-y-16 opacity-0'
-              }`}
-            >
-              <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-3 py-1.5 rounded-xl border border-white/10 shadow-lg pointer-events-auto">
-                <div className="w-5 h-5 rounded-full bg-brand-500 flex items-center justify-center text-[10px] font-bold text-white overflow-hidden">
-                  {avatarUrl ? (
-                    <img src={formatAssetUrl(avatarUrl)} alt="" className="w-full h-full object-cover" />
-                  ) : (
-                    displayName?.[0]?.toUpperCase() || 'U'
-                  )}
-                </div>
-                <span className="text-sm font-semibold text-white">{displayName}</span>
-                {isScreenSharing && (
-                  <span className="bg-brand-500 text-white text-[10px] font-bold px-2 py-0.5 rounded-md flex items-center gap-1">
-                    <Monitor className="w-3 h-3" /> AO VIVO
-                  </span>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2 bg-black/75 backdrop-blur-md px-2 py-1.5 rounded-xl border border-white/10 shadow-lg pointer-events-auto">
-                {/* 1. Stop Watching / Stop Screen Share (Keeps label) */}
-                {isScreenSharing && isWatching && (
-                  <>
-                    {!isLocal ? (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleFullscreen();
-                          handleToggleWatch(false);
-                        }}
-                        className="p-1.5 text-gray-300 hover:text-white rounded-lg hover:bg-white/10 text-xs flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
-                        aria-label="Parar de assistir transmissão"
-                      >
-                        <EyeOff className="w-4 h-4" />
-                        <span className="text-xs">Parar de Ver</span>
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          toggleFullscreen();
-                          stopScreenShare();
-                        }}
-                        className="p-1.5 text-dnd hover:bg-dnd/20 rounded-lg text-xs flex items-center gap-1.5 font-medium transition-colors cursor-pointer"
-                        aria-label="Encerrar compartilhamento"
-                      >
-                        <Monitor className="w-4 h-4" />
-                        <span className="text-xs">Parar Live</span>
-                      </button>
-                    )}
-                  </>
-                )}
-
-                {/* 2. Fullscreen Toggle (Icon Only) */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleFullscreen();
-                  }}
-                  className="p-1.5 text-gray-300 hover:text-white rounded-lg hover:bg-white/10 transition-colors cursor-pointer flex items-center justify-center text-xs"
-                  aria-label="Sair da tela cheia (ESC)"
-                >
-                  <Minimize2 className="w-4 h-4" />
-                </button>
-
-                {/* 3. Fullscreen Volume Controls Popover (Icon Only) */}
-                {!isLocal && (
-                  <div className="relative flex items-center">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setShowVolumeSlider(!showVolumeSlider);
-                      }}
-                      className="p-1.5 rounded-lg text-gray-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer flex items-center justify-center text-xs"
-                      aria-label="Ajustar volumes"
-                    >
-                      {currentUVol === 0 && (!isScreenSharing || currentSVol === 0) ? (
-                        <VolumeX className="w-4 h-4 text-dnd" />
-                      ) : (
-                        <Volume2 className="w-4 h-4" />
-                      )}
-                    </button>
-
-                    {showVolumeSlider && (
-                      <>
-                        <div
-                          className="fixed inset-0 z-40"
-                          onClick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setShowVolumeSlider(false);
-                          }}
-                        />
-                        <div
-                          className="absolute right-0 top-full mt-2 z-50 bg-background-darkest border border-white/10 p-3 rounded-2xl shadow-2xl w-60 flex flex-col gap-2.5 animate-in fade-in zoom-in-95 pointer-events-auto"
-                          onClick={(e) => e.stopPropagation()}
-                          onMouseDown={(e) => e.stopPropagation()}
-                        >
-                          <UserVolumeSlider userId={participant.identity} label="Volume de Voz" className="p-0" />
-                          {isScreenSharing && (
-                            <div className="pt-2 border-t border-white/10">
-                              <StreamVolumeSlider userId={participant.identity} label="Volume da Transmissão" className="p-0" />
-                            </div>
-                          )}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* Bottom Floating Voice Control Bar */}
-            <div
-              className={`absolute bottom-6 left-1/2 -translate-x-1/2 z-20 transition-all duration-500 ease-out transform ${
-                areFullscreenControlsVisible
-                  ? 'translate-y-0 opacity-100 pointer-events-auto'
-                  : 'translate-y-24 opacity-0 pointer-events-none'
-              }`}
-            >
-              <VoiceControlBar
-                onOpenScreenShare={onOpenScreenShare}
-                onDisconnect={() => setIsFullscreen(false)}
-              />
-            </div>
-          </div>,
-          document.body
-        )}
       <ContextMenu menu={menu} onClose={closeContextMenu} />
     </>
   );

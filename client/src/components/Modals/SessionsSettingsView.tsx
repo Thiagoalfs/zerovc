@@ -3,7 +3,6 @@ import {
   Smartphone,
   Globe,
   Trash2,
-  AlertTriangle,
   Loader2,
   RefreshCw,
   Clock,
@@ -12,6 +11,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../lib/api';
 import { useAuthStore } from '../../stores/authStore';
+import { showConfirm } from '../../stores/confirmModalStore';
 import { UserSession } from '../../types';
 import { identityManager } from '../../crypto/identity';
 import { fetchLocationFromIP } from '../../utils/location';
@@ -20,8 +20,6 @@ import { SettingsGroup, SettingsRow } from '@/components/ui/settings-group';
 import { InlineAlert } from '@/components/ui/inline-alert';
 import {
   MODAL_TOGGLE_HEADER_CLASS,
-  MODAL_DIALOG_TITLE_CLASS,
-  MODAL_CARD_PADDING_CLASS,
   MODAL_ITEM_ROW_PADDING_CLASS,
   MODAL_DESCRIPTION_CLASS,
 } from '../../constants/modalTypography';
@@ -97,11 +95,8 @@ export const SessionsSettingsView: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  // Revocation modals state
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [isRevokingOthers, setIsRevokingOthers] = useState(false);
-  const [confirmRevokeOtherOpen, setConfirmRevokeOtherOpen] = useState(false);
-  const [confirmRevokeSingle, setConfirmRevokeSingle] = useState<UserSession | null>(null);
 
   const loadData = useCallback(async (force = false) => {
     if (!user?.id) return;
@@ -150,6 +145,15 @@ export const SessionsSettingsView: React.FC = () => {
   }, [loadData]);
 
   const handleRevokeSingle = async (session: UserSession) => {
+    const confirmed = await showConfirm({
+      title: 'Desconectar Dispositivo?',
+      message: `O dispositivo ${session.os || 'Dispositivo Remoto'} (${session.browser || 'Navegador'}) será desconectado imediatamente da sua conta.`,
+      confirmText: 'Desconectar',
+      variant: 'danger',
+      icon: 'trash',
+    });
+    if (!confirmed) return;
+
     setRevokingId(session.id);
     setError(null);
     setSuccessMessage(null);
@@ -163,7 +167,6 @@ export const SessionsSettingsView: React.FC = () => {
         return next;
       });
       setSuccessMessage('Sessão remota desconectada com sucesso.');
-      setConfirmRevokeSingle(null);
     } catch (err: any) {
       setError(err?.message || 'Falha ao desconectar a sessão.');
     } finally {
@@ -193,6 +196,16 @@ export const SessionsSettingsView: React.FC = () => {
   };
 
   const handleRevokeOthers = async () => {
+    const confirmed = await showConfirm({
+      title: 'Desconectar Todas as Outras Sessões?',
+      message:
+        'Todos os outros computadores, celulares e navegadores onde sua conta está conectada serão deslogados imediatamente. Apenas este dispositivo permanecerá conectado.',
+      confirmText: 'Desconectar Todos',
+      variant: 'danger',
+      icon: 'trash',
+    });
+    if (!confirmed) return;
+
     setIsRevokingOthers(true);
     setError(null);
     setSuccessMessage(null);
@@ -224,7 +237,6 @@ export const SessionsSettingsView: React.FC = () => {
       }
 
       setSuccessMessage('Todas as outras sessões foram desconectadas com sucesso.');
-      setConfirmRevokeOtherOpen(false);
     } catch (err: any) {
       setError(err?.message || 'Falha ao desconectar as outras sessões.');
     } finally {
@@ -350,7 +362,8 @@ export const SessionsSettingsView: React.FC = () => {
                 <ModalButton
                   type="error"
                   size="tiny"
-                  onClick={() => setConfirmRevokeOtherOpen(true)}
+                  onClick={handleRevokeOthers}
+                  loading={isRevokingOthers}
                   disabled={isRevokingOthers}
                 >
                   Encerrar todas as outras sessões
@@ -408,7 +421,7 @@ export const SessionsSettingsView: React.FC = () => {
                     svgOnly
                     size="small"
                     aria-label={`Desconectar sessão em ${session.os || 'dispositivo'} ${session.browser || ''}`}
-                    onClick={() => setConfirmRevokeSingle(session)}
+                    onClick={() => handleRevokeSingle(session)}
                     loading={revokingId === session.id}
                     className="shrink-0 hover:text-red-400 hover:bg-red-500/10"
                     title="Desconectar este dispositivo"
@@ -446,78 +459,6 @@ export const SessionsSettingsView: React.FC = () => {
               ))}
             </SettingsGroup>
           )}
-        </div>
-      )}
-
-      {/* Modal: Confirm Revoke Single Session */}
-      {confirmRevokeSingle && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className={`bg-background-darker border border-white/10 rounded-xl max-w-sm w-full ${MODAL_CARD_PADDING_CLASS} space-y-4 shadow-2xl animate-in zoom-in-95`}>
-            <div className="flex items-center gap-3 text-red-400">
-              <div className="p-2.5 rounded-xl bg-red-500/10">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <h4 className={MODAL_DIALOG_TITLE_CLASS}>Desconectar Dispositivo?</h4>
-            </div>
-            <p className={`${MODAL_DESCRIPTION_CLASS} text-gray-300`}>
-              O dispositivo <strong className="text-white">{confirmRevokeSingle.os} ({confirmRevokeSingle.browser})</strong> será desconectado imediatamente da sua conta.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <ModalButton
-                type="secondary"
-                size="small"
-                onClick={() => setConfirmRevokeSingle(null)}
-                disabled={Boolean(revokingId)}
-              >
-                Cancelar
-              </ModalButton>
-              <ModalButton
-                type="error"
-                size="small"
-                onClick={() => handleRevokeSingle(confirmRevokeSingle)}
-                loading={Boolean(revokingId)}
-                prefix={<Trash2 className="w-3.5 h-3.5" />}
-              >
-                Desconectar
-              </ModalButton>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Modal: Confirm Revoke All Other Sessions */}
-      {confirmRevokeOtherOpen && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className={`bg-background-darker border border-white/10 rounded-xl max-w-sm w-full ${MODAL_CARD_PADDING_CLASS} space-y-4 shadow-2xl animate-in zoom-in-95`}>
-            <div className="flex items-center gap-3 text-red-400">
-              <div className="p-2.5 rounded-xl bg-red-500/10">
-                <AlertTriangle className="w-5 h-5" />
-              </div>
-              <h4 className={MODAL_DIALOG_TITLE_CLASS}>Desconectar Todas as Outras Sessões?</h4>
-            </div>
-            <p className={`${MODAL_DESCRIPTION_CLASS} text-gray-300`}>
-              Todos os outros computadores, celulares e navegadores onde sua conta está conectada serão deslogados imediatamente. Apenas este dispositivo permanecerá conectado.
-            </p>
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <ModalButton
-                type="secondary"
-                size="small"
-                onClick={() => setConfirmRevokeOtherOpen(false)}
-                disabled={isRevokingOthers}
-              >
-                Cancelar
-              </ModalButton>
-              <ModalButton
-                type="error"
-                size="small"
-                onClick={handleRevokeOthers}
-                loading={isRevokingOthers}
-                prefix={<Trash2 className="w-3.5 h-3.5" />}
-              >
-                Desconectar Todos
-              </ModalButton>
-            </div>
-          </div>
         </div>
       )}
     </div>

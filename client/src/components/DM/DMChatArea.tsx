@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useMemo } from 'react';
 import { MessageSquare, Phone } from 'lucide-react';
 import { useDMStore } from '../../stores/dmStore';
 import { showAlert } from '../../stores/confirmModalStore';
@@ -12,8 +12,7 @@ import { ChatHeader } from '../Chat/ChatHeader';
 import { ConversationView } from '../Chat/ConversationView';
 import { UserAvatar } from '../Common/UserAvatar';
 import { socket } from '../../lib/socket';
-import { useGuildStore } from '../../stores/guildStore';
-import { setActiveChat, getActiveChat } from '../../utils/activeChat';
+import { useConversationHeaderState } from '../../hooks/useConversationHeaderState';
 import { getUniqueFriendUsers } from '../../utils/friends';
 import { User } from '../../types';
 
@@ -36,7 +35,6 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
     messages,
     pinnedMessagesByRoom,
     isLoadingPinned,
-    fetchPinnedMessages,
     sendMessage,
     editMessage,
     deleteMessage,
@@ -55,34 +53,18 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
   const { startCall, callState, roomId } = useCallStore();
   const { voiceType, dmRoomId, isConnected: isVoiceConnected } = useVoiceStore();
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [appliedSearchQuery, setAppliedSearchQuery] = useState('');
-  const [showPinnedOnly, setShowPinnedOnly] = useState(false);
-
   const recipient = activeRoom?.recipient;
-  const typingUsers = useGuildStore((s) => s.typingUsers);
-
-  const typingUserIds = useMemo(() => {
-    if (!activeRoom) return [];
-    return Array.from(typingUsers.get(activeRoom.id) || []).filter((id) => id !== user?.id);
-  }, [typingUsers, activeRoom, user?.id]);
-
-  useEffect(() => {
-    if (activeRoom?.id) {
-      setActiveChat('dm', activeRoom.id);
-    }
-    return () => {
-      if (getActiveChat().id === activeRoom?.id) {
-        setActiveChat('none', null);
-      }
-    };
-  }, [activeRoom?.id]);
-
-  useEffect(() => {
-    if (showPinnedOnly && activeRoom) {
-      fetchPinnedMessages(activeRoom.id);
-    }
-  }, [showPinnedOnly, activeRoom?.id]);
+  const {
+    searchQuery,
+    setSearchQuery,
+    appliedSearchQuery,
+    setAppliedSearchQuery,
+    clearSearch,
+    showPinnedOnly,
+    clearPinnedOnly,
+    togglePinnedOnly,
+    typingUserIds,
+  } = useConversationHeaderState('dm', activeRoom?.id);
 
   const handleStartCall = async () => {
     if (!activeRoom || !activeRoom.recipient) return;
@@ -158,13 +140,9 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
       isLoadingMoreMessages={isLoadingMoreMessages}
       isLoadingPinned={Boolean(isLoadingPinned?.[activeRoom.id])}
       showPinnedOnly={showPinnedOnly}
-      onClearPinnedOnly={() => setShowPinnedOnly(false)}
-      searchQuery={searchQuery}
+      onClearPinnedOnly={clearPinnedOnly}
       appliedSearchQuery={appliedSearchQuery}
-      onClearSearch={() => {
-        setSearchQuery('');
-        setAppliedSearchQuery('');
-      }}
+      onClearSearch={clearSearch}
       searchContextName={`@${recipient.display_name || recipient.username}`}
       searchContextCategory="Mensagem Direta"
       typingUserIds={typingUserIds}
@@ -241,14 +219,11 @@ export const DMChatArea: React.FC<DMChatAreaProps> = ({
             ) : undefined
           }
           showPinnedOnly={showPinnedOnly}
-          onTogglePinned={() => setShowPinnedOnly(!showPinnedOnly)}
+          onTogglePinned={togglePinnedOnly}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSearchSubmit={(q) => setAppliedSearchQuery(q)}
-          onClearSearch={() => {
-            setSearchQuery('');
-            setAppliedSearchQuery('');
-          }}
+          onClearSearch={clearSearch}
           hasAppliedSearch={Boolean(appliedSearchQuery)}
           searchMembers={[recipient]}
           searchContextType="dm"

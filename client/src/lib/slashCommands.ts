@@ -1,3 +1,5 @@
+import { api } from './api';
+
 export interface SlashOptionChoice {
   name: string;
   value: string;
@@ -341,4 +343,92 @@ export function validateSlashOption(
 
   return { isValid: true };
 }
+
+export type SlashContextType = 'channel' | 'dm' | 'dm_group';
+
+export interface SlashPermissionContext {
+  contextType: SlashContextType;
+  canManageMessages: boolean;
+  canKick: boolean;
+  canBan: boolean;
+  canSendTTS: boolean;
+}
+
+export interface SlashPermissionCheckResult {
+  allowed: boolean;
+  error?: { title: string; message: string };
+}
+
+const PERMISSION_RULES: Record<
+  NonNullable<SlashCommand['requiredPermission']>,
+  { key: keyof Omit<SlashPermissionContext, 'contextType'>; message: string }
+> = {
+  manage_messages: {
+    key: 'canManageMessages',
+    message: 'Você precisa de um cargo com a permissão "Gerenciar Mensagens" para usar este comando.',
+  },
+  kick_members: {
+    key: 'canKick',
+    message: 'Você precisa de um cargo com a permissão "Expulsar Membros" para usar este comando.',
+  },
+  ban_members: {
+    key: 'canBan',
+    message: 'Você precisa de um cargo com a permissão "Banir Membros" para usar este comando.',
+  },
+  send_tts: {
+    key: 'canSendTTS',
+    message: 'Você precisa da permissão "Permitir TTS" no seu cargo ou neste canal para usar este comando.',
+  },
+};
+
+export function checkSlashCommandPermission(
+  cmd: Pick<SlashCommand, 'guildOnly' | 'requiredPermission'> | undefined,
+  perms: SlashPermissionContext
+): SlashPermissionCheckResult {
+  if (!cmd) return { allowed: true };
+  if (cmd.guildOnly && perms.contextType !== 'channel') {
+    return {
+      allowed: false,
+      error: {
+        title: 'Comando Indisponível',
+        message: 'Este comando só pode ser utilizado dentro de canais de servidor.',
+      },
+    };
+  }
+  if (cmd.requiredPermission) {
+    const rule = PERMISSION_RULES[cmd.requiredPermission];
+    if (rule && !perms[rule.key]) {
+      return {
+        allowed: false,
+        error: {
+          title: 'Permissão Negada',
+          message: rule.message,
+        },
+      };
+    }
+  }
+  return { allowed: true };
+}
+
+export interface SlashCommandPayload {
+  command: string;
+  subcommand?: string;
+  args: Record<string, any>;
+}
+
+export async function dispatchSlashCommand(
+  contextType: SlashContextType,
+  targetId: string | undefined,
+  payload: SlashCommandPayload
+): Promise<void> {
+  if (!targetId) return;
+  if (contextType === 'channel') {
+    await api.commands.executeChannelCommand(targetId, payload);
+  } else if (contextType === 'dm') {
+    await api.commands.executeDMRoomCommand(targetId, payload);
+  } else if (contextType === 'dm_group') {
+    await api.commands.executeDMGroupCommand(targetId, payload);
+  }
+}
+
 

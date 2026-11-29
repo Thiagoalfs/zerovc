@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { registerSessionReset } from './sessionReset';
 
 export interface ActiveUpload {
   id: string; // tempId of optimistic message
@@ -53,3 +54,12 @@ export const useUploadStore = create<UploadStoreState>((set, get) => ({
     get().removeUpload(id);
   },
 }));
+
+registerSessionReset(() => {
+  for (const upload of Object.values(useUploadStore.getState().uploads)) {
+    try {
+      upload.abortController.abort();
+    } catch {}
+  }
+  useUploadStore.setState({ uploads: {} });
+});

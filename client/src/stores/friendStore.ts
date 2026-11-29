@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { Friendship } from '../types';
 import { api } from '../lib/api';
+import { registerSessionReset } from './sessionReset';
 
 interface FriendState {
   friends: Friendship[];
@@ -68,3 +69,13 @@ export const useFriendStore = create<FriendState>((set, get) => ({
     get().fetchFriends();
   },
 }));
+
+registerSessionReset(() => {
+  useFriendStore.setState({
+    friends: [],
+    pending: [],
+    incoming: [],
+    isLoading: false,
+    error: null,
+  });
+});

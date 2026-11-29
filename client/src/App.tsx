@@ -1,4 +1,5 @@
 import React, { useEffect, useState, useCallback, useRef } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import { useAuthStore, hasPendingProfileField } from './stores/authStore';
 import { useGuildStore } from './stores/guildStore';
 import { useFriendStore } from './stores/friendStore';
@@ -67,40 +68,35 @@ import { callKeyManager, CallKeyToDevicePayload } from './crypto/callKeys';
 import { deviceManager } from './crypto/deviceManager';
 import { olmSessionManager, isOlmEncryptedPayload } from './crypto/olmSession';
 import { safeCryptoLogger } from './crypto/safeLogger';
-import { messageCodec } from './messaging/messageCodec';
+import { subscribeNavigationEvents } from './lib/navigation';
 import {
   SHORTCUTS,
   syncElectronShortcuts,
   registeredGlobalActions,
   eventToKeyCombo,
   normalizeEventKey,
-} from './components/Modals/KeybindSettingsView';
+} from './lib/keybinds';
 
 export const App: React.FC = () => {
-  const { user, token, isCheckingAuth, checkAuth, setUser } = useAuthStore();
-  const {
-    fetchGuilds,
-    activeGuild,
-    activeChannel,
-    addMessage,
-    updateMessageInStore,
-    removeMessageFromStore,
-    updateVoiceState,
-    setTyping,
-    selectGuild,
-    selectChannel,
-  } = useGuildStore();
-  const { handleFriendEvent } = useFriendStore();
-  const {
-    isConnected,
-    currentChannelId,
-    isMuted,
-    isScreensharing,
-    watchedParticipantId,
-    toggleMute,
-    leaveVoice,
-  } = useVoiceStore();
-  const { addMessage: addDMMessage } = useDMStore();
+  const { user, token, isCheckingAuth } = useAuthStore(
+    useShallow((s) => ({
+      user: s.user,
+      token: s.token,
+      isCheckingAuth: s.isCheckingAuth,
+    }))
+  );
+  const { activeGuild, activeChannel } = useGuildStore(
+    useShallow((s) => ({
+      activeGuild: s.activeGuild,
+      activeChannel: s.activeChannel,
+    }))
+  );
+  const { isConnected, currentChannelId } = useVoiceStore(
+    useShallow((s) => ({
+      isConnected: s.isConnected,
+      currentChannelId: s.currentChannelId,
+    }))
+  );
   const activeRoom = useDMStore((s) => s.activeRoom);
   const activeGroup = useDMGroupStore((s) => s.activeGroup);
   const channelListWidth = useSettingsStore((s) => s.channelListWidth);
@@ -121,7 +117,7 @@ export const App: React.FC = () => {
     let cancelled = false;
     const targetUserId = user.id;
     Promise.allSettled([
-      fetchGuilds(),
+      useGuildStore.getState().fetchGuilds(),
       useFriendStore.getState().fetchFriends().catch(() => {}),
       useDMStore.getState().fetchRooms().catch(() => {}),
       useDMGroupStore.getState().fetchGroups().catch(() => {}),
@@ -132,7 +128,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [token, user?.id, bootstrappedUserId, fetchGuilds]);
+  }, [token, user?.id, bootstrappedUserId]);
 
   // Auto-sync view to 'friends' if active DM or group is closed/deleted
   useEffect(() => {
@@ -149,30 +145,20 @@ export const App: React.FC = () => {
 
   // Global custom navigation events for instant transitions
   useEffect(() => {
-    const handleNavHome = () => {
-      setIsHomeActive(true);
-      setHomeView('friends');
-      navigateTo('/@me', true);
-    };
-
-    const handleNavChannel = (e: any) => {
-      const { guildId, channelId } = e.detail || {};
-      if (guildId) {
+    return subscribeNavigationEvents({
+      onNavHome: () => {
+        setIsHomeActive(true);
+        setHomeView('friends');
+        navigateTo('/@me', true);
+      },
+      onNavChannel: ({ guildId, channelId, select }) => {
         setIsHomeActive(false);
-        if (channelId) {
-          navigateTo(`/${guildId}/${channelId}`, true);
-        } else {
-          navigateTo(`/${guildId}`, true);
+        if (select) {
+          useGuildStore.getState().selectGuild(guildId, channelId);
         }
-      }
-    };
-
-    window.addEventListener('zerovc:nav-home', handleNavHome);
-    window.addEventListener('zerovc:nav-channel', handleNavChannel);
-    return () => {
-      window.removeEventListener('zerovc:nav-home', handleNavHome);
-      window.removeEventListener('zerovc:nav-channel', handleNavChannel);
-    };
+        navigateTo(channelId ? `/${guildId}/${channelId}` : `/${guildId}`, true);
+      },
+    });
   }, []);
 
   // Modals
@@ -622,6 +608,39 @@ export const App: React.FC = () => {
     setCurrentRoute(path);
   };
 
+  const joinAndNavigateInvite = useCallback(async (code: string): Promise<boolean> => {
+    const openJoinedGuild = async (guildId: string) => {
+      const joinedGuild = await api.guilds.getDetails(guildId);
+      useGuildStore.setState({ activeGuild: joinedGuild });
+      setIsHomeActive(false);
+      const defaultChannel =
+        joinedGuild.channels?.find((c) => c.type === 'text') || joinedGuild.channels?.[0];
+      if (defaultChannel) {
+        useGuildStore.getState().selectChannel(defaultChannel);
+        navigateTo(`/${joinedGuild.id}/${defaultChannel.id}`, true);
+      }
+      sessionStorage.removeItem('pending_invite_code');
+      sessionStorage.removeItem('pending_redirect_path');
+    };
+
+    try {
+      const res = await api.invites.join(code);
+      await useGuildStore.getState().fetchGuilds();
+      await openJoinedGuild(res.guild_id);
+      return true;
+    } catch (err) {
+      console.error('Failed to auto-join invite:', err);
+      try {
+        const preview = await api.invites.get(code);
+        if (preview?.invite?.guild_id) {
+          await openJoinedGuild(preview.invite.guild_id);
+          return true;
+        }
+      } catch {}
+    }
+    return false;
+  }, []);
+
   const handleRoute = useCallback(async (pathname: string) => {
     const rawPath = pathname.split('?')[0].split('#')[0];
     const cleanPath = rawPath.replace(/^\/+|\/+$/g, '');
@@ -654,41 +673,7 @@ export const App: React.FC = () => {
         sessionStorage.setItem('pending_invite_code', code);
         const { user, token } = useAuthStore.getState();
         if (token && user) {
-          try {
-            const res = await api.invites.join(code);
-            sessionStorage.removeItem('pending_invite_code');
-            sessionStorage.removeItem('pending_redirect_path');
-            await useGuildStore.getState().fetchGuilds();
-            const joinedGuild = await api.guilds.getDetails(res.guild_id);
-            useGuildStore.setState({ activeGuild: joinedGuild });
-            setIsHomeActive(false);
-            const defaultChannel =
-              joinedGuild.channels?.find((c) => c.type === 'text') || joinedGuild.channels?.[0];
-            if (defaultChannel) {
-              useGuildStore.getState().selectChannel(defaultChannel);
-              navigateTo(`/${joinedGuild.id}/${defaultChannel.id}`, true);
-            }
-            return;
-          } catch (err) {
-            console.error('Failed to auto-join invite:', err);
-            try {
-              const preview = await api.invites.get(code);
-              if (preview?.invite?.guild_id) {
-                const joinedGuild = await api.guilds.getDetails(preview.invite.guild_id);
-                useGuildStore.setState({ activeGuild: joinedGuild });
-                setIsHomeActive(false);
-                const defaultChannel =
-                  joinedGuild.channels?.find((c) => c.type === 'text') || joinedGuild.channels?.[0];
-                if (defaultChannel) {
-                  useGuildStore.getState().selectChannel(defaultChannel);
-                  navigateTo(`/${joinedGuild.id}/${defaultChannel.id}`, true);
-                }
-                sessionStorage.removeItem('pending_invite_code');
-                sessionStorage.removeItem('pending_redirect_path');
-                return;
-              }
-            } catch {}
-          }
+          if (await joinAndNavigateInvite(code)) return;
         } else {
           return;
         }
@@ -803,7 +788,7 @@ export const App: React.FC = () => {
     if (isPublicLanding) {
       useAuthStore.setState({ isCheckingAuth: false });
     } else {
-      checkAuth();
+      useAuthStore.getState().checkAuth();
     }
     useSettingsStore.getState().applyThemeToDOM();
 
@@ -815,15 +800,6 @@ export const App: React.FC = () => {
 
     window.addEventListener('popstate', onRouteEvent);
     window.addEventListener('hashchange', onRouteEvent);
-
-    const onNavigateChannel = (e: any) => {
-      const { guildId, channelId } = e.detail || {};
-      if (guildId) {
-        setIsHomeActive(false);
-        selectGuild(guildId, channelId);
-      }
-    };
-    window.addEventListener('navigate-channel', onNavigateChannel as any);
 
     // Capture initial route/invite before login
     const initialRoute = getCurrentRoute();
@@ -851,9 +827,8 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener('popstate', onRouteEvent);
       window.removeEventListener('hashchange', onRouteEvent);
-      window.removeEventListener('navigate-channel', onNavigateChannel as any);
     };
-  }, [handleRoute, selectGuild]);
+  }, [handleRoute]);
 
   // Clean URL on logout/unauthenticated state (e.g. remove /@me/... or conversation IDs)
   useEffect(() => {
@@ -1042,115 +1017,23 @@ export const App: React.FC = () => {
     if (!user?.id) return;
 
     const handleKeysRestored = async () => {
-      // 1. Re-attempt decrypting active DM messages
-      try {
-        const dmState = useDMStore.getState();
-        const activeRoomId = dmState.activeRoom?.id;
-        if (activeRoomId) {
-          const roomMsgs = dmState.messagesByRoom[activeRoomId] || dmState.messages || [];
-          const undecrypted = roomMsgs.filter(
-            (m) => m.encrypted && m.decryption_status !== 'decrypted'
-          );
-          for (const msg of undecrypted) {
-            const decoded = await messageCodec.decodeMessage(msg);
-            if (decoded.decryptionStatus === 'decrypted') {
-              useDMStore.setState((s) => {
-                const updateMsg = (m: any) =>
-                  m.id === msg.id
-                    ? {
-                        ...m,
-                        content: decoded.content,
-                        attachments: decoded.attachments,
-                        decryption_status: decoded.decryptionStatus,
-                      }
-                    : m;
-                return {
-                  messages: s.activeRoom?.id === activeRoomId ? s.messages.map(updateMsg) : s.messages,
-                  messagesByRoom: {
-                    ...s.messagesByRoom,
-                    [activeRoomId]: (s.messagesByRoom[activeRoomId] || []).map(updateMsg),
-                  },
-                };
-              });
-            }
-          }
-        }
-      } catch (e) {
-        safeCryptoLogger.warn('App: Failed to re-decrypt DM messages after auto-restore', e);
+      const dmId = useDMStore.getState().activeRoom?.id;
+      if (dmId) {
+        await useDMStore.getState().retryDecryptMessages(dmId).catch((e) => {
+          safeCryptoLogger.warn('App: Failed to re-decrypt DM messages after auto-restore', e);
+        });
       }
-
-      // 2. Re-attempt decrypting active DM Group messages
-      try {
-        const groupState = useDMGroupStore.getState();
-        const activeGroupId = groupState.activeGroup?.id;
-        if (activeGroupId) {
-          const groupMsgs = groupState.messagesByGroup[activeGroupId] || groupState.messages || [];
-          const undecrypted = groupMsgs.filter(
-            (m) => m.encrypted && m.decryption_status !== 'decrypted'
-          );
-          for (const msg of undecrypted) {
-            const decoded = await messageCodec.decodeMessage(msg);
-            if (decoded.decryptionStatus === 'decrypted') {
-              useDMGroupStore.setState((s) => {
-                const updateMsg = (m: any) =>
-                  m.id === msg.id
-                    ? {
-                        ...m,
-                        content: decoded.content,
-                        attachments: decoded.attachments,
-                        decryption_status: decoded.decryptionStatus,
-                      }
-                    : m;
-                return {
-                  messages: s.activeGroup?.id === activeGroupId ? s.messages.map(updateMsg) : s.messages,
-                  messagesByGroup: {
-                    ...s.messagesByGroup,
-                    [activeGroupId]: (s.messagesByGroup[activeGroupId] || []).map(updateMsg),
-                  },
-                };
-              });
-            }
-          }
-        }
-      } catch (e) {
-        safeCryptoLogger.warn('App: Failed to re-decrypt DM group messages after auto-restore', e);
+      const groupId = useDMGroupStore.getState().activeGroup?.id;
+      if (groupId) {
+        await useDMGroupStore.getState().retryDecryptMessages(groupId).catch((e) => {
+          safeCryptoLogger.warn('App: Failed to re-decrypt DM group messages after auto-restore', e);
+        });
       }
-
-      // 3. Re-attempt decrypting active Channel messages
-      try {
-        const guildState = useGuildStore.getState();
-        const activeChannelId = guildState.activeChannel?.id;
-        if (activeChannelId) {
-          const channelMsgs = guildState.messagesByChannel[activeChannelId] || guildState.messages || [];
-          const undecrypted = channelMsgs.filter(
-            (m) => m.encrypted && m.decryption_status !== 'decrypted'
-          );
-          for (const msg of undecrypted) {
-            const decoded = await messageCodec.decodeMessage(msg);
-            if (decoded.decryptionStatus === 'decrypted') {
-              useGuildStore.setState((s) => {
-                const updateMsg = (m: any) =>
-                  m.id === msg.id
-                    ? {
-                        ...m,
-                        content: decoded.content,
-                        attachments: decoded.attachments,
-                        decryption_status: decoded.decryptionStatus,
-                      }
-                    : m;
-                return {
-                  messages: s.activeChannel?.id === activeChannelId ? s.messages.map(updateMsg) : s.messages,
-                  messagesByChannel: {
-                    ...s.messagesByChannel,
-                    [activeChannelId]: (s.messagesByChannel[activeChannelId] || []).map(updateMsg),
-                  },
-                };
-              });
-            }
-          }
-        }
-      } catch (e) {
-        safeCryptoLogger.warn('App: Failed to re-decrypt channel messages after auto-restore', e);
+      const channelId = useGuildStore.getState().activeChannel?.id;
+      if (channelId) {
+        await useGuildStore.getState().retryDecryptMessages(channelId).catch((e) => {
+          safeCryptoLogger.warn('App: Failed to re-decrypt channel messages after auto-restore', e);
+        });
       }
     };
 
@@ -1293,40 +1176,7 @@ export const App: React.FC = () => {
       const pendingRedirect = sessionStorage.getItem('pending_redirect_path');
 
       if (pendingInvite) {
-        api.invites
-          .join(pendingInvite)
-          .then(async (res) => {
-            sessionStorage.removeItem('pending_invite_code');
-            sessionStorage.removeItem('pending_redirect_path');
-            await fetchGuilds();
-            const joinedGuild = await api.guilds.getDetails(res.guild_id);
-            useGuildStore.setState({ activeGuild: joinedGuild });
-            setIsHomeActive(false);
-            const defaultChannel =
-              joinedGuild.channels?.find((c) => c.type === 'text') || joinedGuild.channels?.[0];
-            if (defaultChannel) {
-              useGuildStore.getState().selectChannel(defaultChannel);
-              navigateTo(`/${joinedGuild.id}/${defaultChannel.id}`, true);
-            }
-          })
-          .catch(async () => {
-            try {
-              const preview = await api.invites.get(pendingInvite);
-              if (preview?.invite?.guild_id) {
-                const joinedGuild = await api.guilds.getDetails(preview.invite.guild_id);
-                useGuildStore.setState({ activeGuild: joinedGuild });
-                setIsHomeActive(false);
-                const defaultChannel =
-                  joinedGuild.channels?.find((c) => c.type === 'text') || joinedGuild.channels?.[0];
-                if (defaultChannel) {
-                  useGuildStore.getState().selectChannel(defaultChannel);
-                  navigateTo(`/${joinedGuild.id}/${defaultChannel.id}`, true);
-                }
-                sessionStorage.removeItem('pending_invite_code');
-                sessionStorage.removeItem('pending_redirect_path');
-              }
-            } catch {}
-          });
+        void joinAndNavigateInvite(pendingInvite);
       } else if (pendingRedirect) {
         sessionStorage.removeItem('pending_redirect_path');
         handleRoute(pendingRedirect);
@@ -1362,7 +1212,7 @@ export const App: React.FC = () => {
       // WebSocket Event Subscriptions
       const handleMessageCreate = (event: any) => {
         const msg = event.data;
-        addMessage(msg);
+        useGuildStore.getState().addMessage(msg);
 
         // Native notification if backgrounded and not author
         const currentUser = useAuthStore.getState().user;
@@ -1393,16 +1243,16 @@ export const App: React.FC = () => {
       };
 
       const handleMessageUpdate = (event: any) => {
-        updateMessageInStore(event.data);
+        useGuildStore.getState().updateMessageInStore(event.data);
       };
 
       const handleMessageDelete = (event: any) => {
-        removeMessageFromStore(event.data.id);
+        useGuildStore.getState().removeMessageFromStore(event.data.id);
       };
 
       const handleDMMessageCreate = (event: any) => {
         const msg = event.data;
-        addDMMessage(msg);
+        useDMStore.getState().addMessage(msg);
 
         // Native notification for direct messages
         const currentUser = useAuthStore.getState().user;
@@ -1432,7 +1282,7 @@ export const App: React.FC = () => {
       };
 
       const handleVoiceStateUpdate = (event: any) => {
-        updateVoiceState(event.data.action, event.data.session, event.data.channel_id, event.data.user_id);
+        useGuildStore.getState().updateVoiceState(event.data.action, event.data.session, event.data.channel_id, event.data.user_id);
 
         const currentUserId = useAuthStore.getState().user?.id;
         const currentVoiceChannelId = useVoiceStore.getState().currentChannelId;
@@ -1486,11 +1336,11 @@ export const App: React.FC = () => {
       };
 
       const handleTypingStart = (event: any) => {
-        setTyping(event.data.channel_id, event.data.user_id);
+        useGuildStore.getState().setTyping(event.data.channel_id, event.data.user_id);
       };
 
       const handleFriendUpdate = (event: any) => {
-        handleFriendEvent(event.data);
+        useFriendStore.getState().handleFriendEvent(event.data);
       };
 
       const handleUserUpdate = (event: any) => {
@@ -1694,27 +1544,19 @@ export const App: React.FC = () => {
       };
 
       const handleSessionRevoked = async (event: any) => {
-        try {
-          const data = event?.data || {};
-          const currentToken = useAuthStore.getState().token;
-          if (!currentToken) return;
-
-          const msgUint8 = new TextEncoder().encode(currentToken);
-          const hashBuffer = await crypto.subtle.digest('SHA-256', msgUint8);
-          const hashArray = Array.from(new Uint8Array(hashBuffer));
-          const currentTokenHash = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
-
-          if (data.except_token_hash && data.except_token_hash === currentTokenHash) {
-            return;
-          }
-
-          if (data.token_hash && data.token_hash !== currentTokenHash) {
-            return;
-          }
-
+        const { user: curUser, token: curToken } = useAuthStore.getState();
+        if (!curUser || !curToken) return;
+        const data = event?.data || {};
+        if (!data.token_hash && !data.except_token_hash) {
           useAuthStore.getState().logout();
-        } catch {
-          // Prevent accidental logout on hashing exception
+          return;
+        }
+        try {
+          await api.auth.me();
+        } catch (err: any) {
+          if (err?.status === 401 || err?.status === 403) {
+            useAuthStore.getState().logout();
+          }
         }
       };
 
@@ -2191,10 +2033,6 @@ export const App: React.FC = () => {
     );
   }
 
-  const connectedVoiceChannel = isConnected
-    ? activeGuild?.channels?.find((c) => c.id === currentChannelId)
-    : null;
-
   return (
     <div
       style={{
@@ -2292,7 +2130,7 @@ export const App: React.FC = () => {
                   return;
                 }
                 setIsHomeActive(false);
-                await selectGuild(guildId);
+                await useGuildStore.getState().selectGuild(guildId);
                 const active = useGuildStore.getState().activeGuild;
                 const ch = useGuildStore.getState().activeChannel;
                 if (active && ch) {

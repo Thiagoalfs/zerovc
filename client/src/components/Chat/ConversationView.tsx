@@ -30,7 +30,6 @@ export interface ConversationViewProps {
   showPinnedOnly: boolean;
   onClearPinnedOnly: () => void;
   pinnedContextSuffix?: string;
-  searchQuery: string;
   appliedSearchQuery: string;
   onClearSearch: () => void;
   searchContextName: string;

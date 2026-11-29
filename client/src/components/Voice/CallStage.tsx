@@ -121,7 +121,7 @@ export const CallStage: React.FC<CallStageProps> = ({
   gridFooter,
   showControls = true,
   controlsMode = 'always',
-  isHovered = false,
+  isHovered: isHoveredProp,
   isFullscreen,
   onToggleFullscreen,
   onOpenScreenShare,
@@ -217,6 +217,8 @@ export const CallStage: React.FC<CallStageProps> = ({
   );
 
   const controlsFloating = controlsMode === 'hover' || isFullscreen;
+  const isHovered = isHoveredProp ?? false;
+  const showNamePill = isHoveredProp !== undefined ? isHoveredProp : true;
 
   return (
     <div
@@ -267,6 +269,7 @@ export const CallStage: React.FC<CallStageProps> = ({
               <div className="w-full h-full max-w-full max-h-full aspect-video flex items-center justify-center">
                 <ParticipantCard
                   participant={spotlightParticipant}
+                  showNamePill={showNamePill}
                   onOpenUserProfile={onOpenUserProfile}
                   onOpenDM={onOpenDM}
                   onOpenScreenShare={onOpenScreenShare}
@@ -306,6 +309,7 @@ export const CallStage: React.FC<CallStageProps> = ({
                         <ParticipantCard
                           participant={participant}
                           isCompact={isCompactVariant}
+                          showNamePill={showNamePill}
                           onOpenUserProfile={onOpenUserProfile}
                           onOpenDM={onOpenDM}
                           onOpenScreenShare={onOpenScreenShare}
@@ -338,6 +342,7 @@ export const CallStage: React.FC<CallStageProps> = ({
                       <ParticipantCard
                         participant={participant}
                         isCompact={isCompactVariant}
+                        showNamePill={showNamePill}
                         onOpenUserProfile={onOpenUserProfile}
                         onOpenDM={onOpenDM}
                         onOpenScreenShare={onOpenScreenShare}

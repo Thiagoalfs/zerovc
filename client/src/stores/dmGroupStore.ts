@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api, uploadAttachmentFiles } from '../lib/api';
+import { api } from '../lib/api';
 import { useAuthStore } from './authStore';
 import { useSettingsStore } from './settingsStore';
 import { playMessageSound, speakText } from '../utils/audio';
@@ -9,9 +9,22 @@ import { useUploadStore } from './uploadStore';
 import { messageCodec } from '../messaging/messageCodec';
 import { keyRequestManager } from '../crypto/keyRequestManager';
 import { megolmManager } from '../crypto/megolmSession';
-import { deviceManager } from '../crypto/deviceManager';
 import { resolveFirstUnreadMessageId } from '../utils/unread';
 import { setCachedMessagesLRU, touchLruKey } from '../utils/lruMessageCache';
+import { registerSessionReset } from './sessionReset';
+import { emitNavHome } from '../lib/navigation';
+import {
+  applyDecodedToList,
+  computeNextPinnedMessages,
+  createTempUploadContext,
+  decodeMessagesIntoMap,
+  markTempMessageFailed,
+  mergeIncomingMessage,
+  prepareOutgoingPayload,
+  replaceTempMessage,
+  resolveReplyInfo,
+  retryDecryptMessages as retryDecryptMessageList,
+} from './conversationEngine';
 
 const groupLruOrder: string[] = [];
 
@@ -51,6 +64,7 @@ interface DMGroupState {
   togglePin: (messageId: string) => Promise<void>;
   removeMessageFromStore: (messageId: string, groupId?: string) => void;
   handleGroupMessageCreate: (message: DMGroupMessage) => void;
+  retryDecryptMessages: (groupId: string, sessionId?: string) => Promise<void>;
   handleGroupMessageUpdate: (message: DMGroupMessage) => void;
   handleGroupMessageDelete: (data: { message_id?: string; id?: string; group_id?: string }) => void;
   handleGroupPinEvent: (data: { message_id: string; group_id: string; is_pinned: boolean }) => void;
@@ -184,28 +198,16 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
           };
         });
 
-        const encryptedList = (messages || []).filter((m) => m.encrypted);
-        if (encryptedList.length > 0) {
-          Promise.all(encryptedList.map((m) => messageCodec.decodeMessage(m))).then((decodedList) => {
-            const decMap = new Map(decodedList.map((d) => [d.id, d]));
-            set((state) => {
-              const applyDec = (list: DMGroupMessage[]) =>
-                list.map((m) => {
-                  const dec = decMap.get(m.id);
-                  return dec
-                    ? { ...m, content: dec.content, attachments: dec.attachments as any, decryption_status: dec.decryptionStatus }
-                    : m;
-                });
-              return {
-                messages: state.activeGroup?.id === group.id ? applyDec(state.messages) : state.messages,
-                messagesByGroup: {
-                  ...state.messagesByGroup,
-                  [group.id]: applyDec(state.messagesByGroup[group.id] || []),
-                },
-              };
-            });
-          }).catch(() => {});
-        }
+        decodeMessagesIntoMap(messages || []).then((decMap) => {
+          if (decMap.size === 0) return;
+          set((state) => ({
+            messages: state.activeGroup?.id === group.id ? applyDecodedToList(state.messages, decMap) : state.messages,
+            messagesByGroup: {
+              ...state.messagesByGroup,
+              [group.id]: applyDecodedToList(state.messagesByGroup[group.id] || [], decMap),
+            },
+          }));
+        }).catch(() => {});
       } catch (err) {
         console.error('Failed to fetch group messages:', err);
         set({ isLoadingMessages: false });
@@ -364,19 +366,17 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
     const currentUserId = useAuthStore.getState().user?.id;
     const isSelf = userId === currentUserId;
 
+    if (isSelf) {
+      try {
+        const saved = localStorage.getItem('zerovc_last_dm_target');
+        if (saved === `/@me/group/${groupId}`) {
+          localStorage.removeItem('zerovc_last_dm_target');
+        }
+      } catch {}
+    }
+
     set((state) => {
       if (isSelf) {
-        try {
-          const saved = localStorage.getItem('zerovc_last_dm_target');
-          if (saved === `/@me/group/${groupId}`) {
-            localStorage.removeItem('zerovc_last_dm_target');
-          }
-        } catch {}
-
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('zerovc:nav-home', { detail: { target: 'friends' } }));
-        }
-
         return {
           groups: state.groups.filter((g) => g.id !== groupId),
           activeGroup: state.activeGroup?.id === groupId ? null : state.activeGroup,
@@ -392,13 +392,15 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
           : state.activeGroup;
       return { groups: nextGroups, activeGroup: nextActive };
     });
+
+    if (isSelf) {
+      emitNavHome('friends');
+    }
   },
 
   leaveGroup: async (groupId: string) => {
     const currentUserId = useAuthStore.getState().user?.id;
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('zerovc:nav-home', { detail: { target: 'friends' } }));
-    }
+    emitNavHome('friends');
     if (currentUserId) {
       await get().removeMember(groupId, currentUserId);
     }
@@ -418,34 +420,11 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
     const currentUser = useAuthStore.getState().user;
     if (!currentUser) return;
 
-    let replyInfo = undefined;
-    if (replyToId) {
-      const parentMsg = messages.find((m) => m.id === replyToId);
-      if (parentMsg) {
-        replyInfo = {
-          id: parentMsg.id,
-          author: parentMsg.author,
-          content: parentMsg.content,
-        };
-      }
-    }
-
-    const tempId = `temp-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-    const filesToUpload = Array.isArray(file) ? file : file ? [file] : [];
-    const totalSize = filesToUpload.reduce((sum, f) => sum + f.size, 0);
-    const displayName = filesToUpload.length > 1 ? `${filesToUpload.length} arquivos` : filesToUpload[0]?.name || '';
-    const abortController = filesToUpload.length > 0 ? new AbortController() : null;
-
-    if (filesToUpload.length > 0 && abortController) {
-      useUploadStore.getState().startUpload({
-        id: tempId,
-        fileName: displayName,
-        fileSize: totalSize,
-        progress: 0,
-        abortController,
-        onCancel: () => get().removeMessageFromStore(tempId, activeGroup.id),
-      });
-    }
+    const replyInfo = resolveReplyInfo(messages, replyToId);
+    const { tempId, filesToUpload, totalSize, displayName, abortController } = createTempUploadContext(
+      file,
+      (id) => get().removeMessageFromStore(id, activeGroup.id)
+    );
 
     const tempMsg: DMGroupMessage = {
       id: tempId,
@@ -494,57 +473,19 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
     });
 
     try {
-      let finalContent = content;
-      let e2eePayload: { encrypted: true; e2ee_ciphertext: string; e2ee_meta: any } | null = null;
-      const clientMsgId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `msg-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-      if (filesToUpload.length > 0 && abortController) {
-        const urls = await uploadAttachmentFiles(filesToUpload, abortController.signal, (percent) => {
-          useUploadStore.getState().updateProgress(tempId, percent);
-        });
-        useUploadStore.getState().removeUpload(tempId);
-        const joinedUrls = urls.join('\n');
-        finalContent = finalContent ? `${finalContent}\n${joinedUrls}` : joinedUrls;
-      }
-
-      if (activeGroup.e2ee_enabled) {
-        let myDeviceId = deviceManager.getDeviceId() || (typeof localStorage !== 'undefined' ? localStorage.getItem('zerovc_device_id') : '') || '';
-        if (!myDeviceId || myDeviceId === 'my_device') {
-          try {
-            const curUserId = useAuthStore.getState().user?.id;
-            if (curUserId) {
-              myDeviceId = await deviceManager.ensureRegistered(curUserId, api.e2ee);
-            }
-          } catch {}
-        }
-        let rosterDevices: any[] = [];
-        try {
-          const rosterRes = await api.e2ee.getLatestRoster(activeGroup.id);
-          if (rosterRes && Array.isArray(rosterRes.devices)) {
-            rosterDevices = rosterRes.devices;
-          }
-        } catch {}
-
-        const encoded = await messageCodec.encodeMessage({
-          conversationId: activeGroup.id,
-          conversationType: 'dm_group',
-          currentEpoch: activeGroup.rotation_epoch || 1,
-          envelope: {
-            v: 1,
-            body: finalContent,
-            reply_to: replyToId,
-            attachments: attachments || [],
-          },
-          senderDeviceId: myDeviceId,
-          rosterDevices,
-        });
-
-        e2eePayload = {
-          encrypted: true,
-          e2ee_ciphertext: encoded.e2ee_ciphertext,
-          e2ee_meta: encoded.e2ee_meta,
-        };
-      }
+      const { finalContent, e2eePayload, clientMsgId } = await prepareOutgoingPayload({
+        conversationId: activeGroup.id,
+        conversationType: 'dm_group',
+        e2eeEnabled: activeGroup.e2ee_enabled,
+        rotationEpoch: activeGroup.rotation_epoch,
+        content,
+        attachments,
+        replyToId,
+        tempId,
+        filesToUpload,
+        abortController,
+        currentUserId: currentUser.id,
+      });
 
       const confirmedMsg = await api.dmGroups.sendMessage(activeGroup.id, {
         content: e2eePayload ? '' : finalContent,
@@ -565,30 +506,8 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
 
       set((state) => {
         if (state.activeGroup?.id !== activeGroup.id) return state;
-        const replaceTemp = (list: DMGroupMessage[]) => {
-          const confirmedIdx = list.findIndex((m) => m.id === confirmedMsg.id);
-          const tempIdx = list.findIndex((m) => m.id === tempId || m.tempId === tempId);
-
-          if (confirmedIdx !== -1) {
-            const copy = [...list];
-            copy[confirmedIdx] = { ...copy[confirmedIdx], ...readyMsg, status: 'sent' };
-            if (tempIdx !== -1 && tempIdx !== confirmedIdx) {
-              copy.splice(tempIdx, 1);
-            }
-            return copy;
-          }
-
-          if (tempIdx !== -1) {
-            const copy = [...list];
-            copy[tempIdx] = readyMsg;
-            return copy;
-          }
-
-          return [...list, readyMsg];
-        };
-
         const groupMsgs = state.messagesByGroup[activeGroup.id] || [];
-        const nextGroupMsgs = replaceTemp(groupMsgs);
+        const nextGroupMsgs = replaceTempMessage(groupMsgs, confirmedMsg.id, tempId, readyMsg);
 
         const nextGroups = [...state.groups];
         const groupIdx = nextGroups.findIndex((g) => g.id === activeGroup.id);
@@ -600,7 +519,7 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
 
         return {
           groups: nextGroups,
-          messages: replaceTemp(state.messages),
+          messages: replaceTempMessage(state.messages, confirmedMsg.id, tempId, readyMsg),
           messagesByGroup: {
             ...state.messagesByGroup,
             [activeGroup.id]: nextGroupMsgs,
@@ -617,19 +536,13 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
       }
       console.error('Failed to send group message:', err);
       set((state) => {
-        const markFailed = (list: DMGroupMessage[]) =>
-          list.map((m) =>
-            m.id === tempId || m.tempId === tempId
-              ? { ...m, status: 'failed' as const, error: err.message || 'Falha ao enviar' }
-              : m
-          );
-
+        const errMsg = err.message || 'Falha ao enviar';
         const groupMsgs = state.messagesByGroup[activeGroup.id] || [];
         return {
-          messages: markFailed(state.messages),
+          messages: markTempMessageFailed(state.messages, tempId, errMsg),
           messagesByGroup: {
             ...state.messagesByGroup,
-            [activeGroup.id]: markFailed(groupMsgs),
+            [activeGroup.id]: markTempMessageFailed(groupMsgs, tempId, errMsg),
           },
         };
       });
@@ -639,62 +552,10 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
 
   handleGroupMessageCreate: (message: DMGroupMessage) => {
     const currentUser = useAuthStore.getState().user;
+    let shouldFetchGroups = false;
     set((state) => {
-      const mergeIncomingGroupMsg = (list: DMGroupMessage[]) => {
-        const exactIdx = list.findIndex((m) => m.id === message.id);
-        const tempIdx = list.findIndex(
-          (m) =>
-            m.status === 'sending' &&
-            m.author_id === message.author_id &&
-            (m.content === message.content ||
-              (Boolean(message.encrypted) && Boolean(m.encrypted)) ||
-              (m.uploadingFile && (message.content.includes(m.content) || !m.content)))
-        );
-
-        const next = [...list];
-        if (exactIdx !== -1) {
-          const existing = next[exactIdx];
-          const keepDecrypted = Boolean(message.encrypted && existing.decryption_status === 'decrypted' && existing.content);
-          next[exactIdx] = {
-            ...existing,
-            ...message,
-            content: keepDecrypted ? existing.content : message.content,
-            attachments: keepDecrypted ? existing.attachments : message.attachments,
-            decryption_status: keepDecrypted
-              ? 'decrypted'
-              : message.encrypted && !message.content
-              ? 'decrypting'
-              : message.decryption_status,
-            status: 'sent',
-          };
-        } else if (tempIdx !== -1) {
-          const existing = next[tempIdx];
-          const keepDecrypted = Boolean(message.encrypted && existing.decryption_status === 'decrypted' && existing.content);
-          next[tempIdx] = {
-            ...message,
-            content: keepDecrypted ? existing.content : message.content,
-            attachments: keepDecrypted ? existing.attachments : message.attachments,
-            decryption_status: keepDecrypted
-              ? 'decrypted'
-              : message.encrypted && !message.content
-              ? 'decrypting'
-              : message.decryption_status,
-            status: 'sent',
-            tempId: existing.tempId || existing.id,
-          };
-        } else {
-          next.push({
-            ...message,
-            decryption_status: message.encrypted && !message.content ? 'decrypting' : message.decryption_status,
-            status: 'sent',
-          });
-        }
-
-        return next.length > 100 ? next.slice(-100) : next;
-      };
-
       const groupMsgs = state.messagesByGroup[message.group_id] || [];
-      const updatedGroupMsgs = mergeIncomingGroupMsg(groupMsgs);
+      const updatedGroupMsgs = mergeIncomingMessage(groupMsgs, message);
 
       const lru = setCachedMessagesLRU(
         state.messagesByGroup,
@@ -715,14 +576,12 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
         nextGroups.splice(groupIdx, 1);
         nextGroups.unshift(updatedGroup);
       } else {
-        setTimeout(() => {
-          get().fetchGroups();
-        }, 50);
+        shouldFetchGroups = true;
       }
 
       const isCurrentActive = state.activeGroup?.id === message.group_id;
       const isViewingThisGroup = isChatActiveNow('group', message.group_id);
-      const nextMsgs = isCurrentActive ? mergeIncomingGroupMsg(state.messages) : state.messages;
+      const nextMsgs = isCurrentActive ? mergeIncomingMessage(state.messages, message) : state.messages;
 
       if (isViewingThisGroup) {
         if (message.author_id !== currentUser?.id) {
@@ -766,28 +625,36 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
       }
     });
 
+    if (shouldFetchGroups) {
+      void get().fetchGroups();
+    }
+
     if (message.encrypted) {
       messageCodec.decodeMessage(message).then((decoded) => {
-        set((state) => {
-          const updateMsg = (m: DMGroupMessage) =>
-            m.id === message.id
-              ? {
-                  ...m,
-                  content: decoded.content,
-                  attachments: decoded.attachments as any,
-                  decryption_status: decoded.decryptionStatus,
-                }
-              : m;
-          return {
-            messages: state.activeGroup?.id === message.group_id ? state.messages.map(updateMsg) : state.messages,
-            messagesByGroup: {
-              ...state.messagesByGroup,
-              [message.group_id]: (state.messagesByGroup[message.group_id] || []).map(updateMsg),
-            },
-          };
-        });
+        const decMap = new Map([[decoded.id, decoded]]);
+        set((state) => ({
+          messages: state.activeGroup?.id === message.group_id ? applyDecodedToList(state.messages, decMap) : state.messages,
+          messagesByGroup: {
+            ...state.messagesByGroup,
+            [message.group_id]: applyDecodedToList(state.messagesByGroup[message.group_id] || [], decMap),
+          },
+        }));
       }).catch(() => {});
     }
+  },
+
+  retryDecryptMessages: async (groupId: string, sessionId?: string) => {
+    const state = get();
+    const groupMsgs = state.messagesByGroup[groupId] || (state.activeGroup?.id === groupId ? state.messages : []);
+    await retryDecryptMessageList(groupMsgs, sessionId, (decMap) => {
+      set((s) => ({
+        messages: s.activeGroup?.id === groupId ? applyDecodedToList(s.messages, decMap) : s.messages,
+        messagesByGroup: {
+          ...s.messagesByGroup,
+          [groupId]: applyDecodedToList(s.messagesByGroup[groupId] || [], decMap),
+        },
+      }));
+    });
   },
 
   editMessage: async (messageId: string, content: string) => {
@@ -836,6 +703,7 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
   },
 
   handleGroupPinEvent: ({ message_id, group_id, is_pinned }) => {
+    let shouldFetchPinned = false;
     set((state) => {
       const updateMsgList = (list: DMGroupMessage[]) =>
         list.map((m) => (m.id === message_id ? { ...m, is_pinned } : m));
@@ -845,41 +713,28 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
         nextMessagesByGroup[group_id] = updateMsgList(nextMessagesByGroup[group_id]);
       }
 
-      const currentPinned = state.pinnedMessagesByGroup[group_id] || [];
-      let nextPinned: DMGroupMessage[];
-
-      if (is_pinned) {
-        const found =
+      const { nextPinned, shouldFetch } = computeNextPinnedMessages(
+        state.pinnedMessagesByGroup[group_id] || [],
+        message_id,
+        is_pinned,
+        () =>
           state.messagesByGroup[group_id]?.find((m) => m.id === message_id) ||
-          (state.activeGroup?.id === group_id ? state.messages.find((m) => m.id === message_id) : undefined);
-
-        if (found) {
-          const pinnedMsg = { ...found, is_pinned: true };
-          const alreadyInPinned = currentPinned.some((m) => m.id === message_id);
-          nextPinned = alreadyInPinned
-            ? currentPinned.map((m) => (m.id === message_id ? pinnedMsg : m))
-            : [pinnedMsg, ...currentPinned];
-        } else {
-          nextPinned = currentPinned;
-          setTimeout(() => {
-            get().fetchPinnedMessages(group_id);
-          }, 50);
-        }
-      } else {
-        nextPinned = currentPinned.filter((m) => m.id !== message_id);
-      }
-
-      const nextPinnedByGroup = {
-        ...state.pinnedMessagesByGroup,
-        [group_id]: nextPinned,
-      };
+          (state.activeGroup?.id === group_id ? state.messages.find((m) => m.id === message_id) : undefined)
+      );
+      if (shouldFetch) shouldFetchPinned = true;
 
       return {
         messages: state.activeGroup?.id === group_id ? updateMsgList(state.messages) : state.messages,
         messagesByGroup: nextMessagesByGroup,
-        pinnedMessagesByGroup: nextPinnedByGroup,
+        pinnedMessagesByGroup: {
+          ...state.pinnedMessagesByGroup,
+          [group_id]: nextPinned,
+        },
       };
     });
+    if (shouldFetchPinned) {
+      void get().fetchPinnedMessages(group_id);
+    }
   },
 
   handleGroupMessageUpdate: (message: DMGroupMessage) => {
@@ -970,8 +825,8 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
       activeGroup: state.activeGroup?.id === groupId ? null : state.activeGroup,
     }));
 
-    if (wasActive && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('zerovc:nav-home', { detail: { target: 'friends' } }));
+    if (wasActive) {
+      emitNavHome('friends');
     }
   },
 
@@ -1007,33 +862,26 @@ export const useDMGroupStore = create<DMGroupState>((set, get) => ({
 
 // Retroactive decryption listener for imported Megolm sessions in DM Groups
 keyRequestManager.onSessionImported((conversationId, sessionId) => {
-  const state = useDMGroupStore.getState();
-  const groupMsgs = state.messagesByGroup[conversationId] || [];
-  const undecrypted = groupMsgs.filter(
-    (m) => m.encrypted && m.e2ee_meta?.session_id === sessionId && m.decryption_status === 'undecryptable'
-  );
+  void useDMGroupStore.getState().retryDecryptMessages(conversationId, sessionId);
+});
 
-  for (const msg of undecrypted) {
-    messageCodec.decodeMessage(msg).then((decoded) => {
-      useDMGroupStore.setState((s) => {
-        const updateMsg = (m: DMGroupMessage) =>
-          m.id === msg.id
-            ? {
-                ...m,
-                content: decoded.content,
-                attachments: decoded.attachments as any,
-                decryption_status: decoded.decryptionStatus,
-              }
-            : m;
-        return {
-          messages: s.activeGroup?.id === conversationId ? s.messages.map(updateMsg) : s.messages,
-          messagesByGroup: {
-            ...s.messagesByGroup,
-            [conversationId]: (s.messagesByGroup[conversationId] || []).map(updateMsg),
-          },
-        };
-      });
-    }).catch(() => {});
-  }
+registerSessionReset(() => {
+  groupLruOrder.length = 0;
+  useDMGroupStore.setState({
+    groups: [],
+    activeGroup: null,
+    messages: [],
+    unreadGroups: new Set(),
+    groupUnreadCounts: {},
+    firstUnreadMessageIdByGroup: {},
+    messagesByGroup: {},
+    pinnedMessagesByGroup: {},
+    isLoadingPinned: {},
+    hasMoreByGroup: {},
+    fetchedGroups: {},
+    isLoadingGroups: false,
+    isLoadingMessages: false,
+    isLoadingMoreMessages: false,
+  });
 });
 

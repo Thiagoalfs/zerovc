@@ -289,14 +289,13 @@ export const VoiceRoom: React.FC<VoiceRoomProps> = ({
   return (
     <div
       ref={voiceRoomRef}
-      data-hovered={isVoiceRoomHovered ? 'true' : 'false'}
       onMouseEnter={() => {
         if (!isFloatingOverlayOpen()) setIsVoiceRoomHovered(true);
       }}
       onMouseLeave={() => setIsVoiceRoomHovered(false)}
       className={`${
         isRoomFullscreen ? 'fixed inset-0 z-[10000000]' : 'flex-1 w-full min-w-0 h-full relative'
-      } bg-background-darkest flex flex-col overflow-hidden select-none group/voiceroom`}
+      } bg-background-darkest flex flex-col overflow-hidden select-none`}
     >
       {/* Voice Room Header */}
       <ChatHeader

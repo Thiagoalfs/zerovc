@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { Channel, Guild, Message, Role, VoiceSession, User, ChannelPermissionOverwrite, GuildEmoji } from '../types';
-import { api, uploadAttachmentFiles } from '../lib/api';
+import { api } from '../lib/api';
 import { playMessageSound, speakText } from '../utils/audio';
 import { isChatActiveNow } from '../utils/activeChat';
 import { useAuthStore } from './authStore';
@@ -9,9 +9,24 @@ import { useUploadStore } from './uploadStore';
 import { findFirstAccessibleChannel } from '../utils/userActivity';
 import { useVoiceStore } from './voiceStore';
 import { messageCodec } from '../messaging/messageCodec';
-import { deviceManager } from '../crypto/deviceManager';
+import { keyRequestManager } from '../crypto/keyRequestManager';
 import { resolveFirstUnreadMessageId } from '../utils/unread';
 import { setCachedMessagesLRU, touchLruKey } from '../utils/lruMessageCache';
+import { registerSessionReset } from './sessionReset';
+import { emitNavChannel } from '../lib/navigation';
+import {
+  applyDecodedToList,
+  applyReactionToList,
+  computeNextPinnedMessages,
+  createTempUploadContext,
+  decodeMessagesIntoMap,
+  markTempMessageFailed,
+  mergeIncomingMessage,
+  prepareOutgoingPayload,
+  replaceTempMessage,
+  resolveReplyInfo,
+  retryDecryptMessages as retryDecryptMessageList,
+} from './conversationEngine';
 
 const channelLruOrder: string[] = [];
 const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -70,6 +85,7 @@ interface GuildState {
   togglePin: (messageId: string) => Promise<void>;
 
   addMessage: (message: Message) => void;
+  retryDecryptMessages: (channelId: string, sessionId?: string) => Promise<void>;
   updateMessageInStore: (message: Message) => void;
   removeMessageFromStore: (messageId: string) => void;
   handleReactionEvent: (data: { message_id: string; channel_id: string; user_id: string; emoji: string; is_add: boolean }) => void;
@@ -340,28 +356,16 @@ export const useGuildStore = create<GuildState>((set, get) => ({
           api.channels.ack(channel.id).catch(() => {});
         }
 
-        const encryptedList = (messages || []).filter((m) => m.encrypted);
-        if (encryptedList.length > 0) {
-          Promise.all(encryptedList.map((m) => messageCodec.decodeMessage(m))).then((decodedList) => {
-            const decMap = new Map(decodedList.map((d) => [d.id, d]));
-            set((state) => {
-              const applyDec = (list: Message[]) =>
-                list.map((m) => {
-                  const dec = decMap.get(m.id);
-                  return dec
-                    ? { ...m, content: dec.content, attachments: dec.attachments as any, decryption_status: dec.decryptionStatus }
-                    : m;
-                });
-              return {
-                messages: state.activeChannel?.id === channel.id ? applyDec(state.messages) : state.messages,
-                messagesByChannel: {
-                  ...state.messagesByChannel,
-                  [channel.id]: applyDec(state.messagesByChannel[channel.id] || []),
-                },
-              };
-            });
-          }).catch(() => {});
-        }
+        decodeMessagesIntoMap(messages || []).then((decMap) => {
+          if (decMap.size === 0) return;
+          set((state) => ({
+            messages: state.activeChannel?.id === channel.id ? applyDecodedToList(state.messages, decMap) : state.messages,
+            messagesByChannel: {
+              ...state.messagesByChannel,
+              [channel.id]: applyDecodedToList(state.messagesByChannel[channel.id] || [], decMap),
+            },
+          }));
+        }).catch(() => {});
       } catch (err) {
         console.error('Failed to fetch messages for channel:', err);
         set({ isLoadingMessages: false });
@@ -409,28 +413,16 @@ export const useGuildStore = create<GuildState>((set, get) => ({
         };
       });
 
-      const encryptedList = olderMessages.filter((m) => m.encrypted);
-      if (encryptedList.length > 0) {
-        Promise.all(encryptedList.map((m) => messageCodec.decodeMessage(m))).then((decodedList) => {
-          const decMap = new Map(decodedList.map((d) => [d.id, d]));
-          set((state) => {
-            const applyDec = (list: Message[]) =>
-              list.map((m) => {
-                const dec = decMap.get(m.id);
-                return dec
-                  ? { ...m, content: dec.content, attachments: dec.attachments as any, decryption_status: dec.decryptionStatus }
-                  : m;
-              });
-            return {
-              messages: state.activeChannel?.id === channelId ? applyDec(state.messages) : state.messages,
-              messagesByChannel: {
-                ...state.messagesByChannel,
-                [channelId]: applyDec(state.messagesByChannel[channelId] || []),
-              },
-            };
-          });
-        }).catch(() => {});
-      }
+      decodeMessagesIntoMap(olderMessages).then((decMap) => {
+        if (decMap.size === 0) return;
+        set((state) => ({
+          messages: state.activeChannel?.id === channelId ? applyDecodedToList(state.messages, decMap) : state.messages,
+          messagesByChannel: {
+            ...state.messagesByChannel,
+            [channelId]: applyDecodedToList(state.messagesByChannel[channelId] || [], decMap),
+          },
+        }));
+      }).catch(() => {});
     } catch (err) {
       console.error('Failed to load older messages:', err);
       set({ isLoadingMoreMessages: false });
@@ -727,11 +719,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
             try {
               localStorage.setItem(`zerovc_last_channel_${state.activeGuild.id}`, nextChannel.id);
             } catch {}
-            window.dispatchEvent(
-              new CustomEvent('zerovc:nav-channel', {
-                detail: { guildId: state.activeGuild.id, channelId: nextChannel.id },
-              })
-            );
+            emitNavChannel(state.activeGuild.id, nextChannel.id);
           }
         } else {
           set({ activeChannel: null, messages: [] });
@@ -739,11 +727,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
             try {
               localStorage.removeItem(`zerovc_last_channel_${state.activeGuild.id}`);
             } catch {}
-            window.dispatchEvent(
-              new CustomEvent('zerovc:nav-channel', {
-                detail: { guildId: state.activeGuild.id, channelId: '' },
-              })
-            );
+            emitNavChannel(state.activeGuild.id, '');
           }
         }
       }
@@ -797,34 +781,11 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     const currentUser = useAuthStore.getState().user;
     if (!currentUser) return;
 
-    let replyInfo = undefined;
-    if (replyToId) {
-      const parentMsg = messages.find((m) => m.id === replyToId);
-      if (parentMsg) {
-        replyInfo = {
-          id: parentMsg.id,
-          author: parentMsg.author,
-          content: parentMsg.content,
-        };
-      }
-    }
-
-    const filesToUpload = Array.isArray(file) ? file : file ? [file] : [];
-    const totalSize = filesToUpload.reduce((sum, f) => sum + f.size, 0);
-    const displayName = filesToUpload.length > 1 ? `${filesToUpload.length} arquivos` : filesToUpload[0]?.name || '';
-    const tempId = `temp-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-    const abortController = filesToUpload.length > 0 ? new AbortController() : null;
-
-    if (filesToUpload.length > 0 && abortController) {
-      useUploadStore.getState().startUpload({
-        id: tempId,
-        fileName: displayName,
-        fileSize: totalSize,
-        progress: 0,
-        abortController,
-        onCancel: () => get().removeMessageFromStore(tempId),
-      });
-    }
+    const replyInfo = resolveReplyInfo(messages, replyToId);
+    const { tempId, filesToUpload, totalSize, displayName, abortController } = createTempUploadContext(
+      file,
+      (id) => get().removeMessageFromStore(id)
+    );
 
     const tempMessage: Message = {
       id: tempId,
@@ -839,6 +800,8 @@ export const useGuildStore = create<GuildState>((set, get) => ({
       reactions: [],
       is_pinned: false,
       is_tts: Boolean(isTTS),
+      encrypted: Boolean(activeChannel.e2ee_enabled),
+      decryption_status: activeChannel.e2ee_enabled ? 'decrypted' : 'plaintext',
       status: 'sending',
       uploadingFile: filesToUpload.length > 0
         ? {
@@ -873,64 +836,18 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     });
 
     try {
-      let finalContent = content;
-      let e2eePayload: { encrypted: true; e2ee_ciphertext: string; e2ee_meta: any } | null = null;
-      const clientMsgId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `msg-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-      if (filesToUpload.length > 0 && abortController) {
-        const urls = await uploadAttachmentFiles(filesToUpload, abortController.signal, (percent) => {
-          useUploadStore.getState().updateProgress(tempId, percent);
-        });
-        useUploadStore.getState().removeUpload(tempId);
-        const joinedUrls = urls.join('\n');
-        finalContent = finalContent ? `${finalContent}\n${joinedUrls}` : joinedUrls;
-      }
-
-      if (activeChannel.e2ee_enabled) {
-        let myDeviceId = deviceManager.getDeviceId() || (typeof localStorage !== 'undefined' ? localStorage.getItem('zerovc_device_id') : '') || '';
-        if (!myDeviceId || myDeviceId === 'my_device') {
-          try {
-            const curUserId = useAuthStore.getState().user?.id;
-            if (curUserId) {
-              myDeviceId = await deviceManager.ensureRegistered(curUserId, api.e2ee);
-            }
-          } catch {}
-        }
-        let rosterDevices: any[] = [];
-        try {
-          const audienceRes = await api.e2ee.getChannelAudience(activeChannel.id);
-          if (audienceRes && Array.isArray(audienceRes.devices)) {
-            rosterDevices = audienceRes.devices;
-          }
-        } catch {
-          try {
-            const rosterRes = await api.e2ee.getLatestRoster(activeChannel.id);
-            if (rosterRes && Array.isArray(rosterRes.devices)) {
-              rosterDevices = rosterRes.devices;
-            }
-          } catch {}
-        }
-
-        const encoded = await messageCodec.encodeMessage({
-          conversationId: activeChannel.id,
-          conversationType: 'channel',
-          currentEpoch: activeChannel.rotation_epoch || 1,
-          envelope: {
-            v: 1,
-            body: finalContent,
-            reply_to: replyToId,
-            attachments: [],
-          },
-          senderDeviceId: myDeviceId,
-          rosterDevices,
-        });
-
-        e2eePayload = {
-          encrypted: true,
-          e2ee_ciphertext: encoded.e2ee_ciphertext,
-          e2ee_meta: encoded.e2ee_meta,
-        };
-      }
+      const { finalContent, e2eePayload, clientMsgId } = await prepareOutgoingPayload({
+        conversationId: activeChannel.id,
+        conversationType: 'channel',
+        e2eeEnabled: activeChannel.e2ee_enabled,
+        rotationEpoch: activeChannel.rotation_epoch,
+        content,
+        replyToId,
+        tempId,
+        filesToUpload,
+        abortController,
+        currentUserId: currentUser.id,
+      });
 
       // 2. Send to backend API
       const confirmedMsg = await api.channels.sendMessage(activeChannel.id, {
@@ -950,35 +867,16 @@ export const useGuildStore = create<GuildState>((set, get) => ({
       };
 
       set((state) => {
-        const replaceTemp = (list: Message[]) => {
-          const confirmedIdx = list.findIndex((m) => m.id === confirmedMsg.id);
-          const tempIdx = list.findIndex((m) => m.id === tempId || m.tempId === tempId);
-
-          if (confirmedIdx !== -1) {
-            const copy = [...list];
-            copy[confirmedIdx] = { ...copy[confirmedIdx], ...readyMsg, status: 'sent' };
-            if (tempIdx !== -1 && tempIdx !== confirmedIdx) {
-              copy.splice(tempIdx, 1);
-            }
-            return copy;
-          }
-
-          if (tempIdx !== -1) {
-            const copy = [...list];
-            copy[tempIdx] = readyMsg;
-            return copy;
-          }
-
-          return [...list, readyMsg];
-        };
-
         const nextByChannel = { ...state.messagesByChannel };
         if (nextByChannel[activeChannel.id]) {
-          nextByChannel[activeChannel.id] = replaceTemp(nextByChannel[activeChannel.id]);
+          nextByChannel[activeChannel.id] = replaceTempMessage(nextByChannel[activeChannel.id], confirmedMsg.id, tempId, readyMsg);
         }
 
         return {
-          messages: state.activeChannel?.id === activeChannel.id ? replaceTemp(state.messages) : state.messages,
+          messages:
+            state.activeChannel?.id === activeChannel.id
+              ? replaceTempMessage(state.messages, confirmedMsg.id, tempId, readyMsg)
+              : state.messages,
           messagesByChannel: nextByChannel,
         };
       });
@@ -993,20 +891,17 @@ export const useGuildStore = create<GuildState>((set, get) => ({
       console.error('Failed to send channel message:', err);
       // 3. Mark as failed
       set((state) => {
-        const markFailed = (list: Message[]) =>
-          list.map((m) =>
-            m.id === tempId || m.tempId === tempId
-              ? { ...m, status: 'failed' as const, error: err.message || 'Falha ao enviar' }
-              : m
-          );
-
+        const errMsg = err.message || 'Falha ao enviar';
         const nextByChannel = { ...state.messagesByChannel };
         if (nextByChannel[activeChannel.id]) {
-          nextByChannel[activeChannel.id] = markFailed(nextByChannel[activeChannel.id]);
+          nextByChannel[activeChannel.id] = markTempMessageFailed(nextByChannel[activeChannel.id], tempId, errMsg);
         }
 
         return {
-          messages: state.activeChannel?.id === activeChannel.id ? markFailed(state.messages) : state.messages,
+          messages:
+            state.activeChannel?.id === activeChannel.id
+              ? markTempMessageFailed(state.messages, tempId, errMsg)
+              : state.messages,
           messagesByChannel: nextByChannel,
         };
       });
@@ -1064,33 +959,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
 
     set((state) => {
       const channelMsgs = state.messagesByChannel[message.channel_id] || [];
-      // If we already have this message or need to replace an optimistic pending message
-      const existingExactIdx = channelMsgs.findIndex((m) => m.id === message.id);
-      const tempMatchIdx = channelMsgs.findIndex(
-        (m) =>
-          m.status === 'sending' &&
-          m.author_id === message.author_id &&
-          (m.content === message.content ||
-            (m.uploadingFile && (message.content.includes(m.content) || !m.content)))
-      );
-
-      let updatedChannelMsgs = [...channelMsgs];
-      if (existingExactIdx !== -1) {
-        updatedChannelMsgs[existingExactIdx] = { ...updatedChannelMsgs[existingExactIdx], ...message, status: 'sent' };
-      } else if (tempMatchIdx !== -1) {
-        updatedChannelMsgs[tempMatchIdx] = {
-          ...message,
-          status: 'sent',
-          tempId: updatedChannelMsgs[tempMatchIdx].tempId || updatedChannelMsgs[tempMatchIdx].id,
-        };
-      } else {
-        updatedChannelMsgs.push({ ...message, status: 'sent' });
-      }
-
-      // Cap memory at 100 messages per channel
-      if (updatedChannelMsgs.length > 100) {
-        updatedChannelMsgs = updatedChannelMsgs.slice(-100);
-      }
+      const updatedChannelMsgs = mergeIncomingMessage(channelMsgs, message);
 
       const lru = setCachedMessagesLRU(
         state.messagesByChannel,
@@ -1120,27 +989,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
       const isDND = currentUser?.status === 'dnd';
 
       if (state.activeChannel && state.activeChannel.id === message.channel_id) {
-        const activeExactIdx = state.messages.findIndex((m) => m.id === message.id);
-        const activeTempIdx = state.messages.findIndex(
-          (m) =>
-            m.status === 'sending' &&
-            m.author_id === message.author_id &&
-            (m.content === message.content ||
-              (m.uploadingFile && (message.content.includes(m.content) || !m.content)))
-        );
-
-        let nextMessages = [...state.messages];
-        if (activeExactIdx !== -1) {
-          nextMessages[activeExactIdx] = { ...nextMessages[activeExactIdx], ...message, status: 'sent' };
-        } else if (activeTempIdx !== -1) {
-          nextMessages[activeTempIdx] = { ...message, status: 'sent', tempId: nextMessages[activeTempIdx].tempId || nextMessages[activeTempIdx].id };
-        } else {
-          nextMessages.push({ ...message, status: 'sent' });
-        }
-
-        if (nextMessages.length > 100) {
-          nextMessages = nextMessages.slice(-100);
-        }
+        const nextMessages = mergeIncomingMessage(state.messages, message);
 
         const isViewingChannel = Boolean(
           (state.activeChannel && state.activeChannel.id === message.channel_id) ||
@@ -1202,23 +1051,31 @@ export const useGuildStore = create<GuildState>((set, get) => ({
 
     if (message.encrypted) {
       messageCodec.decodeMessage(message).then((decoded) => {
-        set((state) => {
-          const updateDec = (list: Message[]) =>
-            list.map((m) =>
-              m.id === message.id
-                ? { ...m, content: decoded.content, attachments: decoded.attachments as any, decryption_status: decoded.decryptionStatus }
-                : m
-            );
-          return {
-            messages: state.activeChannel?.id === message.channel_id ? updateDec(state.messages) : state.messages,
-            messagesByChannel: {
-              ...state.messagesByChannel,
-              [message.channel_id]: updateDec(state.messagesByChannel[message.channel_id] || []),
-            },
-          };
-        });
+        const decMap = new Map([[decoded.id, decoded]]);
+        set((state) => ({
+          messages: state.activeChannel?.id === message.channel_id ? applyDecodedToList(state.messages, decMap) : state.messages,
+          messagesByChannel: {
+            ...state.messagesByChannel,
+            [message.channel_id]: applyDecodedToList(state.messagesByChannel[message.channel_id] || [], decMap),
+          },
+        }));
       }).catch(() => {});
     }
+  },
+
+  retryDecryptMessages: async (channelId: string, sessionId?: string) => {
+    const state = get();
+    const channelMsgs =
+      state.messagesByChannel[channelId] || (state.activeChannel?.id === channelId ? state.messages : []);
+    await retryDecryptMessageList(channelMsgs, sessionId, (decMap) => {
+      set((s) => ({
+        messages: s.activeChannel?.id === channelId ? applyDecodedToList(s.messages, decMap) : s.messages,
+        messagesByChannel: {
+          ...s.messagesByChannel,
+          [channelId]: applyDecodedToList(s.messagesByChannel[channelId] || [], decMap),
+        },
+      }));
+    });
   },
 
   updateMessageInStore: (message: Message) => {
@@ -1261,59 +1118,18 @@ export const useGuildStore = create<GuildState>((set, get) => ({
 
   handleReactionEvent: ({ message_id, channel_id, user_id, emoji, is_add }) => {
     set((state) => {
-      const updateMsgList = (list: Message[]) =>
-        list.map((m) => {
-          if (m.id !== message_id) return m;
-          const reactions = [...(m.reactions || [])];
-          const rxIndex = reactions.findIndex((r) => r.emoji === emoji);
-
-          if (is_add) {
-            if (rxIndex > -1) {
-              const rx = reactions[rxIndex];
-              if (!rx.user_ids.includes(user_id)) {
-                reactions[rxIndex] = {
-                  ...rx,
-                  count: rx.count + 1,
-                  user_ids: [...rx.user_ids, user_id],
-                };
-              }
-            } else {
-              reactions.push({
-                emoji,
-                count: 1,
-                user_ids: [user_id],
-              });
-            }
-          } else {
-            if (rxIndex > -1) {
-              const rx = reactions[rxIndex];
-              const nextUsers = rx.user_ids.filter((id) => id !== user_id);
-              if (nextUsers.length === 0) {
-                reactions.splice(rxIndex, 1);
-              } else {
-                reactions[rxIndex] = {
-                  ...rx,
-                  count: Math.max(0, rx.count - 1),
-                  user_ids: nextUsers,
-                };
-              }
-            }
-          }
-          return { ...m, reactions };
-        });
-
       const nextMessagesByChannel = { ...state.messagesByChannel };
       if (nextMessagesByChannel[channel_id]) {
-        nextMessagesByChannel[channel_id] = updateMsgList(nextMessagesByChannel[channel_id]);
+        nextMessagesByChannel[channel_id] = applyReactionToList(nextMessagesByChannel[channel_id], message_id, user_id, emoji, is_add);
       }
 
       const nextPinnedByChannel = { ...state.pinnedMessagesByChannel };
       if (nextPinnedByChannel[channel_id]) {
-        nextPinnedByChannel[channel_id] = updateMsgList(nextPinnedByChannel[channel_id]);
+        nextPinnedByChannel[channel_id] = applyReactionToList(nextPinnedByChannel[channel_id], message_id, user_id, emoji, is_add);
       }
 
       return {
-        messages: state.activeChannel?.id === channel_id ? updateMsgList(state.messages) : state.messages,
+        messages: state.activeChannel?.id === channel_id ? applyReactionToList(state.messages, message_id, user_id, emoji, is_add) : state.messages,
         messagesByChannel: nextMessagesByChannel,
         pinnedMessagesByChannel: nextPinnedByChannel,
       };
@@ -1321,6 +1137,7 @@ export const useGuildStore = create<GuildState>((set, get) => ({
   },
 
   handlePinEvent: ({ message_id, channel_id, is_pinned }) => {
+    let shouldFetchPinned = false;
     set((state) => {
       const updateMsgList = (list: Message[]) =>
         list.map((m) => (m.id === message_id ? { ...m, is_pinned } : m));
@@ -1330,43 +1147,28 @@ export const useGuildStore = create<GuildState>((set, get) => ({
         nextMessagesByChannel[channel_id] = updateMsgList(nextMessagesByChannel[channel_id]);
       }
 
-      const currentPinned = state.pinnedMessagesByChannel[channel_id] || [];
-      let nextPinned: Message[];
-
-      if (is_pinned) {
-        // Find message in current channel messages or state.messages
-        const found =
+      const { nextPinned, shouldFetch } = computeNextPinnedMessages(
+        state.pinnedMessagesByChannel[channel_id] || [],
+        message_id,
+        is_pinned,
+        () =>
           state.messagesByChannel[channel_id]?.find((m) => m.id === message_id) ||
-          (state.activeChannel?.id === channel_id ? state.messages.find((m) => m.id === message_id) : undefined);
-
-        if (found) {
-          const pinnedMsg = { ...found, is_pinned: true };
-          const alreadyInPinned = currentPinned.some((m) => m.id === message_id);
-          nextPinned = alreadyInPinned
-            ? currentPinned.map((m) => (m.id === message_id ? pinnedMsg : m))
-            : [pinnedMsg, ...currentPinned];
-        } else {
-          // If not in local message list, fetch from server in background
-          nextPinned = currentPinned;
-          setTimeout(() => {
-            get().fetchPinnedMessages(channel_id);
-          }, 50);
-        }
-      } else {
-        nextPinned = currentPinned.filter((m) => m.id !== message_id);
-      }
-
-      const nextPinnedByChannel = {
-        ...state.pinnedMessagesByChannel,
-        [channel_id]: nextPinned,
-      };
+          (state.activeChannel?.id === channel_id ? state.messages.find((m) => m.id === message_id) : undefined)
+      );
+      if (shouldFetch) shouldFetchPinned = true;
 
       return {
         messages: state.activeChannel?.id === channel_id ? updateMsgList(state.messages) : state.messages,
         messagesByChannel: nextMessagesByChannel,
-        pinnedMessagesByChannel: nextPinnedByChannel,
+        pinnedMessagesByChannel: {
+          ...state.pinnedMessagesByChannel,
+          [channel_id]: nextPinned,
+        },
       };
     });
+    if (shouldFetchPinned) {
+      void get().fetchPinnedMessages(channel_id);
+    }
   },
 
   updateMemberInGuild: (updatedUser) => {
@@ -2007,3 +1809,38 @@ export const useGuildStore = create<GuildState>((set, get) => ({
     });
   },
 }));
+
+// Retroactive decryption listener for imported Megolm sessions in Guild Channels
+keyRequestManager.onSessionImported((conversationId, sessionId) => {
+  void useGuildStore.getState().retryDecryptMessages(conversationId, sessionId);
+});
+
+registerSessionReset(() => {
+  channelLruOrder.length = 0;
+  for (const timer of typingTimers.values()) {
+    clearTimeout(timer);
+  }
+  typingTimers.clear();
+  useGuildStore.setState({
+    guilds: [],
+    activeGuild: null,
+    activeChannel: null,
+    messages: [],
+    unreadChannels: new Set(),
+    guildMentions: {},
+    channelMentions: {},
+    messagesByChannel: {},
+    pinnedMessagesByChannel: {},
+    firstUnreadMessageIdByChannel: {},
+    lastReadMessageIdByChannel: {},
+    unreadCountByChannel: {},
+    fetchedChannels: {},
+    isLoadingPinned: {},
+    hasMoreByChannel: {},
+    isLoadingGuilds: false,
+    isLoadingMessages: false,
+    isLoadingMoreMessages: false,
+    typingUsers: new Map(),
+    guildVoiceStates: {},
+  });
+});

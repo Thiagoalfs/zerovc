@@ -31,7 +31,6 @@ export const EditDMGroupNameModal: React.FC<EditDMGroupNameModalProps> = ({
       confirmText="Salvar Alterações"
       loadingText="Salvando..."
       footerAlign="end"
-      usePortal
       onSubmit={(name) => updateGroup(group.id, { name })}
     />
   );

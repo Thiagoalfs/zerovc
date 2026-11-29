@@ -65,6 +65,7 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
 
   // Display Name
   const [newDisplayName, setNewDisplayName] = useState(user?.display_name || '');
+  const [displayNameError, setDisplayNameError] = useState<string | null>(null);
   const [isSavingDisplayName, setIsSavingDisplayName] = useState(false);
 
   // Username
@@ -109,22 +110,27 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
   // 2FA confirmation for sensitive account actions
   const [twoFactorActionCode, setTwoFactorActionCode] = useState('');
 
-  // Sync/reset fields when opening a sub-modal
+  const latestUserRef = useRef(user);
+  latestUserRef.current = user;
+
+  // Sync/reset fields only when opening/switching a sub-modal (not on background user updates)
   useEffect(() => {
-    if (!activeModal || !user) return;
+    const currentUser = latestUserRef.current;
+    if (!activeModal || !currentUser) return;
     setTwoFactorActionCode('');
 
     if (activeModal === 'displayName') {
-      setNewDisplayName(user.display_name || '');
+      setNewDisplayName(currentUser.display_name || '');
+      setDisplayNameError(null);
     } else if (activeModal === 'username') {
-      setNewUsername(user.username || '');
+      setNewUsername(currentUser.username || '');
       setUsernameError(null);
     } else if (activeModal === 'email') {
-      setNewEmail(user.email || '');
+      setNewEmail(currentUser.email || '');
       setEmailCurrentPassword('');
       setEmailError(null);
     } else if (activeModal === 'phone') {
-      setNewPhone(user.phone_number || '');
+      setNewPhone(currentUser.phone_number || '');
       setPhoneError(null);
     } else if (activeModal === 'password') {
       setPasswordError(null);
@@ -136,7 +142,7 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
       setTwoFactorError(null);
       setTwoFactorPassword('');
       setTotpCode('');
-      if (!user.two_factor_enabled) {
+      if (!currentUser.two_factor_enabled) {
         let cancelled = false;
         setIs2FALoading(true);
         api.auth
@@ -165,7 +171,7 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
       setDeleteAccountPassword('');
       setDeleteAccountError(null);
     }
-  }, [activeModal, user]);
+  }, [activeModal, user?.id]);
 
   const previousFocusRef = useRef<HTMLElement | null>(null);
 
@@ -174,14 +180,7 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
       if (!previousFocusRef.current && document.activeElement instanceof HTMLElement) {
         previousFocusRef.current = document.activeElement;
       }
-      const handleKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          e.stopImmediatePropagation();
-          onClose();
-        }
-      };
-      window.addEventListener('keydown', handleKeyDown, true);
-      return () => window.removeEventListener('keydown', handleKeyDown, true);
+      return;
     }
 
     if (previousFocusRef.current) {
@@ -189,12 +188,13 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
       previousFocusRef.current = null;
       el.focus();
     }
-  }, [activeModal, onClose]);
+  }, [activeModal]);
 
   if (!user || !activeModal) return null;
 
   const handleSaveDisplayName = async (e: React.FormEvent) => {
     e.preventDefault();
+    setDisplayNameError(null);
     setIsSavingDisplayName(true);
     try {
       const updated = await updateProfile({ display_name: newDisplayName.trim() });
@@ -202,7 +202,7 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
       onDisplayNameUpdated?.(updated.display_name || '');
       onClose();
     } catch (err: any) {
-      console.error('Failed to update display name:', err);
+      setDisplayNameError(err?.message || 'Erro ao atualizar nome de exibição.');
     } finally {
       setIsSavingDisplayName(false);
     }
@@ -428,12 +428,18 @@ export const AccountSubModals: React.FC<AccountSubModalsProps> = ({
               <input
                 type="text"
                 value={newDisplayName}
-                onChange={(e) => setNewDisplayName(e.target.value)}
+                onChange={(e) => {
+                  setNewDisplayName(e.target.value);
+                  setDisplayNameError(null);
+                }}
                 maxLength={64}
                 className="w-full bg-background-darker border border-white/10 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-brand-500"
                 placeholder={user.username}
                 autoFocus
               />
+              {displayNameError && (
+                <span className="text-[11px] text-dnd block mt-1">{displayNameError}</span>
+              )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2">

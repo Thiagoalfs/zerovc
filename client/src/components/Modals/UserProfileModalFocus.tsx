@@ -2,15 +2,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { formatDateLong } from '../../utils/date';
 import {
   MessageSquare,
-  Shield,
   Edit3,
-  Gamepad2,
-  Music,
-  Tv,
-  Radio,
-  Trophy,
-  Sparkles,
-  Volume2,
   X,
   ExternalLink,
   Copy,
@@ -27,8 +19,9 @@ import { showAlert } from '../../stores/confirmModalStore';
 import { copyToClipboard } from '../../utils/clipboard';
 import { api, formatAssetUrl } from '../../lib/api';
 import { AvatarImage } from '../Common/AvatarImage';
-import { getUserActivity, useActivityElapsedTime, getActivityColorClass } from '../../utils/userActivity';
+import { getUserActivity } from '../../utils/userActivity';
 import { getStatusColor } from '../../utils/userStatus';
+import { UserActivityCard } from './UserActivityCard';
 import { UserRolesSection } from './UserRolesSection';
 import { ModalButton } from '@/components/ui/modal-button';
 
@@ -137,8 +130,6 @@ export const UserProfileModalFocus: React.FC<UserProfileModalFocusProps> = ({
   const activity = useMemo(() => {
     return getUserActivity(user, currentUser, guilds, guildVoiceStates);
   }, [user, currentUser, guilds, guildVoiceStates, isVoiceConnected, currentVoiceChannelId]);
-
-  const elapsedTime = useActivityElapsedTime(activity, user?.id);
 
   const isMe = currentUser?.id === user?.id;
 
@@ -397,50 +388,7 @@ export const UserProfileModalFocus: React.FC<UserProfileModalFocusProps> = ({
 
           {/* Details Sections */}
           <div className="space-y-4 pt-1">
-            {/* Atividade Category - Sleek Minimal Layout without box */}
-            {activity && (
-              <div className="space-y-1.5 animate-in fade-in">
-                <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider block">
-                  {activity.header || 'Atividade'}
-                </span>
-                <div className="flex items-center gap-3 py-1">
-                  {activity.icon_url ? (
-                    <img
-                      src={formatAssetUrl(activity.icon_url)}
-                      alt=""
-                      className="w-11 h-11 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
-                    />
-                  ) : (
-                    <div className="w-11 h-11 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                      {activity.kind === 'game' ? <Gamepad2 className="w-6 h-6 text-emerald-400" /> :
-                       activity.kind === 'music' ? <Music className="w-6 h-6 text-emerald-400" /> :
-                       activity.kind === 'call' ? <Volume2 className="w-6 h-6 text-emerald-400 animate-pulse" /> :
-                       activity.type === 'watching' ? <Tv className="w-6 h-6 text-indigo-400" /> :
-                       activity.type === 'streaming' ? <Radio className="w-6 h-6 text-purple-400" /> :
-                       activity.type === 'competing' ? <Trophy className="w-6 h-6 text-amber-400" /> :
-                       <Sparkles className="w-6 h-6 text-brand-400" />}
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1 flex flex-col justify-center">
-                    <div className="text-sm font-bold text-white truncate flex items-center gap-1.5">
-                      {activity.emoji && <span>{activity.emoji}</span>}
-                      <span>{activity.name}</span>
-                    </div>
-                    {elapsedTime && (
-                      <div className={`text-xs truncate font-medium ${getActivityColorClass(activity)}`}>
-                        {elapsedTime}
-                      </div>
-                    )}
-                    {activity.details && (
-                      <div className="text-xs text-gray-300 font-medium truncate mt-0.5">{activity.details}</div>
-                    )}
-                    {activity.state && !elapsedTime && (
-                      <div className="text-xs text-gray-400 truncate mt-0.5">{activity.state}</div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
+            <UserActivityCard activity={activity} userId={user.id} size="md" />
 
             {/* About Me / Bio */}
             {user.bio && user.bio.trim().length > 0 ? (

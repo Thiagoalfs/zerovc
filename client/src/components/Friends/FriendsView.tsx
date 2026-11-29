@@ -1,19 +1,15 @@
 import React, { useState, useEffect } from 'react';
-import { Users, UserPlus, Check, X, MessageSquare, Trash2, Menu, User as UserIcon, Phone, UserMinus, Ban, Copy, Server } from 'lucide-react';
+import { Users, UserPlus, Check, X, MessageSquare, Trash2, Menu } from 'lucide-react';
 import { useFriendStore } from '../../stores/friendStore';
 import { useDMStore } from '../../stores/dmStore';
-import { useGuildStore } from '../../stores/guildStore';
 import { useAuthStore } from '../../stores/authStore';
-import { useCallStore } from '../../stores/callStore';
-import { api, formatAssetUrl } from '../../lib/api';
-import { copyToClipboard } from '../../utils/clipboard';
+import { formatAssetUrl } from '../../lib/api';
 import { DMRoom, User } from '../../types';
 import { resolveFriendUser } from '../../utils/friends';
 import { getStatusColor } from '../../utils/userStatus';
 import { ContextMenu } from '../ContextMenu/ContextMenu';
-import { useContextMenu, ContextMenuItem } from '../ContextMenu/useContextMenu';
+import { useUserContextMenu } from '../../hooks/useUserContextMenu';
 import { setActiveChat } from '../../utils/activeChat';
-import { showConfirm, showAlert } from '../../stores/confirmModalStore';
 
 interface FriendsViewProps {
   onOpenMobileDrawer?: () => void;
@@ -26,14 +22,11 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
   const [usernameInput, setUsernameInput] = useState('');
   const [requestStatus, setRequestStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
 
   const { user: currentUser } = useAuthStore();
   const { friends, pending, incoming, isLoading, fetchFriends, sendRequest, acceptRequest, removeFriend } = useFriendStore();
   const { openDMWithUser } = useDMStore();
-  const { guilds } = useGuildStore();
-  const { startCall } = useCallStore();
-  const { menu, openContextMenu, closeContextMenu } = useContextMenu();
+  const { menu, closeContextMenu, handleUserContextMenu } = useUserContextMenu();
 
   useEffect(() => {
     setActiveChat('friends', null);
@@ -67,196 +60,13 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
     }
   };
 
-  const handleUserContextMenu = (e: React.MouseEvent, targetUser?: User) => {
+  const onFriendContextMenu = (e: React.MouseEvent, targetUser?: User) => {
     if (!targetUser) return;
-    const isBot = Boolean(targetUser.is_bot);
-    if (isBot) {
-      const botItems: ContextMenuItem[] = [
-        {
-          id: 'view-profile',
-          label: 'Ver Perfil',
-          icon: <UserIcon className="w-4 h-4" />,
-          onClick: () => {
-            onOpenUserProfile?.(targetUser, { x: e.clientX, y: e.clientY });
-          },
-        },
-        {
-          separator: true,
-          label: '',
-        },
-        {
-          id: 'copy-user-id',
-          label: 'Copiar ID do Usuário',
-          icon: <Copy className="w-4 h-4" />,
-          onClick: () => {
-            copyToClipboard(targetUser.id);
-          },
-        },
-      ];
-      openContextMenu(e, botItems, targetUser.display_name || `@${targetUser.username}`);
-      return;
-    }
-
-    const isMe = targetUser.id === currentUser?.id;
-    const friendship = friends.find(
-      (f) => (f.friend?.id === targetUser.id || f.user?.id === targetUser.id)
-    );
-    const isFriend = !!friendship && friendship.status === 'accepted';
-
-    // Submenu para convidar para servidor
-    const inviteSubmenu: ContextMenuItem[] = (guilds || []).map((g) => ({
-      label: g.name,
-      icon: <Server className="w-3.5 h-3.5" />,
-      onClick: async () => {
-        try {
-          const invite = await api.guilds.createInvite(g.id);
-          const r = await openDMWithUser(targetUser.id);
-          const inviteLink = `${window.location.origin}/invite/${invite.code}`;
-          await api.dms.sendMessage(r.id, { content: `Aqui está o convite para o servidor **${g.name}**:\n${inviteLink}` });
-          showAlert({ title: 'Convite enviado', message: `Convite para o servidor "${g.name}" enviado com sucesso na DM de @${targetUser.username}!`, variant: 'success' });
-        } catch (err: any) {
-          showAlert({ title: 'Erro', message: err?.message || 'Erro ao enviar convite para o servidor', variant: 'danger' });
-        }
-      },
-    }));
-
-    const items: ContextMenuItem[] = [
-      {
-        id: 'view-profile',
-        label: 'Ver Perfil',
-        icon: <UserIcon className="w-4 h-4" />,
-        onClick: () => {
-          onOpenUserProfile?.(targetUser, { x: e.clientX, y: e.clientY });
-        },
-      },
-      ...(!isMe
-        ? [
-            {
-              id: 'start-call',
-              label: 'Ligar',
-              icon: <Phone className="w-4 h-4 text-emerald-400" />,
-              onClick: async () => {
-                try {
-                  const r = await openDMWithUser(targetUser.id);
-                  await startCall(r.id, targetUser);
-                } catch (err: any) {
-                  showAlert({ title: 'Erro na chamada', message: err?.message || 'Erro ao iniciar chamada', variant: 'danger' });
-                }
-              },
-            },
-          ]
-        : []),
-      ...(guilds.length > 0 && !isMe
-        ? [
-            {
-              id: 'invite-to-server',
-              label: 'Convidar para Servidor',
-              icon: <Server className="w-4 h-4 text-brand-400" />,
-              subItems: inviteSubmenu,
-            },
-          ]
-        : []),
-      {
-        separator: true,
-        label: '',
-      },
-      ...(!isMe
-        ? [
-            isFriend
-              ? {
-                  id: 'remove-friend',
-                  label: 'Remover Amigo',
-                  icon: <UserMinus className="w-4 h-4" />,
-                  variant: 'danger' as const,
-                  onClick: async () => {
-                    const confirmed = await showConfirm({
-                      title: 'Remover Amigo',
-                      message: `Tem certeza que deseja remover @${targetUser.username} dos seus amigos?`,
-                      confirmText: 'Remover Amigo',
-                      variant: 'danger',
-                    });
-                    if (confirmed) {
-                      try {
-                        if (friendship) await removeFriend(friendship.id);
-                      } catch (err: any) {
-                        showAlert({
-                          title: 'Erro',
-                          message: err?.message || 'Erro ao remover amigo',
-                          variant: 'danger',
-                        });
-                      }
-                    }
-                  },
-                }
-              : {
-                  id: 'add-friend',
-                  label: 'Adicionar Amigo',
-                  icon: <UserPlus className="w-4 h-4 text-online" />,
-                  onClick: async () => {
-                    try {
-                      await sendRequest(targetUser.username);
-                      showAlert({
-                        title: 'Pedido de Amizade',
-                        message: `Pedido de amizade enviado para @${targetUser.username}!`,
-                        variant: 'success',
-                      });
-                    } catch (err: any) {
-                      showAlert({
-                        title: 'Erro',
-                        message: err?.message || 'Erro ao enviar pedido de amizade',
-                        variant: 'danger',
-                      });
-                    }
-                  },
-                },
-            {
-              id: 'block-user',
-              label: 'Bloquear',
-              icon: <Ban className="w-4 h-4" />,
-              variant: 'danger' as const,
-              onClick: async () => {
-                const confirmed = await showConfirm({
-                  title: 'Bloquear Usuário',
-                  message: `Tem certeza que deseja bloquear @${targetUser.username}? Vocês não poderão mais trocar mensagens nem ver o status um do outro.`,
-                  confirmText: 'Bloquear',
-                  variant: 'danger',
-                });
-                if (confirmed) {
-                  try {
-                    await api.users.block(targetUser.id);
-                    await fetchFriends();
-                    showAlert({
-                      title: 'Usuário Bloqueado',
-                      message: `Usuário @${targetUser.username} bloqueado.`,
-                      variant: 'info',
-                    });
-                  } catch (err: any) {
-                    showAlert({
-                      title: 'Erro',
-                      message: err?.message || 'Erro ao bloquear usuário',
-                      variant: 'danger',
-                    });
-                  }
-                }
-              },
-            },
-            {
-              separator: true,
-              label: '',
-            },
-          ]
-        : []),
-      {
-        id: 'copy-user-id',
-        label: 'Copiar ID de Usuário',
-        icon: <Copy className="w-4 h-4" />,
-        onClick: () => {
-          copyToClipboard(targetUser.id);
-        },
-      },
-    ];
-
-    openContextMenu(e, items, targetUser.display_name || `@${targetUser.username}`);
+    handleUserContextMenu(e, targetUser, {
+      onOpenUserProfile,
+      onOpenDM: handleStartDM,
+      contextType: 'friends',
+    });
   };
 
   const onlineFriends = friends.filter((f) => {
@@ -526,7 +336,7 @@ export const FriendsView: React.FC<FriendsViewProps> = ({ onOpenMobileDrawer, on
                   <div
                     key={f.id}
                     onClick={() => target?.id && handleStartDM(target.id)}
-                    onContextMenu={(e) => handleUserContextMenu(e, target)}
+                    onContextMenu={(e) => onFriendContextMenu(e, target)}
                     className="flex items-center justify-between p-2.5 md:p-3 px-3 md:px-4 rounded-2xl hover:bg-background-darker border border-transparent hover:border-white/5 transition-all group cursor-pointer active:scale-[0.99]"
                   >
                     <div className="flex items-center gap-3 truncate">

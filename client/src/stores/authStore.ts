@@ -18,12 +18,7 @@ async function persistDesktopToken(token: string | null): Promise<void> {
 import { socket } from '../lib/socket';
 import { livekit } from '../lib/livekit';
 import { isTauri, desktopBridge } from '../lib/platform';
-import { useVoiceStore } from './voiceStore';
-import { useCallStore } from './callStore';
-import { useGuildStore } from './guildStore';
-import { useDMStore } from './dmStore';
-import { useDMGroupStore } from './dmGroupStore';
-import { useFriendStore } from './friendStore';
+import { runAllSessionResets } from './sessionReset';
 import { deriveAccountVaultKey } from '../crypto/recovery';
 import { backupManager } from '../crypto/backupManager';
 import { megolmManager } from '../crypto/megolmSession';
@@ -63,97 +58,13 @@ interface AuthState {
 }
 
 const cleanupAllStoresAndConnections = async () => {
-  try {
-    await useVoiceStore.getState().leaveVoice();
-  } catch {}
-  try {
-    await useCallStore.getState().endCall();
-  } catch {}
+  await runAllSessionResets();
   try {
     await livekit.disconnect();
   } catch {}
   try {
     socket.disconnect();
   } catch {}
-
-  // Reset stores to clean initial state
-  useGuildStore.setState({
-    guilds: [],
-    activeGuild: null,
-    activeChannel: null,
-    messages: [],
-    unreadChannels: new Set(),
-    guildMentions: {},
-    channelMentions: {},
-    messagesByChannel: {},
-    fetchedChannels: {},
-    lastReadMessageIdByChannel: {},
-    unreadCountByChannel: {},
-    firstUnreadMessageIdByChannel: {},
-    pinnedMessagesByChannel: {},
-    isLoadingPinned: {},
-    hasMoreByChannel: {},
-    isLoadingGuilds: false,
-    isLoadingMessages: false,
-    isLoadingMoreMessages: false,
-    typingUsers: new Map(),
-  });
-
-  useDMStore.setState({
-    rooms: [],
-    activeRoom: null,
-    messages: [],
-    unreadRooms: new Set(),
-    roomUnreadCounts: {},
-    messagesByRoom: {},
-    pinnedMessagesByRoom: {},
-    isLoadingPinned: {},
-    hasMoreByRoom: {},
-    isLoadingRooms: false,
-    isLoadingMessages: false,
-    isLoadingMoreMessages: false,
-  });
-
-  useDMGroupStore.setState({
-    groups: [],
-    activeGroup: null,
-    messages: [],
-    messagesByGroup: {},
-    hasMoreByGroup: {},
-    isLoadingGroups: false,
-    isLoadingMessages: false,
-    isLoadingMoreMessages: false,
-  });
-
-  useFriendStore.setState({
-    friends: [],
-    pending: [],
-    incoming: [],
-    isLoading: false,
-    error: null,
-  });
-
-  useVoiceStore.setState({
-    currentChannelId: null,
-    isConnected: false,
-    isConnecting: false,
-    isScreensharing: false,
-    isCameraOn: false,
-    participants: [],
-    speakingUserIds: [],
-    watchedParticipantId: null,
-  });
-
-  useCallStore.setState({
-    callState: 'idle',
-    roomId: null,
-    targetUser: null,
-    incomingCaller: null,
-    isCameraOn: false,
-    isScreensharing: false,
-    participants: [],
-    speakingUserIds: [],
-  });
 };
 
 // Track in-flight profile updates per key so stale responses and USER_UPDATE broadcasts don't clobber newer optimistic clicks.
@@ -213,7 +124,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
         set({ user: res.user, token: 'cookie_session', isLoading: false });
         megolmManager.syncAllUserRoomKeys().catch(() => {});
-        megolmManager.syncAllLocalKeysToServer().catch(() => {});
+        backupManager.ensureActiveBackup().catch(() => {});
         socket.connect();
       }
     } catch (err: any) {
@@ -253,7 +164,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
         set({ user: res.user, token: 'cookie_session', isLoading: false });
         megolmManager.syncAllUserRoomKeys().catch(() => {});
-        megolmManager.syncAllLocalKeysToServer().catch(() => {});
+        backupManager.ensureActiveBackup().catch(() => {});
         socket.connect();
       }
     } catch (err: any) {
@@ -304,7 +215,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         } catch {}
         set({ user: res.user, token: 'cookie_session', isCheckingAuth: false, isLoading: false });
         megolmManager.syncAllUserRoomKeys().catch(() => {});
-        megolmManager.syncAllLocalKeysToServer().catch(() => {});
+        backupManager.ensureActiveBackup().catch(() => {});
         socket.connect();
       }
     } catch (err: any) {
@@ -388,7 +299,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       }
       set({ user, token: 'cookie_session', isCheckingAuth: false, isLoading: false });
       megolmManager.syncAllUserRoomKeys().catch(() => {});
-      megolmManager.syncAllLocalKeysToServer().catch(() => {});
+      backupManager.ensureActiveBackup().catch(() => {});
       socket.connect();
     } catch (err: any) {
       const status = err?.status;

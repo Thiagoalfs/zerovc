@@ -14,7 +14,6 @@ import { keyStore } from './keyStore';
 import { EnvelopeV1, serializeEnvelope, parseEnvelope } from './envelope';
 import { safeCryptoLogger } from './safeLogger';
 import { api } from '../lib/api';
-import { backupManager } from './backupManager';
 import { olmSessionManager } from './olmSession';
 import { rosterManager } from './rosterManager';
 
@@ -52,6 +51,22 @@ export interface KeyRequestToDevicePayload {
 export class MegolmManager {
   private readonly MAX_SESSION_MESSAGES = 100;
   private readonly MAX_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+  private sessionChangeListeners = new Set<() => void>();
+
+  onSessionChange(listener: () => void): () => void {
+    this.sessionChangeListeners.add(listener);
+    return () => this.sessionChangeListeners.delete(listener);
+  }
+
+  private notifySessionChange(): void {
+    for (const listener of this.sessionChangeListeners) {
+      try {
+        listener();
+      } catch (err) {
+        safeCryptoLogger.warn('Error in Megolm session change listener', err);
+      }
+    }
+  }
 
   // --- OUTBOUND SESSION MANAGEMENT ---
 
@@ -107,11 +122,7 @@ export class MegolmManager {
       safeCryptoLogger.warn('Failed to auto-register self inbound session', err);
     }
 
-    try {
-      backupManager.triggerAutoBackup();
-    } catch (err) {
-      safeCryptoLogger.warn('Failed to trigger auto-backup for new outbound session', err);
-    }
+    this.notifySessionChange();
 
     return { session, isNew: true, sessionKey };
   }
@@ -266,11 +277,7 @@ export class MegolmManager {
 
     safeCryptoLogger.debug('Registered inbound Megolm session', { sessionId, conversationId, epoch });
 
-    try {
-      backupManager.triggerAutoBackup();
-    } catch (err) {
-      safeCryptoLogger.warn('Failed to trigger auto-backup after inbound session registration', err);
-    }
+    this.notifySessionChange();
   }
 
   /**
@@ -475,19 +482,6 @@ export class MegolmManager {
     } catch (err) {
       safeCryptoLogger.error('Failed to sync conversation room keys', { conversationId, err });
       return 0;
-    }
-  }
-
-  /**
-   * Triggers encrypted cloud backup of local Megolm sessions without uploading plaintext keys.
-   */
-  async syncAllLocalKeysToServer(): Promise<{ syncedCount: number }> {
-    try {
-      const res = await backupManager.ensureActiveBackup();
-      return { syncedCount: res?.key_count || 0 };
-    } catch (err) {
-      safeCryptoLogger.error('Failed to sync local keys to encrypted backup', err);
-      return { syncedCount: 0 };
     }
   }
 

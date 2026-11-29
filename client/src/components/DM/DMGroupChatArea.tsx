@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useMemo } from 'react';
+import React, { useState, useRef, useMemo } from 'react';
 import { Users, Menu, Phone, Edit3, Camera } from 'lucide-react';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { CallStage, CompactCallStageWrapper } from '../Voice/CallStage';
@@ -14,11 +14,10 @@ import { ChatHeader } from '../Chat/ChatHeader';
 import { ConversationView } from '../Chat/ConversationView';
 import { MemberList } from '../Sidebar/MemberList';
 import { socket } from '../../lib/socket';
-import { useGuildStore } from '../../stores/guildStore';
+import { useConversationHeaderState } from '../../hooks/useConversationHeaderState';
 import { useKeepAwake } from '../../hooks/useKeepAwake';
 import { hapticMedium, hapticWarning } from '../../lib/haptics';
-import { setActiveChat, getActiveChat } from '../../utils/activeChat';
-import { User, UserProfilePosition } from '../../types';
+import { User } from '../../types';
 
 interface DMGroupChatAreaProps {
   onOpenMobileDrawer?: () => void;
@@ -43,12 +42,10 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
     messages,
     pinnedMessagesByGroup,
     isLoadingPinned,
-    fetchPinnedMessages,
     sendMessage,
     editMessage,
     deleteMessage,
     togglePin,
-    leaveGroup,
     updateGroup,
     removeMessageFromStore,
     isLoadingMessages,
@@ -60,7 +57,6 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
     markGroupAsRead,
   } = useDMGroupStore();
 
-  const [showPinnedOnly, setShowPinnedOnly] = useState(false);
   const [isAddMembersOpen, setIsAddMembersOpen] = useState(false);
   const [isEditNameOpen, setIsEditNameOpen] = useState(false);
   const [isCropOpen, setIsCropOpen] = useState(false);
@@ -110,28 +106,17 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
 
   useKeepAwake(isGroupVoiceActive);
 
-  useEffect(() => {
-    if (activeGroup?.id) {
-      setActiveChat('group', activeGroup.id);
-    }
-    return () => {
-      if (getActiveChat().id === activeGroup?.id) {
-        setActiveChat('none', null);
-      }
-    };
-  }, [activeGroup?.id]);
-
-  useEffect(() => {
-    if (showPinnedOnly && activeGroup) {
-      fetchPinnedMessages(activeGroup.id);
-    }
-  }, [showPinnedOnly, activeGroup?.id]);
-
-  const typingUsers = useGuildStore((s) => s.typingUsers);
-  const typingUserIds = useMemo(() => {
-    if (!activeGroup) return [];
-    return Array.from(typingUsers.get(activeGroup.id) || []).filter((id) => id !== user?.id);
-  }, [typingUsers, activeGroup, user?.id]);
+  const {
+    searchQuery,
+    setSearchQuery,
+    appliedSearchQuery,
+    setAppliedSearchQuery,
+    clearSearch,
+    showPinnedOnly,
+    clearPinnedOnly,
+    togglePinnedOnly,
+    typingUserIds,
+  } = useConversationHeaderState('group', activeGroup?.id);
 
   const [showMemberList, setShowMemberList] = useState<boolean>(() => {
     try {
@@ -141,8 +126,6 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
     return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
   });
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [appliedSearchQuery, setAppliedSearchQuery] = useState('');
   const { isFullscreen: isStageFullscreen, toggleFullscreen: toggleStageFullscreen } =
     useStageFullscreen();
 
@@ -215,13 +198,9 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
       isLoadingMoreMessages={isLoadingMoreMessages}
       isLoadingPinned={Boolean(isLoadingPinned?.[activeGroup.id])}
       showPinnedOnly={showPinnedOnly}
-      onClearPinnedOnly={() => setShowPinnedOnly(false)}
-      searchQuery={searchQuery}
+      onClearPinnedOnly={clearPinnedOnly}
       appliedSearchQuery={appliedSearchQuery}
-      onClearSearch={() => {
-        setSearchQuery('');
-        setAppliedSearchQuery('');
-      }}
+      onClearSearch={clearSearch}
       searchContextName={groupName}
       searchContextCategory="Grupo de DM"
       typingUserIds={typingUserIds}
@@ -319,7 +298,7 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
             ) : null
           }
           showPinnedOnly={showPinnedOnly}
-          onTogglePinned={() => setShowPinnedOnly(!showPinnedOnly)}
+          onTogglePinned={togglePinnedOnly}
           showMembers={showMemberList}
           onToggleMembers={() => {
             const next = !showMemberList;
@@ -331,10 +310,7 @@ export const DMGroupChatArea: React.FC<DMGroupChatAreaProps> = ({
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSearchSubmit={(q) => setAppliedSearchQuery(q)}
-          onClearSearch={() => {
-            setSearchQuery('');
-            setAppliedSearchQuery('');
-          }}
+          onClearSearch={clearSearch}
           hasAppliedSearch={Boolean(appliedSearchQuery)}
           searchMembers={activeGroup.members || []}
           searchContextType="dm_group"

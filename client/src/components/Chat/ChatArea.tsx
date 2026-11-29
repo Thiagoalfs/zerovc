@@ -1,11 +1,10 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useState } from 'react';
 import { Hash, Menu } from 'lucide-react';
 import { useGuildStore } from '../../stores/guildStore';
-import { useAuthStore } from '../../stores/authStore';
 import { MemberList } from '../Sidebar/MemberList';
 import { ChatHeader } from './ChatHeader';
 import { ConversationView } from './ConversationView';
-import { setActiveChat, getActiveChat } from '../../utils/activeChat';
+import { useConversationHeaderState } from '../../hooks/useConversationHeaderState';
 import { User, UserProfilePosition } from '../../types';
 
 interface ChatAreaProps {
@@ -31,20 +30,17 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
   memberListDragOffset,
   memberListDragProgress,
 }) => {
-  const { user } = useAuthStore();
   const {
     activeGuild,
     activeChannel,
     messages,
     pinnedMessagesByChannel,
     isLoadingPinned,
-    fetchPinnedMessages,
     isLoadingMessages,
     isLoadingMoreMessages,
     hasMoreByChannel,
     loadMoreMessages,
     sendMessage,
-    typingUsers,
     firstUnreadMessageIdByChannel,
     markChannelAsRead,
   } = useGuildStore();
@@ -56,27 +52,18 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
     } catch {}
     return typeof window !== 'undefined' ? window.innerWidth >= 768 : true;
   });
-  const [searchQuery, setSearchQuery] = useState('');
-  const [appliedSearchQuery, setAppliedSearchQuery] = useState('');
-  const [showPinnedOnly, setShowPinnedOnly] = useState(false);
-
-  useEffect(() => {
-    if (showPinnedOnly && activeChannel) {
-      fetchPinnedMessages(activeChannel.id);
-    }
-  }, [showPinnedOnly, activeChannel?.id]);
-
-  useEffect(() => {
-    if (activeChannel?.id) {
-      setActiveChat('channel', activeChannel.id);
-    }
-    return () => {
-      const cur = getActiveChat();
-      if (cur && cur.type === 'channel' && cur.id === activeChannel?.id) {
-        setActiveChat('none', null);
-      }
-    };
-  }, [activeChannel?.id]);
+  const {
+    searchQuery,
+    setSearchQuery,
+    appliedSearchQuery,
+    setAppliedSearchQuery,
+    clearSearch,
+    showPinnedOnly,
+    setShowPinnedOnly,
+    clearPinnedOnly,
+    togglePinnedOnly,
+    typingUserIds,
+  } = useConversationHeaderState('channel', activeChannel?.id);
 
   const showMembers = isMemberListOpen !== undefined ? isMemberListOpen : localShowMemberList;
   const toggleMembers = () => {
@@ -90,11 +77,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       } catch {}
     }
   };
-
-  const typingUserIds = useMemo(() => {
-    if (!activeChannel) return [];
-    return Array.from(typingUsers.get(activeChannel.id) || []).filter((id) => id !== user?.id);
-  }, [typingUsers, activeChannel, user?.id]);
 
   if (!activeChannel) {
     return (
@@ -125,14 +107,10 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
       isLoadingMoreMessages={isLoadingMoreMessages}
       isLoadingPinned={Boolean(isLoadingPinned?.[activeChannel.id])}
       showPinnedOnly={showPinnedOnly}
-      onClearPinnedOnly={() => setShowPinnedOnly(false)}
+      onClearPinnedOnly={clearPinnedOnly}
       pinnedContextSuffix="neste canal"
-      searchQuery={searchQuery}
       appliedSearchQuery={appliedSearchQuery}
-      onClearSearch={() => {
-        setSearchQuery('');
-        setAppliedSearchQuery('');
-      }}
+      onClearSearch={clearSearch}
       searchContextName={`#${activeChannel.name}`}
       searchContextCategory={activeGuild?.name}
       typingUserIds={typingUserIds}
@@ -154,16 +132,13 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           title={<span className="font-bold text-gray-100 truncate text-[17px] md:text-base">{activeChannel.name}</span>}
           subtitle={activeChannel.topic}
           showPinnedOnly={showPinnedOnly}
-          onTogglePinned={() => setShowPinnedOnly(!showPinnedOnly)}
+          onTogglePinned={togglePinnedOnly}
           showMembers={showMembers}
           onToggleMembers={toggleMembers}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
           onSearchSubmit={(q) => setAppliedSearchQuery(q)}
-          onClearSearch={() => {
-            setSearchQuery('');
-            setAppliedSearchQuery('');
-          }}
+          onClearSearch={clearSearch}
           hasAppliedSearch={Boolean(appliedSearchQuery)}
           searchMembers={activeGuild?.members || []}
           searchChannels={activeGuild?.channels || []}
@@ -184,7 +159,6 @@ export const ChatArea: React.FC<ChatAreaProps> = ({
           }}
           onSelectUser={onOpenUserProfile}
           onOpenDM={onOpenDM}
-          onOpenSearch={() => {}}
           onOpenPins={() => {
             setShowPinnedOnly(true);
             if (onToggleMemberList) onToggleMemberList(false);

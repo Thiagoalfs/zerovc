@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { createPortal } from 'react-dom';
 import { useFriendStore } from '../../stores/friendStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { useAuthStore } from '../../stores/authStore';
@@ -87,7 +86,7 @@ export const AddDMGroupMembersModal: React.FC<AddDMGroupMembersModalProps> = ({
     }
   };
 
-  return createPortal(
+  return (
     <AppModal
       isOpen={isOpen}
       onClose={onClose}
@@ -131,7 +130,6 @@ export const AddDMGroupMembersModal: React.FC<AddDMGroupMembersModalProps> = ({
             disabled={selectedFriendIds.length === 0 || maxAddable <= 0}
           />
         </AppModalBody>
-      </AppModal>,
-    document.body
+      </AppModal>
   );
 };

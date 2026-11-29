@@ -12,18 +12,23 @@ import {
   Mic,
   MicOff,
   Headphones,
+  Phone,
   PhoneOff,
   PhoneForwarded,
   Volume2,
   UserPlus,
   Crown,
+  Server,
+  CheckCheck,
+  X,
 } from 'lucide-react';
-import { User, Role } from '../types';
+import { User } from '../types';
 import { useAuthStore } from '../stores/authStore';
 import { useGuildStore } from '../stores/guildStore';
 import { useDMStore } from '../stores/dmStore';
 import { useDMGroupStore } from '../stores/dmGroupStore';
 import { useFriendStore } from '../stores/friendStore';
+import { useCallStore } from '../stores/callStore';
 import { useContextMenu, ContextMenuItem, RoleSelectorMenu } from '../components/ContextMenu';
 import { UserVolumeSlider, StreamVolumeSlider } from '../components/Voice/VolumeSliders';
 import { useGuildPermissions } from './useGuildPermissions';
@@ -43,6 +48,9 @@ export interface UserContextMenuOptions {
   voiceChannelId?: string;
   contextType?: 'guild' | 'dm' | 'friends' | 'voice' | 'dm_group';
   groupId?: string;
+  dmRoomId?: string;
+  onCloseDM?: (roomId: string) => void;
+  onMarkDMRead?: (roomId: string) => void;
 }
 
 export function useUserContextMenu() {
@@ -55,10 +63,17 @@ export function useUserContextMenu() {
       e.stopPropagation();
 
       const currentUser = useAuthStore.getState().user;
-      const { activeGuild, muteMember, kickMember, banMember } = useGuildStore.getState();
-      const { openDMWithUser } = useDMStore.getState();
+      const { activeGuild, guilds, muteMember, kickMember, banMember } = useGuildStore.getState();
+      const {
+        openDMWithUser,
+        roomUnreadCounts,
+        unreadRooms,
+        markRoomAsRead,
+        closeRoom,
+      } = useDMStore.getState();
       const { activeGroup, transferOwnership, removeMember: removeGroupMember } = useDMGroupStore.getState();
-      const { friends, sendRequest } = useFriendStore.getState();
+      const { friends, sendRequest, removeFriend, fetchFriends } = useFriendStore.getState();
+      const { startCall } = useCallStore.getState();
 
       const isMe =
         Boolean(options.isMe) ||
@@ -66,9 +81,45 @@ export function useUserContextMenu() {
           String(targetUser.id).toLowerCase() === String(currentUser?.id).toLowerCase());
       const isBot = Boolean(targetUser.is_bot);
       const isGuildContext = options.contextType === 'guild';
+      const isDMOrFriendsContext = options.contextType === 'friends' || Boolean(options.dmRoomId);
+
+      const dmHeaderItems: ContextMenuItem[] = [];
+      if (options.dmRoomId) {
+        const roomId = options.dmRoomId;
+        const unreadCount = roomUnreadCounts[roomId] || (unreadRooms.has(roomId) ? 1 : 0);
+        dmHeaderItems.push(
+          {
+            id: 'mark-dm-read',
+            label: 'Marcar como Lido',
+            icon: <CheckCheck className="w-4 h-4" />,
+            disabled: unreadCount === 0,
+            onClick: () => {
+              if (options.onMarkDMRead) {
+                options.onMarkDMRead(roomId);
+              } else {
+                markRoomAsRead(roomId);
+              }
+            },
+          },
+          {
+            id: 'close-dm',
+            label: 'Fechar DM',
+            icon: <X className="w-4 h-4" />,
+            onClick: () => {
+              if (options.onCloseDM) {
+                options.onCloseDM(roomId);
+              } else {
+                void closeRoom(roomId);
+              }
+            },
+          },
+          { label: '', separator: true }
+        );
+      }
 
       if (isBot) {
         const botItems: ContextMenuItem[] = [
+          ...dmHeaderItems,
           {
             label: 'Ver Perfil',
             icon: <UserIcon className="w-4 h-4" />,
@@ -91,6 +142,7 @@ export function useUserContextMenu() {
       const isFriend = !!friendship && friendship.status === 'accepted';
 
       const items: ContextMenuItem[] = [
+        ...dmHeaderItems,
         {
           label: 'Ver Perfil',
           icon: <UserIcon className="w-4 h-4" />,
@@ -99,17 +151,74 @@ export function useUserContextMenu() {
       ];
 
       if (!isMe) {
-        items.push({
-          label: 'Enviar Mensagem',
-          icon: <MessageSquare className="w-4 h-4" />,
-          onClick: async () => {
-            if (options.onOpenDM) {
-              options.onOpenDM(targetUser.id);
-            } else {
-              await openDMWithUser(targetUser.id);
-            }
-          },
-        });
+        if (isDMOrFriendsContext) {
+          items.push({
+            id: 'start-call',
+            label: 'Ligar',
+            icon: <Phone className="w-4 h-4 text-emerald-400" />,
+            onClick: async () => {
+              try {
+                const room = options.dmRoomId
+                  ? { id: options.dmRoomId }
+                  : await openDMWithUser(targetUser.id);
+                await startCall(room.id, targetUser);
+              } catch (err: any) {
+                showAlert({
+                  title: 'Erro na chamada',
+                  message: err?.message || 'Erro ao iniciar chamada',
+                  variant: 'danger',
+                });
+              }
+            },
+          });
+
+          if (guilds.length > 0) {
+            items.push({
+              id: 'invite-to-server',
+              label: 'Convidar para Servidor',
+              icon: <Server className="w-4 h-4 text-brand-400" />,
+              subItems: guilds.map((g) => ({
+                label: g.name,
+                icon: <Server className="w-3.5 h-3.5" />,
+                onClick: async () => {
+                  try {
+                    const invite = await api.guilds.createInvite(g.id);
+                    const room = options.dmRoomId
+                      ? { id: options.dmRoomId }
+                      : await openDMWithUser(targetUser.id);
+                    const inviteLink = `${window.location.origin}/invite/${invite.code}`;
+                    await api.dms.sendMessage(room.id, {
+                      content: `Aqui está o convite para o servidor **${g.name}**:\n${inviteLink}`,
+                    });
+                    showAlert({
+                      title: 'Convite enviado',
+                      message: `Convite para o servidor "${g.name}" enviado com sucesso na DM de @${targetUser.username}!`,
+                      variant: 'success',
+                    });
+                  } catch (err: any) {
+                    showAlert({
+                      title: 'Erro',
+                      message: err?.message || 'Erro ao enviar convite para o servidor',
+                      variant: 'danger',
+                    });
+                  }
+                },
+              })),
+            });
+          }
+        } else {
+          items.push({
+            label: 'Enviar Mensagem',
+            icon: <MessageSquare className="w-4 h-4" />,
+            onClick: async () => {
+              if (options.onOpenDM) {
+                options.onOpenDM(targetUser.id);
+              } else {
+                await openDMWithUser(targetUser.id);
+              }
+            },
+          });
+        }
 
         if (!isFriend) {
           items.push({
@@ -129,6 +238,32 @@ export function useUserContextMenu() {
                   message: err?.message || 'Erro ao enviar pedido de amizade',
                   variant: 'danger',
                 });
+              }
+            },
+          });
+        } else if (isDMOrFriendsContext && friendship) {
+          items.push({
+            id: 'remove-friend',
+            label: 'Remover Amigo',
+            icon: <UserMinus className="w-4 h-4" />,
+            variant: 'danger',
+            onClick: async () => {
+              const confirmed = await showConfirm({
+                title: 'Remover Amigo',
+                message: `Tem certeza que deseja remover @${targetUser.username} dos seus amigos?`,
+                confirmText: 'Remover Amigo',
+                variant: 'danger',
+              });
+              if (confirmed) {
+                try {
+                  await removeFriend(friendship.id);
+                } catch (err: any) {
+                  showAlert({
+                    title: 'Erro',
+                    message: err?.message || 'Erro ao remover amigo',
+                    variant: 'danger',
+                  });
+                }
               }
             },
           });
@@ -460,7 +595,21 @@ export function useUserContextMenu() {
               icon: 'user',
             });
             if (confirmed) {
-              await api.users.block(targetUser.id);
+              try {
+                await api.users.block(targetUser.id);
+                await fetchFriends();
+                showAlert({
+                  title: 'Usuário Bloqueado',
+                  message: `Usuário @${targetUser.username} foi bloqueado com sucesso.`,
+                  variant: 'info',
+                });
+              } catch (err: any) {
+                showAlert({
+                  title: 'Erro ao Bloquear',
+                  message: err?.message || 'Erro ao bloquear usuário',
+                  variant: 'danger',
+                });
+              }
             }
           },
         });

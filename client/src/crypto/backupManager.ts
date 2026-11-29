@@ -46,6 +46,10 @@ export class BackupManager {
   private activeUserId: string | null = null;
   private autoBackupTimer: ReturnType<typeof setTimeout> | null = null;
 
+  constructor() {
+    megolmManager.onSessionChange(() => this.triggerAutoBackup());
+  }
+
   /**
    * Sets the active in-memory Vault Key and associated userId for auto-sync.
    */

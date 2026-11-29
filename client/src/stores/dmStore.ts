@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { DMRoom, DMMessage } from '../types';
-import { api, uploadAttachmentFiles } from '../lib/api';
+import { api } from '../lib/api';
 import { playMessageSound, speakText } from '../utils/audio';
 import { isChatActiveNow } from '../utils/activeChat';
 import { useAuthStore } from './authStore';
@@ -8,9 +8,23 @@ import { useSettingsStore } from './settingsStore';
 import { useUploadStore } from './uploadStore';
 import { messageCodec } from '../messaging/messageCodec';
 import { keyRequestManager } from '../crypto/keyRequestManager';
-import { deviceManager } from '../crypto/deviceManager';
 import { resolveFirstUnreadMessageId } from '../utils/unread';
 import { setCachedMessagesLRU, touchLruKey } from '../utils/lruMessageCache';
+import { registerSessionReset } from './sessionReset';
+import { emitNavHome } from '../lib/navigation';
+import {
+  applyDecodedToList,
+  applyReactionToList,
+  computeNextPinnedMessages,
+  createTempUploadContext,
+  decodeMessagesIntoMap,
+  markTempMessageFailed,
+  mergeIncomingMessage,
+  prepareOutgoingPayload,
+  replaceTempMessage,
+  resolveReplyInfo,
+  retryDecryptMessages as retryDecryptMessageList,
+} from './conversationEngine';
 
 const roomLruOrder: string[] = [];
 
@@ -46,6 +60,7 @@ interface DMState {
   toggleReaction: (messageId: string, emoji: string) => Promise<void>;
   togglePin: (messageId: string) => Promise<void>;
   addMessage: (message: DMMessage) => void;
+  retryDecryptMessages: (roomId: string, sessionId?: string) => Promise<void>;
   handleDMReactionEvent: (data: { message_id: string; dm_room_id: string; user_id: string; emoji: string; is_add: boolean }) => void;
   handlePinEvent: (data: { message_id: string; room_id: string; is_pinned: boolean }) => void;
   handleDMMessageUpdateEvent: (message: DMMessage) => void;
@@ -169,28 +184,16 @@ export const useDMStore = create<DMState>((set, get) => ({
         });
 
         // Asynchronously decode encrypted messages
-        const encryptedList = messages.filter((m) => m.encrypted);
-        if (encryptedList.length > 0) {
-          Promise.all(encryptedList.map((m) => messageCodec.decodeMessage(m))).then((decodedList) => {
-            const decMap = new Map(decodedList.map((d) => [d.id, d]));
-            set((state) => {
-              const applyDec = (list: DMMessage[]) =>
-                list.map((m) => {
-                  const dec = decMap.get(m.id);
-                  return dec
-                    ? { ...m, content: dec.content, attachments: dec.attachments as any, decryption_status: dec.decryptionStatus }
-                    : m;
-                });
-              return {
-                messages: state.activeRoom?.id === room.id ? applyDec(state.messages) : state.messages,
-                messagesByRoom: {
-                  ...state.messagesByRoom,
-                  [room.id]: applyDec(state.messagesByRoom[room.id] || []),
-                },
-              };
-            });
-          }).catch(() => {});
-        }
+        decodeMessagesIntoMap(messages).then((decMap) => {
+          if (decMap.size === 0) return;
+          set((state) => ({
+            messages: state.activeRoom?.id === room.id ? applyDecodedToList(state.messages, decMap) : state.messages,
+            messagesByRoom: {
+              ...state.messagesByRoom,
+              [room.id]: applyDecodedToList(state.messagesByRoom[room.id] || [], decMap),
+            },
+          }));
+        }).catch(() => {});
       } catch (err) {
         console.error('Failed to fetch DM messages:', err);
         set({ isLoadingMessages: false });
@@ -312,8 +315,8 @@ export const useDMStore = create<DMState>((set, get) => ({
       };
     });
 
-    if (wasActive && typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('zerovc:nav-home', { detail: { target: 'friends' } }));
+    if (wasActive) {
+      emitNavHome('friends');
     }
 
     try {
@@ -342,34 +345,11 @@ export const useDMStore = create<DMState>((set, get) => ({
     const currentUser = useAuthStore.getState().user;
     if (!currentUser) return;
 
-    let replyInfo = undefined;
-    if (replyToId) {
-      const parentMsg = messages.find((m) => m.id === replyToId);
-      if (parentMsg) {
-        replyInfo = {
-          id: parentMsg.id,
-          author: parentMsg.author,
-          content: parentMsg.content,
-        };
-      }
-    }
-
-    const tempId = `temp-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
-    const filesToUpload = Array.isArray(file) ? file : file ? [file] : [];
-    const totalSize = filesToUpload.reduce((sum, f) => sum + f.size, 0);
-    const displayName = filesToUpload.length > 1 ? `${filesToUpload.length} arquivos` : filesToUpload[0]?.name || '';
-    const abortController = filesToUpload.length > 0 ? new AbortController() : null;
-
-    if (filesToUpload.length > 0 && abortController) {
-      useUploadStore.getState().startUpload({
-        id: tempId,
-        fileName: displayName,
-        fileSize: totalSize,
-        progress: 0,
-        abortController,
-        onCancel: () => get().removeMessageFromStore(tempId, activeRoom.id),
-      });
-    }
+    const replyInfo = resolveReplyInfo(messages, replyToId);
+    const { tempId, filesToUpload, totalSize, displayName, abortController } = createTempUploadContext(
+      file,
+      (id) => get().removeMessageFromStore(id, activeRoom.id)
+    );
 
     const tempMsg: DMMessage = {
       id: tempId,
@@ -419,57 +399,19 @@ export const useDMStore = create<DMState>((set, get) => ({
     });
 
     try {
-      let finalContent = content;
-      let e2eePayload: { encrypted: true; e2ee_ciphertext: string; e2ee_meta: any } | null = null;
-      const clientMsgId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `msg-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`;
-
-      if (filesToUpload.length > 0 && abortController) {
-        const urls = await uploadAttachmentFiles(filesToUpload, abortController.signal, (percent) => {
-          useUploadStore.getState().updateProgress(tempId, percent);
-        });
-        useUploadStore.getState().removeUpload(tempId);
-        const joinedUrls = urls.join('\n');
-        finalContent = finalContent ? `${finalContent}\n${joinedUrls}` : joinedUrls;
-      }
-
-      if (activeRoom.e2ee_enabled) {
-        let myDeviceId = deviceManager.getDeviceId() || (typeof localStorage !== 'undefined' ? localStorage.getItem('zerovc_device_id') : '') || '';
-        if (!myDeviceId || myDeviceId === 'my_device') {
-          try {
-            const curUserId = useAuthStore.getState().user?.id;
-            if (curUserId) {
-              myDeviceId = await deviceManager.ensureRegistered(curUserId, api.e2ee);
-            }
-          } catch {}
-        }
-        let rosterDevices: any[] = [];
-        try {
-          const rosterRes = await api.e2ee.getLatestRoster(activeRoom.id);
-          if (rosterRes && Array.isArray(rosterRes.devices)) {
-            rosterDevices = rosterRes.devices;
-          }
-        } catch {}
-
-        const encoded = await messageCodec.encodeMessage({
-          conversationId: activeRoom.id,
-          conversationType: 'dm',
-          currentEpoch: activeRoom.rotation_epoch || 1,
-          envelope: {
-            v: 1,
-            body: finalContent,
-            reply_to: replyToId,
-            attachments: attachments || [],
-          },
-          senderDeviceId: myDeviceId,
-          rosterDevices,
-        });
-
-        e2eePayload = {
-          encrypted: true,
-          e2ee_ciphertext: encoded.e2ee_ciphertext,
-          e2ee_meta: encoded.e2ee_meta,
-        };
-      }
+      const { finalContent, e2eePayload, clientMsgId } = await prepareOutgoingPayload({
+        conversationId: activeRoom.id,
+        conversationType: 'dm',
+        e2eeEnabled: activeRoom.e2ee_enabled,
+        rotationEpoch: activeRoom.rotation_epoch,
+        content,
+        attachments,
+        replyToId,
+        tempId,
+        filesToUpload,
+        abortController,
+        currentUserId: currentUser.id,
+      });
 
       const confirmedMsg = await api.dms.sendMessage(activeRoom.id, {
         content: e2eePayload ? '' : finalContent,
@@ -489,31 +431,9 @@ export const useDMStore = create<DMState>((set, get) => ({
       };
 
       set((state) => {
-        const replaceTemp = (list: DMMessage[]) => {
-          const confirmedIdx = list.findIndex((m) => m.id === confirmedMsg.id);
-          const tempIdx = list.findIndex((m) => m.id === tempId || m.tempId === tempId);
-
-          if (confirmedIdx !== -1) {
-            const copy = [...list];
-            copy[confirmedIdx] = { ...copy[confirmedIdx], ...readyMsg, status: 'sent' };
-            if (tempIdx !== -1 && tempIdx !== confirmedIdx) {
-              copy.splice(tempIdx, 1);
-            }
-            return copy;
-          }
-
-          if (tempIdx !== -1) {
-            const copy = [...list];
-            copy[tempIdx] = readyMsg;
-            return copy;
-          }
-
-          return [...list, readyMsg];
-        };
-
         const nextByRoom = { ...state.messagesByRoom };
         if (nextByRoom[activeRoom.id]) {
-          nextByRoom[activeRoom.id] = replaceTemp(nextByRoom[activeRoom.id]);
+          nextByRoom[activeRoom.id] = replaceTempMessage(nextByRoom[activeRoom.id], confirmedMsg.id, tempId, readyMsg);
         }
 
         const nextRooms = [...state.rooms];
@@ -526,7 +446,10 @@ export const useDMStore = create<DMState>((set, get) => ({
 
         return {
           rooms: nextRooms,
-          messages: state.activeRoom?.id === activeRoom.id ? replaceTemp(state.messages) : state.messages,
+          messages:
+            state.activeRoom?.id === activeRoom.id
+              ? replaceTempMessage(state.messages, confirmedMsg.id, tempId, readyMsg)
+              : state.messages,
           messagesByRoom: nextByRoom,
         };
       });
@@ -540,20 +463,17 @@ export const useDMStore = create<DMState>((set, get) => ({
       }
       console.error('Failed to send DM message:', err);
       set((state) => {
-        const markFailed = (list: DMMessage[]) =>
-          list.map((m) =>
-            m.id === tempId || m.tempId === tempId
-              ? { ...m, status: 'failed' as const, error: err.message || 'Falha ao enviar' }
-              : m
-          );
-
+        const errMsg = err.message || 'Falha ao enviar';
         const nextByRoom = { ...state.messagesByRoom };
         if (nextByRoom[activeRoom.id]) {
-          nextByRoom[activeRoom.id] = markFailed(nextByRoom[activeRoom.id]);
+          nextByRoom[activeRoom.id] = markTempMessageFailed(nextByRoom[activeRoom.id], tempId, errMsg);
         }
 
         return {
-          messages: state.activeRoom?.id === activeRoom.id ? markFailed(state.messages) : state.messages,
+          messages:
+            state.activeRoom?.id === activeRoom.id
+              ? markTempMessageFailed(state.messages, tempId, errMsg)
+              : state.messages,
           messagesByRoom: nextByRoom,
         };
       });
@@ -580,62 +500,10 @@ export const useDMStore = create<DMState>((set, get) => ({
 
   addMessage: (message: DMMessage) => {
     const currentUser = useAuthStore.getState().user;
+    let shouldFetchRooms = false;
     set((state) => {
-      const mergeIncomingDM = (list: DMMessage[]) => {
-        const exactIdx = list.findIndex((m) => m.id === message.id);
-        const tempIdx = list.findIndex(
-          (m) =>
-            m.status === 'sending' &&
-            m.author_id === message.author_id &&
-            (m.content === message.content ||
-              (Boolean(message.encrypted) && Boolean(m.encrypted)) ||
-              (m.uploadingFile && (message.content.includes(m.content) || !m.content)))
-        );
-
-        const next = [...list];
-        if (exactIdx !== -1) {
-          const existing = next[exactIdx];
-          const keepDecrypted = Boolean(message.encrypted && existing.decryption_status === 'decrypted' && existing.content);
-          next[exactIdx] = {
-            ...existing,
-            ...message,
-            content: keepDecrypted ? existing.content : message.content,
-            attachments: keepDecrypted ? existing.attachments : message.attachments,
-            decryption_status: keepDecrypted
-              ? 'decrypted'
-              : message.encrypted && !message.content
-              ? 'decrypting'
-              : message.decryption_status,
-            status: 'sent',
-          };
-        } else if (tempIdx !== -1) {
-          const existing = next[tempIdx];
-          const keepDecrypted = Boolean(message.encrypted && existing.decryption_status === 'decrypted' && existing.content);
-          next[tempIdx] = {
-            ...message,
-            content: keepDecrypted ? existing.content : message.content,
-            attachments: keepDecrypted ? existing.attachments : message.attachments,
-            decryption_status: keepDecrypted
-              ? 'decrypted'
-              : message.encrypted && !message.content
-              ? 'decrypting'
-              : message.decryption_status,
-            status: 'sent',
-            tempId: existing.tempId || existing.id,
-          };
-        } else {
-          next.push({
-            ...message,
-            decryption_status: message.encrypted && !message.content ? 'decrypting' : message.decryption_status,
-            status: 'sent',
-          });
-        }
-
-        return next.length > 100 ? next.slice(-100) : next;
-      };
-
       const roomMsgs = state.messagesByRoom[message.dm_room_id] || [];
-      const updatedRoomMsgs = mergeIncomingDM(roomMsgs);
+      const updatedRoomMsgs = mergeIncomingMessage(roomMsgs, message);
 
       const lru = setCachedMessagesLRU(
         state.messagesByRoom,
@@ -656,14 +524,12 @@ export const useDMStore = create<DMState>((set, get) => ({
         nextRooms.splice(roomIdx, 1);
         nextRooms.unshift(updatedRoom);
       } else {
-        setTimeout(() => {
-          get().fetchRooms();
-        }, 50);
+        shouldFetchRooms = true;
       }
 
       const isCurrentActive = state.activeRoom?.id === message.dm_room_id;
       const isViewingThisDM = isChatActiveNow('dm', message.dm_room_id);
-      const nextMessages = isCurrentActive ? mergeIncomingDM(state.messages) : state.messages;
+      const nextMessages = isCurrentActive ? mergeIncomingMessage(state.messages, message) : state.messages;
 
       if (isViewingThisDM) {
         if (message.author_id !== currentUser?.id) {
@@ -706,80 +572,47 @@ export const useDMStore = create<DMState>((set, get) => ({
       }
     });
 
+    if (shouldFetchRooms) {
+      void get().fetchRooms();
+    }
+
     if (message.encrypted) {
       messageCodec.decodeMessage(message).then((decoded) => {
-        set((state) => {
-          const updateMsg = (m: DMMessage) =>
-            m.id === message.id
-              ? {
-                  ...m,
-                  content: decoded.content,
-                  attachments: decoded.attachments as any,
-                  decryption_status: decoded.decryptionStatus,
-                }
-              : m;
-          return {
-            messages: state.activeRoom?.id === message.dm_room_id ? state.messages.map(updateMsg) : state.messages,
-            messagesByRoom: {
-              ...state.messagesByRoom,
-              [message.dm_room_id]: (state.messagesByRoom[message.dm_room_id] || []).map(updateMsg),
-            },
-          };
-        });
+        const decMap = new Map([[decoded.id, decoded]]);
+        set((state) => ({
+          messages: state.activeRoom?.id === message.dm_room_id ? applyDecodedToList(state.messages, decMap) : state.messages,
+          messagesByRoom: {
+            ...state.messagesByRoom,
+            [message.dm_room_id]: applyDecodedToList(state.messagesByRoom[message.dm_room_id] || [], decMap),
+          },
+        }));
       }).catch(() => {});
     }
   },
 
+  retryDecryptMessages: async (roomId: string, sessionId?: string) => {
+    const state = get();
+    const roomMsgs = state.messagesByRoom[roomId] || (state.activeRoom?.id === roomId ? state.messages : []);
+    await retryDecryptMessageList(roomMsgs, sessionId, (decMap) => {
+      set((s) => ({
+        messages: s.activeRoom?.id === roomId ? applyDecodedToList(s.messages, decMap) : s.messages,
+        messagesByRoom: {
+          ...s.messagesByRoom,
+          [roomId]: applyDecodedToList(s.messagesByRoom[roomId] || [], decMap),
+        },
+      }));
+    });
+  },
+
   handleDMReactionEvent: ({ message_id, dm_room_id, user_id, emoji, is_add }) => {
     set((state) => {
-      const updateMsgList = (list: DMMessage[]) =>
-        list.map((m) => {
-          if (m.id !== message_id) return m;
-          const reactions = [...(m.reactions || [])];
-          const rxIndex = reactions.findIndex((r) => r.emoji === emoji);
-
-          if (is_add) {
-            if (rxIndex > -1) {
-              const rx = reactions[rxIndex];
-              if (!rx.user_ids.includes(user_id)) {
-                reactions[rxIndex] = {
-                  ...rx,
-                  count: rx.count + 1,
-                  user_ids: [...rx.user_ids, user_id],
-                };
-              }
-            } else {
-              reactions.push({
-                emoji,
-                count: 1,
-                user_ids: [user_id],
-              });
-            }
-          } else {
-            if (rxIndex > -1) {
-              const rx = reactions[rxIndex];
-              const nextUsers = rx.user_ids.filter((id) => id !== user_id);
-              if (nextUsers.length === 0) {
-                reactions.splice(rxIndex, 1);
-              } else {
-                reactions[rxIndex] = {
-                  ...rx,
-                  count: Math.max(0, rx.count - 1),
-                  user_ids: nextUsers,
-                };
-              }
-            }
-          }
-          return { ...m, reactions };
-        });
-
       const nextMessagesByRoom = { ...state.messagesByRoom };
       if (nextMessagesByRoom[dm_room_id]) {
-        nextMessagesByRoom[dm_room_id] = updateMsgList(nextMessagesByRoom[dm_room_id]);
+        nextMessagesByRoom[dm_room_id] = applyReactionToList(nextMessagesByRoom[dm_room_id], message_id, user_id, emoji, is_add);
       }
 
       return {
-        messages: state.activeRoom?.id === dm_room_id ? updateMsgList(state.messages) : state.messages,
+        messages: state.activeRoom?.id === dm_room_id ? applyReactionToList(state.messages, message_id, user_id, emoji, is_add) : state.messages,
         messagesByRoom: nextMessagesByRoom,
       };
     });
@@ -813,6 +646,7 @@ export const useDMStore = create<DMState>((set, get) => ({
   },
 
   handlePinEvent: ({ message_id, room_id, is_pinned }) => {
+    let shouldFetchPinned = false;
     set((state) => {
       const updateMsgList = (list: DMMessage[]) =>
         list.map((m) => (m.id === message_id ? { ...m, is_pinned } : m));
@@ -822,41 +656,28 @@ export const useDMStore = create<DMState>((set, get) => ({
         nextMessagesByRoom[room_id] = updateMsgList(nextMessagesByRoom[room_id]);
       }
 
-      const currentPinned = state.pinnedMessagesByRoom[room_id] || [];
-      let nextPinned: DMMessage[];
-
-      if (is_pinned) {
-        const found =
+      const { nextPinned, shouldFetch } = computeNextPinnedMessages(
+        state.pinnedMessagesByRoom[room_id] || [],
+        message_id,
+        is_pinned,
+        () =>
           state.messagesByRoom[room_id]?.find((m) => m.id === message_id) ||
-          (state.activeRoom?.id === room_id ? state.messages.find((m) => m.id === message_id) : undefined);
-
-        if (found) {
-          const pinnedMsg = { ...found, is_pinned: true };
-          const alreadyInPinned = currentPinned.some((m) => m.id === message_id);
-          nextPinned = alreadyInPinned
-            ? currentPinned.map((m) => (m.id === message_id ? pinnedMsg : m))
-            : [pinnedMsg, ...currentPinned];
-        } else {
-          nextPinned = currentPinned;
-          setTimeout(() => {
-            get().fetchPinnedMessages(room_id);
-          }, 50);
-        }
-      } else {
-        nextPinned = currentPinned.filter((m) => m.id !== message_id);
-      }
-
-      const nextPinnedByRoom = {
-        ...state.pinnedMessagesByRoom,
-        [room_id]: nextPinned,
-      };
+          (state.activeRoom?.id === room_id ? state.messages.find((m) => m.id === message_id) : undefined)
+      );
+      if (shouldFetch) shouldFetchPinned = true;
 
       return {
         messages: state.activeRoom?.id === room_id ? updateMsgList(state.messages) : state.messages,
         messagesByRoom: nextMessagesByRoom,
-        pinnedMessagesByRoom: nextPinnedByRoom,
+        pinnedMessagesByRoom: {
+          ...state.pinnedMessagesByRoom,
+          [room_id]: nextPinned,
+        },
       };
     });
+    if (shouldFetchPinned) {
+      void get().fetchPinnedMessages(room_id);
+    }
   },
 
   editMessage: async (messageId: string, content: string) => {
@@ -927,33 +748,26 @@ export const useDMStore = create<DMState>((set, get) => ({
 
 // Retroactive decryption listener for imported Megolm sessions
 keyRequestManager.onSessionImported((conversationId, sessionId) => {
-  const state = useDMStore.getState();
-  const roomMsgs = state.messagesByRoom[conversationId] || [];
-  const undecrypted = roomMsgs.filter(
-    (m) => m.encrypted && m.e2ee_meta?.session_id === sessionId && m.decryption_status === 'undecryptable'
-  );
+  void useDMStore.getState().retryDecryptMessages(conversationId, sessionId);
+});
 
-  for (const msg of undecrypted) {
-    messageCodec.decodeMessage(msg).then((decoded) => {
-      useDMStore.setState((s) => {
-        const updateMsg = (m: DMMessage) =>
-          m.id === msg.id
-            ? {
-                ...m,
-                content: decoded.content,
-                attachments: decoded.attachments as any,
-                decryption_status: decoded.decryptionStatus,
-              }
-            : m;
-        return {
-          messages: s.activeRoom?.id === conversationId ? s.messages.map(updateMsg) : s.messages,
-          messagesByRoom: {
-            ...s.messagesByRoom,
-            [conversationId]: (s.messagesByRoom[conversationId] || []).map(updateMsg),
-          },
-        };
-      });
-    }).catch(() => {});
-  }
+registerSessionReset(() => {
+  roomLruOrder.length = 0;
+  useDMStore.setState({
+    rooms: [],
+    activeRoom: null,
+    messages: [],
+    unreadRooms: new Set(),
+    roomUnreadCounts: {},
+    firstUnreadMessageIdByRoom: {},
+    messagesByRoom: {},
+    pinnedMessagesByRoom: {},
+    isLoadingPinned: {},
+    hasMoreByRoom: {},
+    fetchedRooms: {},
+    isLoadingRooms: false,
+    isLoadingMessages: false,
+    isLoadingMoreMessages: false,
+  });
 });
 

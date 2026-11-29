@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { PlusCircle, SendHorizontal, Smile, X, FileText, UploadCloud, Hash, Volume2, Lock, Mic, Terminal, Bot, Sparkles, CornerDownLeft, AlertCircle, AlertTriangle, Clock } from 'lucide-react';
 import { Channel, Message } from '../../types';
 import { socket } from '../../lib/socket';
-import { api, formatAssetUrl } from '../../lib/api';
+import { formatAssetUrl } from '../../lib/api';
 import { LimitAlertModal } from '../Modals/LimitAlertModal';
 import { EmojiAndGifPicker } from './EmojiAndGifPicker';
 import { VoiceRecorder } from './VoiceRecorder';
@@ -24,7 +24,15 @@ import {
   AttachmentMedia,
   AttachmentTitle,
 } from '@/components/ui/attachment';
-import { SLASH_COMMANDS, parseSlashCommand, SlashOption, SlashCommand, validateSlashOption } from '../../lib/slashCommands';
+import {
+  SLASH_COMMANDS,
+  parseSlashCommand,
+  SlashOption,
+  SlashCommand,
+  validateSlashOption,
+  checkSlashCommandPermission,
+  dispatchSlashCommand,
+} from '../../lib/slashCommands';
 
 interface MentionSuggestionItem {
   id: string;
@@ -143,12 +151,33 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   const [isRecordingVoice, setIsRecordingVoice] = useState(false);
   const [limitAlert, setLimitAlert] = useState<{ title: string; message: string; detail?: string } | null>(null);
 
-  // Command Error Feedback Banner & Screen Shake State
+  const slashPermissionContext = useMemo(
+    () => ({
+      contextType,
+      canManageMessages,
+      canKick,
+      canBan,
+      canSendTTS,
+    }),
+    [contextType, canManageMessages, canKick, canBan, canSendTTS]
+  );
+
+  // Command Error Feedback Banner & Local Composer Shake State
   const [commandError, setCommandError] = useState<{
     title: string;
     message: string;
     field?: string;
   } | null>(null);
+  const [isErrorShaking, setIsErrorShaking] = useState(false);
+  const errorShakeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (errorShakeTimerRef.current !== null) {
+        window.clearTimeout(errorShakeTimerRef.current);
+      }
+    };
+  }, []);
 
   const triggerErrorShake = useCallback(() => {
     const isReduced =
@@ -157,15 +186,17 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
     if (isReduced) return;
 
-    const target = document.getElementById('root') || document.body;
-    if (target) {
-      target.classList.remove('animate-screen-shake');
-      void target.offsetWidth;
-      target.classList.add('animate-screen-shake');
-      setTimeout(() => {
-        target.classList.remove('animate-screen-shake');
-      }, 400);
+    if (errorShakeTimerRef.current !== null) {
+      window.clearTimeout(errorShakeTimerRef.current);
     }
+    setIsErrorShaking(false);
+    requestAnimationFrame(() => {
+      setIsErrorShaking(true);
+      errorShakeTimerRef.current = window.setTimeout(() => {
+        setIsErrorShaking(false);
+        errorShakeTimerRef.current = null;
+      }, 400);
+    });
   }, []);
 
   // Rate limit / cooldown per command (3 seconds) to prevent command spam
@@ -458,54 +489,32 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   }, [activeSlash?.activeOptionName, activeSlash]);
 
   // Auto-scroll selected autocomplete items into view as user navigates with Arrow keys
+  const prevScrollIndicesRef = useRef<number[]>([]);
   useEffect(() => {
-    if (selectedSlashIndex >= 0 && slashListRef.current) {
-      const el = slashListRef.current.children[selectedSlashIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [selectedSlashIndex]);
-
-  useEffect(() => {
-    if (slashChoiceIndex >= 0 && slashChoiceListRef.current) {
-      const el = slashChoiceListRef.current.children[slashChoiceIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [slashChoiceIndex]);
-
-  useEffect(() => {
-    if (slashUserIndex >= 0 && slashUserListRef.current) {
-      const el = slashUserListRef.current.children[slashUserIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [slashUserIndex]);
-
-  useEffect(() => {
-    if (selectedOptionIndex >= 0 && slashOptionsListRef.current) {
-      const el = slashOptionsListRef.current.children[selectedOptionIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [selectedOptionIndex]);
-
-  useEffect(() => {
-    if (selectedChannelIndex >= 0 && channelListRef.current) {
-      const el = channelListRef.current.children[selectedChannelIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [selectedChannelIndex]);
-
-  useEffect(() => {
-    if (selectedEmojiIndex >= 0 && emojiListRef.current) {
-      const el = emojiListRef.current.children[selectedEmojiIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [selectedEmojiIndex]);
-
-  useEffect(() => {
-    if (selectedMentionIndex >= 0 && mentionListRef.current) {
-      const el = mentionListRef.current.children[selectedMentionIndex] as HTMLElement;
-      el?.scrollIntoView({ block: 'nearest' });
-    }
-  }, [selectedMentionIndex]);
+    const pairs: Array<[React.RefObject<HTMLDivElement | null>, number]> = [
+      [slashListRef, selectedSlashIndex],
+      [slashChoiceListRef, slashChoiceIndex],
+      [slashUserListRef, slashUserIndex],
+      [slashOptionsListRef, selectedOptionIndex],
+      [channelListRef, selectedChannelIndex],
+      [emojiListRef, selectedEmojiIndex],
+      [mentionListRef, selectedMentionIndex],
+    ];
+    pairs.forEach(([ref, idx], i) => {
+      if (idx !== prevScrollIndicesRef.current[i] && idx >= 0 && ref.current) {
+        (ref.current.children[idx] as HTMLElement | undefined)?.scrollIntoView({ block: 'nearest' });
+      }
+      prevScrollIndicesRef.current[i] = idx;
+    });
+  }, [
+    selectedSlashIndex,
+    slashChoiceIndex,
+    slashUserIndex,
+    selectedOptionIndex,
+    selectedChannelIndex,
+    selectedEmojiIndex,
+    selectedMentionIndex,
+  ]);
 
   // Compute filtered slash commands suggestions (when typing / in standard input)
   const slashSuggestions = useMemo(() => {
@@ -526,11 +535,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     const list: SlashSuggestionItem[] = [];
 
     for (const cmd of SLASH_COMMANDS) {
-      if (cmd.guildOnly && contextType !== 'channel') continue;
-      if (cmd.requiredPermission === 'manage_messages' && !canManageMessages) continue;
-      if (cmd.requiredPermission === 'kick_members' && !canKick) continue;
-      if (cmd.requiredPermission === 'ban_members' && !canBan) continue;
-      if (cmd.requiredPermission === 'send_tts' && !canSendTTS) continue;
+      if (!checkSlashCommandPermission(cmd, slashPermissionContext).allowed) continue;
 
       if (cmd.subcommands && cmd.subcommands.length > 0) {
         for (const sub of cmd.subcommands) {
@@ -578,7 +583,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     }
 
     return list.slice(0, 50);
-  }, [activeSlash, content, contextType, mentionQuery, emojiQuery, channelQuery, canManageMessages, canKick, canBan, canSendTTS, canUseCommands]);
+  }, [activeSlash, content, contextType, mentionQuery, emojiQuery, channelQuery, slashPermissionContext, canUseCommands]);
 
   const allAvailableEmojis = useMemo(() => {
     const list: any[] = [];
@@ -888,45 +893,10 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     }
 
     // Check guild-only & permissions
-    if (activeSlash.command.guildOnly && contextType !== 'channel') {
+    const permCheck = checkSlashCommandPermission(activeSlash.command, slashPermissionContext);
+    if (!permCheck.allowed && permCheck.error) {
       triggerErrorShake();
-      setCommandError({
-        title: 'Comando Indisponível',
-        message: 'Este comando só pode ser utilizado dentro de canais de servidor.',
-      });
-      return;
-    }
-
-    if (activeSlash.command.requiredPermission === 'manage_messages' && !canManageMessages) {
-      triggerErrorShake();
-      setCommandError({
-        title: 'Permissão Negada',
-        message: 'Você precisa de um cargo com a permissão "Gerenciar Mensagens" para usar este comando.',
-      });
-      return;
-    }
-    if (activeSlash.command.requiredPermission === 'kick_members' && !canKick) {
-      triggerErrorShake();
-      setCommandError({
-        title: 'Permissão Negada',
-        message: 'Você precisa de um cargo com a permissão "Expulsar Membros" para usar este comando.',
-      });
-      return;
-    }
-    if (activeSlash.command.requiredPermission === 'ban_members' && !canBan) {
-      triggerErrorShake();
-      setCommandError({
-        title: 'Permissão Negada',
-        message: 'Você precisa de um cargo com a permissão "Banir Membros" para usar este comando.',
-      });
-      return;
-    }
-    if (activeSlash.command.requiredPermission === 'send_tts' && !canSendTTS) {
-      triggerErrorShake();
-      setCommandError({
-        title: 'Permissão Negada',
-        message: 'Você precisa da permissão "Permitir TTS" no seu cargo ou neste canal para usar este comando.',
-      });
+      setCommandError(permCheck.error);
       return;
     }
 
@@ -1023,13 +993,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       setContent('');
       setCommandError(null);
 
-      if (contextType === 'channel' && channel?.id) {
-        await api.commands.executeChannelCommand(channel.id, payload);
-      } else if (contextType === 'dm' && channel?.id) {
-        await api.commands.executeDMRoomCommand(channel.id, payload);
-      } else if (contextType === 'dm_group' && channel?.id) {
-        await api.commands.executeDMGroupCommand(channel.id, payload);
-      }
+      await dispatchSlashCommand(contextType, channel?.id, payload);
     } catch (err: any) {
       console.error('Failed to execute slash command:', err);
       triggerErrorShake();
@@ -1172,45 +1136,10 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       }
 
       const cmdDef = SLASH_COMMANDS.find((c) => c.name === parsed.command);
-      if (cmdDef?.guildOnly && contextType !== 'channel') {
+      const permCheck = checkSlashCommandPermission(cmdDef, slashPermissionContext);
+      if (!permCheck.allowed && permCheck.error) {
         triggerErrorShake();
-        setCommandError({
-          title: 'Comando Indisponível',
-          message: 'Este comando só pode ser utilizado dentro de canais de servidor.',
-        });
-        return;
-      }
-
-      if (cmdDef?.requiredPermission === 'manage_messages' && !canManageMessages) {
-        triggerErrorShake();
-        setCommandError({
-          title: 'Permissão Negada',
-          message: 'Você precisa de um cargo com a permissão "Gerenciar Mensagens" para usar este comando.',
-        });
-        return;
-      }
-      if (cmdDef?.requiredPermission === 'kick_members' && !canKick) {
-        triggerErrorShake();
-        setCommandError({
-          title: 'Permissão Negada',
-          message: 'Você precisa de um cargo com a permissão "Expulsar Membros" para usar este comando.',
-        });
-        return;
-      }
-      if (cmdDef?.requiredPermission === 'ban_members' && !canBan) {
-        triggerErrorShake();
-        setCommandError({
-          title: 'Permissão Negada',
-          message: 'Você precisa de um cargo com a permissão "Banir Membros" para usar este comando.',
-        });
-        return;
-      }
-      if (cmdDef?.requiredPermission === 'send_tts' && !canSendTTS) {
-        triggerErrorShake();
-        setCommandError({
-          title: 'Permissão Negada',
-          message: 'Você precisa da permissão "Permitir TTS" no seu cargo ou neste canal para usar este comando.',
-        });
+        setCommandError(permCheck.error);
         return;
       }
 
@@ -1267,13 +1196,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
             subcommand: parsed.subcommand,
             args: parsed.args,
           };
-          if (contextType === 'channel' && channel?.id) {
-            await api.commands.executeChannelCommand(channel.id, payload);
-          } else if (contextType === 'dm' && channel?.id) {
-            await api.commands.executeDMRoomCommand(channel.id, payload);
-          } else if (contextType === 'dm_group' && channel?.id) {
-            await api.commands.executeDMGroupCommand(channel.id, payload);
-          }
+          await dispatchSlashCommand(contextType, channel?.id, payload);
           setContent('');
           setSelectedFiles([]);
           setShowEmojiPicker(false);
@@ -1663,7 +1586,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   return (
     <div
       style={{ paddingBottom: 'max(env(safe-area-inset-bottom, 0px), 0.75rem)' }}
-      className="px-3 md:px-4 pt-0 bg-background-dark relative select-none"
+      className={`px-3 md:px-4 pt-0 bg-background-dark relative select-none ${isErrorShaking ? 'animate-screen-shake' : ''}`}
     >
       {/* 1. Slash Commands (/) Initial Autocomplete Suggestions Popup */}
       {slashSuggestions.length > 0 && !activeSlash && (
@@ -1949,14 +1872,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
                 </span>
               </div>
               <div className="space-y-0.5 mt-1 max-h-48 overflow-y-auto no-scrollbar">
-                {SLASH_COMMANDS.filter((cmd) => {
-                  if (cmd.guildOnly && contextType !== 'channel') return false;
-                  if (cmd.requiredPermission === 'manage_messages' && !canManageMessages) return false;
-                  if (cmd.requiredPermission === 'kick_members' && !canKick) return false;
-                  if (cmd.requiredPermission === 'ban_members' && !canBan) return false;
-                  if (cmd.requiredPermission === 'send_tts' && !canSendTTS) return false;
-                  return true;
-                }).map((cmd) => {
+                {SLASH_COMMANDS.filter((cmd) => checkSlashCommandPermission(cmd, slashPermissionContext).allowed).map((cmd) => {
                   const badge = getSlashParamsBadge(cmd.options);
                   return (
                     <button

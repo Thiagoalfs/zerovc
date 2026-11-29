@@ -21,6 +21,7 @@ import {
 import { showAlert } from './confirmModalStore';
 import { useAuthStore } from './authStore';
 import { useGuildStore } from './guildStore';
+import { registerSessionReset } from './sessionReset';
 
 export type VoiceType = 'guild' | 'dm' | 'group';
 
@@ -46,7 +47,6 @@ interface VoiceState {
   deafenedUserIds: string[];
   userVolumes: Record<string, number>;
   streamVolumes: Record<string, number>;
-  participantVolumes: Record<string, number>;
   watchedParticipantId: string | null;
   watchedParticipantIds: string[];
   voiceError: string | null;
@@ -68,7 +68,6 @@ interface VoiceState {
   toggleCamera: () => Promise<void>;
   setUserVolume: (userId: string, volume: number) => void;
   setStreamVolume: (userId: string, volume: number) => void;
-  setParticipantVolume: (userId: string, volume: number) => void;
   startScreenShare: (
     sourceId?: string,
     config?: { resolution?: '480p' | '720p' | '1080p'; fps?: 15 | 30 | 60; includeAudio?: boolean },
@@ -472,7 +471,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
     deafenedUserIds: [],
     userVolumes: initialUserVolumes,
     streamVolumes: initialStreamVolumes,
-    participantVolumes: initialUserVolumes,
     watchedParticipantId: null,
     watchedParticipantIds: [],
 
@@ -953,7 +951,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         [userId]: volume,
       };
       saveUserVolumesToStorage(updated);
-      set({ userVolumes: updated, participantVolumes: updated });
+      set({ userVolumes: updated });
     },
 
     setStreamVolume: (userId: string, volume: number) => {
@@ -964,10 +962,6 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       };
       saveStreamVolumesToStorage(updated);
       set({ streamVolumes: updated });
-    },
-
-    setParticipantVolume: (userId: string, volume: number) => {
-      get().setUserVolume(userId, volume);
     },
 
     startScreenShare: async (
@@ -1051,3 +1045,29 @@ if (typeof window !== 'undefined') {
   };
   window.addEventListener('beforeunload', cleanupVoiceOnUnload);
 }
+
+registerSessionReset(async () => {
+  await useVoiceStore.getState().leaveVoice();
+  useVoiceStore.setState({
+    voiceType: null,
+    currentChannelId: null,
+    currentGuildId: null,
+    dmRoomId: null,
+    dmRecipient: null,
+    dmGroupId: null,
+    dmGroup: null,
+    isConnected: false,
+    isConnecting: false,
+    connectedAt: null,
+    isServerMuted: false,
+    isServerDeafened: false,
+    isScreensharing: false,
+    isCameraOn: false,
+    participants: [],
+    speakingUserIds: [],
+    deafenedUserIds: [],
+    watchedParticipantId: null,
+    watchedParticipantIds: [],
+    voiceError: null,
+  });
+});

@@ -51,6 +51,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
     <div
       onClick={onClick}
       onContextMenu={onContextMenu}
+      title={title}
       className={`relative flex-shrink-0 select-none ${onClick ? 'cursor-pointer' : ''} ${className}`}
     >
       <div

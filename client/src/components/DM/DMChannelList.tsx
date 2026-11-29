@@ -1,20 +1,18 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Users, Plus, MessageSquare, User as UserIcon, Phone, UserPlus, UserMinus, Ban, Copy, Check, CheckCheck, Server, X, LogOut, Edit3, Camera } from 'lucide-react';
+import { Users, Plus, UserPlus, Copy, Check, CheckCheck, X, LogOut, Edit3, Camera } from 'lucide-react';
 import { useDMStore } from '../../stores/dmStore';
 import { useDMGroupStore } from '../../stores/dmGroupStore';
-import { useGuildStore } from '../../stores/guildStore';
 import { useFriendStore } from '../../stores/friendStore';
 import { useAuthStore } from '../../stores/authStore';
-import { useCallStore } from '../../stores/callStore';
 import { DMRoom, DMGroup, User } from '../../types';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { UserBar } from '../Sidebar/UserBar';
 import { SidebarResizer } from '../Sidebar/SidebarResizer';
 import { ContextMenu } from '../ContextMenu/ContextMenu';
-import { useContextMenu, ContextMenuItem } from '../ContextMenu/useContextMenu';
+import { ContextMenuItem } from '../ContextMenu/useContextMenu';
+import { useUserContextMenu } from '../../hooks/useUserContextMenu';
 import { api, formatAssetUrl } from '../../lib/api';
 import { UserAvatar } from '../Common/UserAvatar';
-import { copyToClipboard } from '../../utils/clipboard';
 import { AddDMGroupMembersModal } from '../Modals/AddDMGroupMembersModal';
 import { EditDMGroupNameModal } from '../Modals/EditDMGroupNameModal';
 import { ImageCropModal } from '../Modals/ImageCropModal';
@@ -44,12 +42,10 @@ export const DMChannelList: React.FC<DMChannelListProps> = ({
   onCloseMobileDrawer,
 }) => {
   const { user: currentUser } = useAuthStore();
-  const { rooms, activeRoom, selectRoom, fetchRooms, roomUnreadCounts, unreadRooms, openDMWithUser, markRoomAsRead, closeRoom } = useDMStore();
+  const { rooms, activeRoom, selectRoom, fetchRooms, roomUnreadCounts, unreadRooms, markRoomAsRead, closeRoom } = useDMStore();
   const { groups, activeGroup, selectGroup, fetchGroups, groupUnreadCounts, unreadGroups, markGroupAsRead, leaveGroup, updateGroup } = useDMGroupStore();
-  const { guilds } = useGuildStore();
-  const { friends, incoming, fetchFriends, sendRequest, removeFriend } = useFriendStore();
-  const { startCall } = useCallStore();
-  const { menu, openContextMenu, closeContextMenu } = useContextMenu();
+  const { incoming } = useFriendStore();
+  const { menu, openContextMenu, closeContextMenu, handleUserContextMenu } = useUserContextMenu();
   const [copiedUserId, setCopiedUserId] = useState<string | null>(null);
   const channelListWidth = useSettingsStore((s) => s.channelListWidth);
 
@@ -147,187 +143,20 @@ export const DMChannelList: React.FC<DMChannelListProps> = ({
     await closeRoom(roomId);
   };
 
-  const handleUserContextMenu = (e: React.MouseEvent, targetUser?: User, roomId?: string) => {
+  const handleDMUserContextMenu = (e: React.MouseEvent, targetUser?: User, roomId?: string) => {
     if (!targetUser) return;
-    const isMe = targetUser.id === currentUser?.id;
-    const friendship = friends.find(
-      (f) => (f.friend?.id === targetUser.id || f.user?.id === targetUser.id)
-    );
-    const isFriend = !!friendship && friendship.status === 'accepted';
-    const unreadCount = roomId ? (roomUnreadCounts[roomId] || (unreadRooms.has(roomId) ? 1 : 0)) : 0;
-
-    // Submenu para convidar para servidor
-    const inviteSubmenu: ContextMenuItem[] = (guilds || []).map((g) => ({
-      label: g.name,
-      icon: <Server className="w-3.5 h-3.5" />,
-      onClick: async () => {
-        try {
-          const invite = await api.guilds.createInvite(g.id);
-          const r = roomId ? { id: roomId } : await openDMWithUser(targetUser.id);
-          const inviteLink = `${window.location.origin}/invite/${invite.code}`;
-          await api.dms.sendMessage(r.id, { content: `Aqui está o convite para o servidor **${g.name}**:\n${inviteLink}` });
-          showAlert({ title: 'Convite enviado', message: `Convite para o servidor "${g.name}" enviado com sucesso na DM de @${targetUser.username}!`, variant: 'success' });
-        } catch (err: any) {
-          showAlert({ title: 'Erro', message: err?.message || 'Erro ao enviar convite para o servidor', variant: 'danger' });
+    handleUserContextMenu(e, targetUser, {
+      onOpenUserProfile,
+      dmRoomId: roomId,
+      contextType: 'dm',
+      onMarkDMRead: (id) => markRoomAsRead(id),
+      onCloseDM: (id) => {
+        if (activeRoom?.id === id) {
+          onSelectFriends();
         }
+        void closeRoom(id);
       },
-    }));
-
-    const items: ContextMenuItem[] = [
-      ...(roomId
-        ? [
-            {
-              id: 'mark-dm-read',
-              label: 'Marcar como Lido',
-              icon: <CheckCheck className="w-4 h-4" />,
-              disabled: unreadCount === 0,
-              onClick: () => {
-                if (roomId) markRoomAsRead(roomId);
-              },
-            },
-            {
-              id: 'close-dm',
-              label: 'Fechar DM',
-              icon: <X className="w-4 h-4" />,
-              onClick: () => {
-                if (roomId) {
-                  if (activeRoom?.id === roomId) {
-                    onSelectFriends();
-                  }
-                  closeRoom(roomId);
-                }
-              },
-            },
-            {
-              separator: true,
-              label: '',
-            },
-          ]
-        : []),
-      {
-        id: 'view-profile',
-        label: 'Ver Perfil',
-        icon: <UserIcon className="w-4 h-4" />,
-        onClick: () => {
-          onOpenUserProfile?.(targetUser, { x: e.clientX, y: e.clientY });
-        },
-      },
-      ...(!isMe
-        ? [
-            {
-              id: 'start-call',
-              label: 'Ligar',
-              icon: <Phone className="w-4 h-4 text-emerald-400" />,
-              onClick: async () => {
-                try {
-                  const r = roomId ? { id: roomId } : await openDMWithUser(targetUser.id);
-                  await startCall(r.id, targetUser);
-                } catch (err: any) {
-                  showAlert({ title: 'Erro na chamada', message: err?.message || 'Erro ao iniciar chamada', variant: 'danger' });
-                }
-              },
-            },
-          ]
-        : []),
-      ...(guilds.length > 0 && !isMe
-        ? [
-            {
-              id: 'invite-to-server',
-              label: 'Convidar para Servidor',
-              icon: <Server className="w-4 h-4 text-brand-400" />,
-              subItems: inviteSubmenu,
-            },
-          ]
-        : []),
-      {
-        separator: true,
-        label: '',
-      },
-      ...(!isMe
-        ? [
-            isFriend
-              ? {
-                  id: 'remove-friend',
-                  label: 'Remover Amigo',
-                  icon: <UserMinus className="w-4 h-4" />,
-                  variant: 'danger' as const,
-                  onClick: async () => {
-                    const ok = await showConfirm({
-                      title: 'Remover amigo',
-                      message: `Tem certeza que deseja remover @${targetUser.username} dos seus amigos?`,
-                      confirmText: 'Remover',
-                      variant: 'danger',
-                    });
-                    if (ok) {
-                      try {
-                        if (friendship) await removeFriend(friendship.id);
-                      } catch (err: any) {
-                        showAlert({ title: 'Erro', message: err?.message || 'Erro ao remover amigo', variant: 'danger' });
-                      }
-                    }
-                  },
-                }
-              : {
-                  id: 'add-friend',
-                  label: 'Adicionar Amigo',
-                  icon: <UserPlus className="w-4 h-4 text-online" />,
-                  onClick: async () => {
-                    try {
-                      await sendRequest(targetUser.username);
-                      showAlert({ title: 'Pedido enviado', message: `Pedido de amizade enviado para @${targetUser.username}!`, variant: 'success' });
-                    } catch (err: any) {
-                      showAlert({ title: 'Erro', message: err?.message || 'Erro ao enviar pedido de amizade', variant: 'danger' });
-                    }
-                  },
-                },
-            {
-              id: 'block-user',
-              label: 'Bloquear',
-              icon: <Ban className="w-4 h-4" />,
-              variant: 'danger' as const,
-              onClick: async () => {
-                const confirmed = await showConfirm({
-                  title: 'Bloquear Usuário',
-                  message: `Tem certeza que deseja bloquear @${targetUser.username}? Vocês não poderão mais trocar mensagens nem ver o status um do outro.`,
-                  confirmText: 'Bloquear',
-                  variant: 'danger',
-                });
-                if (confirmed) {
-                  try {
-                    await api.users.block(targetUser.id);
-                    await fetchFriends();
-                    showAlert({
-                      title: 'Usuário Bloqueado',
-                      message: `Usuário @${targetUser.username} foi bloqueado com sucesso.`,
-                      variant: 'info',
-                    });
-                  } catch (err: any) {
-                    showAlert({
-                      title: 'Erro ao Bloquear',
-                      message: err?.message || 'Erro ao bloquear usuário',
-                      variant: 'danger',
-                    });
-                  }
-                }
-              },
-            },
-            {
-              separator: true,
-              label: '',
-            },
-          ]
-        : []),
-      {
-        id: 'copy-user-id',
-        label: 'Copiar ID de Usuário',
-        icon: <Copy className="w-4 h-4" />,
-        onClick: () => {
-          copyToClipboard(targetUser.id);
-        },
-      },
-    ];
-
-    openContextMenu(e, items, targetUser.display_name || `@${targetUser.username}`);
+    });
   };
 
   const handleGroupContextMenu = (e: React.MouseEvent, group: DMGroup) => {
@@ -533,7 +362,7 @@ export const DMChannelList: React.FC<DMChannelListProps> = ({
                     <div key={`dm-${room.id}`} className="relative group/dm">
                       <button
                         onClick={() => handleSelectRoom(room)}
-                        onContextMenu={(e) => handleUserContextMenu(e, recipient, room.id)}
+                        onContextMenu={(e) => handleDMUserContextMenu(e, recipient, room.id)}
                         className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-sm font-semibold transition-colors cursor-pointer group ${
                           isSelected
                             ? 'bg-white/10 text-white'

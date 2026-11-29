@@ -1,15 +1,7 @@
 import React, { useMemo, useEffect, useState, useRef } from 'react';
 import { formatDateLong } from '../../utils/date';
 import {
-  Shield,
   Calendar,
-  Gamepad2,
-  Music,
-  Tv,
-  Radio,
-  Trophy,
-  Sparkles,
-  Volume2,
   Maximize2,
   Send,
   AlertTriangle,
@@ -21,8 +13,9 @@ import { useGuildStore } from '../../stores/guildStore';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useDMStore } from '../../stores/dmStore';
 import { formatAssetUrl } from '../../lib/api';
-import { getUserActivity, useActivityElapsedTime, getActivityColorClass } from '../../utils/userActivity';
+import { getUserActivity } from '../../utils/userActivity';
 import { getStatusColor } from '../../utils/userStatus';
+import { UserActivityCard } from './UserActivityCard';
 import { UserRolesSection } from './UserRolesSection';
 import { MODAL_CATEGORY_SUBTITLE_CLASS } from '@/constants/modalTypography';
 import { AvatarImage } from '../Common/AvatarImage';
@@ -70,8 +63,6 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
   const activity = useMemo(() => {
     return getUserActivity(user, currentUser, guilds, guildVoiceStates);
   }, [user, currentUser, guilds, guildVoiceStates, isVoiceConnected, currentVoiceChannelId]);
-
-  const elapsedTime = useActivityElapsedTime(activity, user?.id);
 
   const popoverStyle: React.CSSProperties = useMemo(() => {
     if (!position || typeof window === 'undefined' || window.innerWidth < 640) {
@@ -276,50 +267,7 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
               )}
             </div>
 
-            {/* Atividade Category - Sleek Minimal Layout without box */}
-            {activity && (
-              <div className="space-y-1.5 animate-in fade-in">
-                <span className={MODAL_CATEGORY_SUBTITLE_CLASS}>
-                  {activity.header || 'Atividade'}
-                </span>
-                <div className="flex items-center gap-3 py-1">
-                  {activity.icon_url ? (
-                    <img
-                      src={formatAssetUrl(activity.icon_url)}
-                      alt=""
-                      className="w-10 h-10 rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm"
-                    />
-                  ) : (
-                    <div className="w-10 h-10 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0">
-                      {activity.kind === 'game' ? <Gamepad2 className="w-5 h-5 text-emerald-400" /> :
-                       activity.kind === 'music' ? <Music className="w-5 h-5 text-emerald-400" /> :
-                       activity.kind === 'call' ? <Volume2 className="w-5 h-5 text-emerald-400 animate-pulse" /> :
-                       activity.type === 'watching' ? <Tv className="w-5 h-5 text-indigo-400" /> :
-                       activity.type === 'streaming' ? <Radio className="w-5 h-5 text-purple-400" /> :
-                       activity.type === 'competing' ? <Trophy className="w-5 h-5 text-amber-400" /> :
-                       <Sparkles className="w-5 h-5 text-brand-400" />}
-                    </div>
-                  )}
-                  <div className="min-w-0 flex-1 flex flex-col justify-center">
-                    <div className="text-xs font-bold text-white truncate flex items-center gap-1">
-                      {activity.emoji && <span>{activity.emoji}</span>}
-                      <span>{activity.name}</span>
-                    </div>
-                    {elapsedTime && (
-                      <div className={`text-[10.5px] truncate font-medium ${getActivityColorClass(activity)}`}>
-                        {elapsedTime}
-                      </div>
-                    )}
-                    {activity.details && (
-                      <div className="text-[11px] text-gray-300 truncate mt-0.5">{activity.details}</div>
-                    )}
-                    {activity.state && !elapsedTime && (
-                      <div className="text-[10px] text-gray-400 truncate mt-0.5">{activity.state}</div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
+            <UserActivityCard activity={activity} userId={user.id} size="sm" />
 
             {/* About Me / Bio */}
             {user.bio && user.bio.trim().length > 0 ? (

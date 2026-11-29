@@ -1,6 +1,7 @@
-﻿import { create } from 'zustand';
+import { create } from 'zustand';
 import { FavoriteGIF } from '../types';
 import { api } from '../lib/api';
+import { registerSessionReset } from './sessionReset';
 
 interface FavoriteGifState {
   favoriteGifs: FavoriteGIF[];
@@ -86,3 +87,11 @@ export const useFavoriteGifStore = create<FavoriteGifState>((set, get) => ({
     }
   },
 }));
+
+registerSessionReset(() => {
+  useFavoriteGifStore.setState({
+    favoriteGifs: [],
+    isLoading: false,
+    hasLoaded: false,
+  });
+});
