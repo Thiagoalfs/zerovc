@@ -1,5 +1,3 @@
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -38,14 +36,74 @@ impl Drop for ActiveGuard {
     }
 }
 
+#[cfg(unix)]
+fn fill_os_random(buf: &mut [u8]) {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom").expect("OS CSPRNG (/dev/urandom) unavailable");
+    f.read_exact(buf).expect("Failed to read OS CSPRNG");
+}
+
+#[cfg(windows)]
+fn fill_os_random(buf: &mut [u8]) {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    assert_eq!(status, 0, "OS CSPRNG (BCryptGenRandom) unavailable");
+}
+
 fn generate_token() -> String {
-    let a = RandomState::new().build_hasher().finish();
-    let b = RandomState::new().build_hasher().finish();
-    format!("{:016x}{:016x}", a, b)
+    let mut bytes = [0u8; 16];
+    fill_os_random(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_preview_token(request: &str) -> Option<&str> {
+    let first_line = request.lines().next()?;
+    let mut parts = first_line.split_whitespace();
+    if parts.next()? != "GET" {
+        return None;
+    }
+    let raw_path = parts.next()?;
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let tok = path.strip_prefix("/preview/")?;
+    if tok.is_empty() || tok.contains('/') {
+        return None;
+    }
+    Some(tok)
 }
 
 impl PreviewHub {
-    pub async fn start(stop: Arc<AtomicBool>) -> Result<(Self, u16, String), String> {
+    pub async fn start(mut stop_rx: watch::Receiver<bool>) -> Result<(Self, u16, String), String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed to bind local preview server: {}", e))?;
@@ -66,25 +124,29 @@ impl PreviewHub {
             tx: tx.clone(),
         };
 
-        let expected_path = format!("GET /preview/{} ", token);
+        let expected_token = token.clone();
         tokio::spawn(async move {
             loop {
-                if stop.load(Ordering::Relaxed) {
+                if *stop_rx.borrow() {
                     break;
                 }
                 tokio::select! {
                     accept_res = listener.accept() => {
                         let Ok((socket, _)) = accept_res else { break; };
-                        let expected = expected_path.clone();
+                        let expected = expected_token.clone();
                         let tx_c = tx.clone();
                         let clients_c = clients.clone();
                         let active_c = active.clone();
-                        let stop_c = stop.clone();
+                        let client_stop_rx = stop_rx.clone();
                         tokio::spawn(async move {
-                            handle_client(socket, &expected, tx_c, clients_c, active_c, stop_c).await;
+                            handle_client(socket, &expected, tx_c, clients_c, active_c, client_stop_rx).await;
                         });
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -120,6 +182,7 @@ impl PreviewHub {
         let _ = self.tx.send_replace(Some(Arc::new(raw.to_vec())));
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[inline]
     pub fn publish_vec(&self, raw: Vec<u8>) {
         if !self.is_active() {
@@ -131,11 +194,11 @@ impl PreviewHub {
 
 async fn handle_client(
     mut socket: TcpStream,
-    expected_prefix: &str,
+    expected_token: &str,
     tx: watch::Sender<Option<Arc<Vec<u8>>>>,
     clients: Arc<AtomicUsize>,
     active: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let _ = socket.set_nodelay(true);
 
@@ -160,7 +223,12 @@ async fn handle_client(
     .await
     .unwrap_or(false);
 
-    if !header_ok || !req_buf[..read_len].starts_with(expected_prefix.as_bytes()) {
+    let req_str = std::str::from_utf8(&req_buf[..read_len]).unwrap_or("");
+    let authorized = header_ok
+        && parse_preview_token(req_str)
+            .map(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()))
+            .unwrap_or(false);
+    if !authorized {
         let _ = socket
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -191,7 +259,7 @@ async fn handle_client(
 
     let mut eof_buf = [0u8; 16];
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if *stop_rx.borrow() {
             break;
         }
         tokio::select! {
@@ -211,7 +279,11 @@ async fn handle_client(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
@@ -222,8 +294,8 @@ mod tests {
 
     #[tokio::test]
     async fn preview_hub_enforces_token_and_streams_frames() {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (hub, port, token) = PreviewHub::start(stop.clone()).await.unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (hub, port, token) = PreviewHub::start(stop_rx).await.unwrap();
         assert!(!hub.is_active());
 
         // Wrong token must get 403 Forbidden
@@ -267,6 +339,6 @@ mod tests {
         assert_eq!(payload, vec![1u8, 2, 3, 4, 5, 6]);
 
         drop(good);
-        stop.store(true, Ordering::Relaxed);
+        let _ = stop_tx.send(true);
     }
 }

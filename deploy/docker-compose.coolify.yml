@@ -1,3 +1,6 @@
+# Coolify-managed stack: assumes external/managed Postgres (DATABASE_URL) and
+# Coolify-injected reverse proxy routing (API_PORT). See docker-compose.yml for
+# the full self-hosted compose with bundled Postgres and explicit Traefik labels.
 version: '3.8'
 
 services:
@@ -18,7 +21,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 250M
+          memory: 300M
     ulimits:
       nofile:
         soft: 65535
@@ -42,10 +45,13 @@ services:
       LIVEKIT_PUBLIC_URL: "${LIVEKIT_PUBLIC_URL}"
       LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"
       LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET}"
-      RAWG_API_KEY: "${RAWG_API_KEY}"
-      KLIPY_API_KEY: "${KLIPY_API_KEY}"
-      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY}"
-      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      RESEND_FROM_EMAIL: "${RESEND_FROM_EMAIL:-}"
+      APP_URL: "${APP_URL:-}"
+      RAWG_API_KEY: "${RAWG_API_KEY:-}"
+      KLIPY_API_KEY: "${KLIPY_API_KEY:-}"
+      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
     volumes:
       - assets_data:/app/assets
     ports:

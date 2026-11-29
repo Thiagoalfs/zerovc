@@ -892,7 +892,11 @@ impl MediaBridge {
         }
 
         // Also forward key to native screenshare sidecar if running
-        let _ = ss_send_e2ee_key(&self.screenshare_state, key_base64.trim()).await;
+        if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, key_base64.trim()).await {
+            if e != "screenshare-stdin-not-available" {
+                eprintln!("[MediaBridge] Failed to forward E2EE key to screenshare: {e}");
+            }
+        }
         Ok(())
     }
 
@@ -906,7 +910,9 @@ impl MediaBridge {
             })
         };
         if let Some(mut b64) = b64_opt {
-            let _ = ss_send_e2ee_key(&self.screenshare_state, &b64).await;
+            if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, &b64).await {
+                eprintln!("[MediaBridge] Failed to sync E2EE key to screenshare: {e}");
+            }
             b64.zeroize();
         }
     }
@@ -932,10 +938,16 @@ impl MediaBridge {
             }
         }
         if let Some(mut b64) = new_b64 {
-            let _ = ss_send_e2ee_key(&self.screenshare_state, &b64).await;
+            if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, &b64).await {
+                if e != "screenshare-stdin-not-available" {
+                    eprintln!("[MediaBridge] Failed to forward ratcheted E2EE key to screenshare: {e}");
+                }
+            }
             b64.zeroize();
-        } else {
-            let _ = ss_send_ratchet(&self.screenshare_state).await;
+        } else if let Err(e) = ss_send_ratchet(&self.screenshare_state).await {
+            if e != "screenshare-stdin-not-available" {
+                eprintln!("[MediaBridge] Failed to ratchet screenshare E2EE key: {e}");
+            }
         }
         Ok(())
     }

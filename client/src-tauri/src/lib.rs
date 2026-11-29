@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod auth_proxy;
 pub mod auth_vault;
 pub mod commands;
 pub mod config;
@@ -8,14 +9,17 @@ pub mod media_bridge;
 pub mod media_camera;
 pub mod media_video_hub;
 pub mod oauth;
+pub mod platform;
 pub mod process_monitor;
 pub mod screenshare;
 pub mod tray;
 pub mod updater;
+pub mod vault;
 
 use auth_vault::AuthVault;
 use commands::{extract_valid_deep_link_path, open_url_with_os, SplashColors};
-use config::{is_allowed_origin, APP_IDENTIFIER, REMOTE_SERVER_URL};
+use config::{is_allowed_origin, REMOTE_SERVER_URL};
+pub use platform::set_webview_memory_low;
 use process_monitor::ProcessMonitorState;
 use screenshare::ScreenShareState;
 use serde::{Deserialize, Serialize};
@@ -70,28 +74,13 @@ fn settings_file_path(app: &AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("settings.json"))
 }
 
-fn load_settings_from_path(path: &std::path::Path) -> DesktopSettings {
+pub(crate) fn load_settings_from_path(path: &std::path::Path) -> DesktopSettings {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(parsed) = serde_json::from_str::<DesktopSettings>(&raw) {
             return parsed;
         }
     }
     DesktopSettings::default()
-}
-
-#[cfg(target_os = "linux")]
-fn linux_preinit_settings_path() -> Option<PathBuf> {
-    // Matches Tauri's app_data_dir() on Linux ($XDG_DATA_HOME or $HOME/.local/share).
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".local").join("share"))
-        })?;
-    Some(base.join(APP_IDENTIFIER).join("settings.json"))
 }
 
 pub fn load_settings(app: &AppHandle) -> DesktopSettings {
@@ -112,32 +101,6 @@ pub fn save_settings(app: &AppHandle, settings: &DesktopSettings) {
         let _ = std::fs::write(path, json);
     }
 }
-
-#[cfg(target_os = "windows")]
-pub fn set_webview_memory_low(win: &tauri::WebviewWindow, low: bool) {
-    let _ = win.with_webview(move |platform_webview| {
-        use webview2_com::Microsoft::Web::WebView2::Win32::{
-            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
-        };
-        use windows_core::Interface;
-        unsafe {
-            if let Ok(wv) = platform_webview.controller().CoreWebView2() {
-                if let Ok(wv19) = wv.cast::<ICoreWebView2_19>() {
-                    let level = if low {
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-                    } else {
-                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-                    };
-                    let _ = wv19.SetMemoryUsageTargetLevel(level);
-                }
-            }
-        }
-    });
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn set_webview_memory_low(_win: &tauri::WebviewWindow, _low: bool) {}
 
 pub fn is_in_voice_call(state: &AppState) -> bool {
     let tray_active = state
@@ -191,12 +154,7 @@ fn handle_deep_link_url(app: &AppHandle, raw_url: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(target_os = "linux")]
-    if let Some(settings_path) = linux_preinit_settings_path() {
-        if !load_settings_from_path(&settings_path).hardware_acceleration {
-            std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1");
-        }
-    }
+    platform::apply_preinit_webview_env();
 
     let nav_guard = tauri::plugin::Builder::<tauri::Wry, ()>::new("nav-guard")
         .on_navigation(|webview, url| {
@@ -354,52 +312,7 @@ pub fn run() {
                 }
             });
 
-            #[cfg(target_os = "linux")]
-            if let Some(win) = handle.get_webview_window("main") {
-                let _ = win.with_webview(move |platform_webview| {
-                    use webkit2gtk::glib::ObjectExt;
-                    use webkit2gtk::{
-                        DeviceInfoPermissionRequest, HardwareAccelerationPolicy,
-                        PermissionRequestExt, SettingsExt, UserMediaPermissionRequest, WebViewExt,
-                    };
-                    let wv = platform_webview.inner();
-                    if let Some(settings) = wv.settings() {
-                        let was_webrtc = settings.enables_webrtc();
-                        settings.set_enable_webrtc(true);
-                        settings.set_enable_media_stream(true);
-                        settings.set_enable_webaudio(true);
-                        settings.set_enable_smooth_scrolling(true);
-                        if hw_accel_enabled {
-                            settings.set_hardware_acceleration_policy(
-                                HardwareAccelerationPolicy::Always,
-                            );
-                        }
-                        eprintln!(
-                            "[WebKitGTK] WebRTC was={}, now={}",
-                            was_webrtc,
-                            settings.enables_webrtc()
-                        );
-                        if !was_webrtc {
-                            wv.reload();
-                        }
-                    }
-                    wv.connect_permission_request(|webview, request| {
-                        let allowed = webview
-                            .uri()
-                            .map(|u| is_allowed_origin(u.as_str()))
-                            .unwrap_or(false);
-                        if allowed
-                            && (request.is::<UserMediaPermissionRequest>()
-                                || request.is::<DeviceInfoPermissionRequest>())
-                        {
-                            request.allow();
-                        } else {
-                            request.deny();
-                        }
-                        true
-                    });
-                });
-            }
+            platform::configure_main_webview(&handle, hw_accel_enabled);
 
             Ok(())
         })

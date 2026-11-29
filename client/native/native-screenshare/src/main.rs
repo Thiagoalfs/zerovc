@@ -48,10 +48,6 @@ pub struct Args {
     #[arg(long)]
     pub url: String,
 
-    /// Dedicated LiveKit screenshare JWT token (optional if sent via stdin init JSON)
-    #[arg(long)]
-    pub token: Option<String>,
-
     /// Electron desktopCapturer sourceId (e.g. screen:0:0 or window:12345:0)
     #[arg(long, default_value = "screen:0:0")]
     pub source_id: String,
@@ -111,37 +107,33 @@ async fn main() {
     args.fps = args.fps.clamp(5, 60);
 
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    let token = match args.token.take() {
-        Some(t) if !t.trim().is_empty() => t,
-        _ => {
-            match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                stdin_lines.next_line(),
-            )
-            .await
-            {
-                Ok(Ok(Some(line))) => match serde_json::from_str::<StdinCommand>(line.trim()) {
-                    Ok(StdinCommand::Init { token }) if !token.trim().is_empty() => token,
-                    _ => {
-                        emit_event(
-                            "error",
-                            json!({ "message": "Expected init JSON with LiveKit token on stdin" }),
-                        );
-                        std::process::exit(1);
-                    }
-                },
-                _ => {
-                    emit_event(
-                        "error",
-                        json!({ "message": "Timed out or closed waiting for stdin init token" }),
-                    );
-                    std::process::exit(1);
-                }
+    let token = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        stdin_lines.next_line(),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => match serde_json::from_str::<StdinCommand>(line.trim()) {
+            Ok(StdinCommand::Init { token }) if !token.trim().is_empty() => token,
+            _ => {
+                emit_event(
+                    "error",
+                    json!({ "message": "Expected init JSON with LiveKit token on stdin" }),
+                );
+                std::process::exit(1);
             }
+        },
+        _ => {
+            emit_event(
+                "error",
+                json!({ "message": "Timed out or closed waiting for stdin init token" }),
+            );
+            std::process::exit(1);
         }
     };
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
 
     // Configure LiveKit RoomOptions (auto_subscribe = false: publish-only sidecar)
     let mut room_opts = RoomOptions::default();
@@ -186,17 +178,19 @@ async fn main() {
         true,
     );
 
-    let (preview_hub, preview_port, preview_token) = match preview::PreviewHub::start(stop_flag.clone()).await {
-        Ok(res) => res,
-        Err(err) => {
-            emit_event("error", json!({ "message": err }));
-            std::process::exit(1);
-        }
-    };
+    let (preview_hub, preview_port, preview_token) =
+        match preview::PreviewHub::start(stop_tx.subscribe()).await {
+            Ok(res) => res,
+            Err(err) => {
+                emit_event("error", json!({ "message": err }));
+                std::process::exit(1);
+            }
+        };
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let v_args = args.clone();
     let v_stop = stop_flag.clone();
+    let v_stop_tx = stop_tx.clone();
     let v_source = video_source.clone();
     let v_preview = preview_hub.clone();
     let video_handle = tokio::spawn(async move {
@@ -209,9 +203,10 @@ async fn main() {
         if let Err(err) = res {
             if !v_stop.load(Ordering::Relaxed) {
                 emit_event("error", json!({ "message": err }));
-                v_stop.store(true, Ordering::Relaxed);
             }
         }
+        v_stop.store(true, Ordering::Relaxed);
+        let _ = v_stop_tx.send(true);
     });
 
     match ready_rx.await {
@@ -231,6 +226,7 @@ async fn main() {
         Ok(res) => res,
         Err(err) => {
             stop_flag.store(true, Ordering::Relaxed);
+            let _ = stop_tx.send(true);
             let _ = tokio::time::timeout(std::time::Duration::from_secs(1), video_handle).await;
             emit_event("error", json!({ "message": format!("LiveKit connect failed: {}", err) }));
             std::process::exit(1);
@@ -263,6 +259,7 @@ async fn main() {
         .await
     {
         stop_flag.store(true, Ordering::Relaxed);
+        let _ = stop_tx.send(true);
         emit_event("error", json!({ "message": format!("Failed to publish video: {}", err) }));
         let _ = room.close().await;
         std::process::exit(1);
@@ -333,6 +330,7 @@ async fn main() {
 
     // 5. Listen for stdin commands ("stop", set_e2ee_key, ratchet_e2ee_key), EOF, Ctrl+C, or RoomDisconnected
     let stdin_stop = stop_flag.clone();
+    let stdin_stop_tx = stop_tx.clone();
     let e2ee_manager = room.e2ee_manager().clone();
     let stdin_task = tokio::spawn(async move {
         while let Ok(Some(line)) = stdin_lines.next_line().await {
@@ -389,31 +387,39 @@ async fn main() {
             }
         }
         stdin_stop.store(true, Ordering::Relaxed);
+        let _ = stdin_stop_tx.send(true);
     });
 
     loop {
-        if stop_flag.load(Ordering::Relaxed) {
+        if stop_flag.load(Ordering::Relaxed) || *stop_rx.borrow() {
             break;
         }
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 stop_flag.store(true, Ordering::Relaxed);
+                let _ = stop_tx.send(true);
                 break;
             }
             ev = room_events.recv() => {
                 match ev {
                     Some(RoomEvent::Disconnected { .. }) | None => {
                         stop_flag.store(true, Ordering::Relaxed);
+                        let _ = stop_tx.send(true);
                         break;
                     }
                     _ => {}
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    let _ = stop_tx.send(true);
     stdin_task.abort();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), video_handle).await;
     if let Some(ah) = audio_handle {
@@ -428,7 +434,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_stdin_init_command_parses_and_args_allow_omitting_token() {
+    fn test_stdin_init_command_parses_and_args_reject_token_flag() {
         let cmd: StdinCommand =
             serde_json::from_str(r#"{"type":"init","token":"jwt-secret-123"}"#).unwrap();
         match cmd {
@@ -437,7 +443,15 @@ mod tests {
         }
 
         let parsed = Args::try_parse_from(["zerovc-screenshare", "--url", "wss://lk.example"])
-            .expect("Args should allow omitting --token");
-        assert!(parsed.token.is_none());
+            .expect("Args should parse without --token");
+        assert_eq!(parsed.url, "wss://lk.example");
+        assert!(Args::try_parse_from([
+            "zerovc-screenshare",
+            "--url",
+            "wss://lk.example",
+            "--token",
+            "should-fail",
+        ])
+        .is_err());
     }
 }

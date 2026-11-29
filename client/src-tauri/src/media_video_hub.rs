@@ -2,10 +2,8 @@ use futures_util::StreamExt;
 use livekit::webrtc::video_frame::VideoBuffer;
 use livekit::webrtc::video_stream::native::NativeVideoStream;
 use livekit::webrtc::video_track::RtcVideoTrack;
-use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -47,9 +45,13 @@ impl Drop for ViewerGuard {
 }
 
 fn generate_token() -> String {
-    let a = RandomState::new().build_hasher().finish();
-    let b = RandomState::new().build_hasher().finish();
-    format!("{a:016x}{b:016x}")
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// Zero-overhead local loopback HTTP binary frame streaming server on `127.0.0.1:0`.
@@ -60,9 +62,9 @@ pub struct VideoFrameHub {
     port: u16,
     token: String,
     epoch: Instant,
-    stop_flag: Arc<AtomicBool>,
+    stop_tx: watch::Sender<bool>,
     channels: Arc<RwLock<HashMap<String, Arc<StreamChannel>>>>,
-    remote_tasks: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+    remote_tasks: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
 }
 
 impl VideoFrameHub {
@@ -75,7 +77,7 @@ impl VideoFrameHub {
             .map_err(|e| format!("Failed to read VideoFrameHub local_addr: {e}"))?
             .port();
         let token = generate_token();
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (stop_tx, mut stop_rx) = watch::channel(false);
         let channels = Arc::new(RwLock::new(HashMap::new()));
         let remote_tasks = Arc::new(RwLock::new(HashMap::new()));
 
@@ -83,14 +85,14 @@ impl VideoFrameHub {
             port,
             token: token.clone(),
             epoch: Instant::now(),
-            stop_flag: Arc::clone(&stop_flag),
+            stop_tx: stop_tx.clone(),
             channels: Arc::clone(&channels),
             remote_tasks,
         };
 
         tokio::spawn(async move {
             loop {
-                if stop_flag.load(Ordering::Relaxed) {
+                if *stop_rx.borrow() {
                     break;
                 }
                 tokio::select! {
@@ -98,12 +100,16 @@ impl VideoFrameHub {
                         let Ok((socket, _)) = accept_res else { break; };
                         let tok = token.clone();
                         let ch_map = Arc::clone(&channels);
-                        let stop_c = Arc::clone(&stop_flag);
+                        let client_stop_rx = stop_tx.subscribe();
                         tokio::spawn(async move {
-                            handle_client(socket, &tok, ch_map, stop_c).await;
+                            handle_client(socket, &tok, ch_map, client_stop_rx).await;
                         });
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
                 }
             }
         });
@@ -120,10 +126,10 @@ impl VideoFrameHub {
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        let _ = self.stop_tx.send(true);
         if let Ok(mut tasks) = self.remote_tasks.write() {
-            for (_, flag) in tasks.drain() {
-                flag.store(true, Ordering::Relaxed);
+            for (_, tx) in tasks.drain() {
+                let _ = tx.send(true);
             }
         }
     }
@@ -199,20 +205,39 @@ impl VideoFrameHub {
         rtc_track: RtcVideoTrack,
         max_fps: u32,
     ) {
-        let task_stop = Arc::new(AtomicBool::new(false));
+        let (task_stop_tx, mut task_stop_rx) = watch::channel(false);
         if let Ok(mut tasks) = self.remote_tasks.write() {
-            if let Some(prev) = tasks.insert(stream_key.clone(), Arc::clone(&task_stop)) {
-                prev.store(true, Ordering::Relaxed);
+            if let Some(prev) = tasks.insert(stream_key.clone(), task_stop_tx) {
+                let _ = prev.send(true);
             }
         }
 
         let hub = self.clone();
+        let mut hub_stop_rx = self.stop_tx.subscribe();
         tokio::spawn(async move {
             let mut stream = NativeVideoStream::new(rtc_track);
-            while let Some(frame) = stream.next().await {
-                if hub.stop_flag.load(Ordering::Relaxed) || task_stop.load(Ordering::Relaxed) {
+            loop {
+                if *hub_stop_rx.borrow() || *task_stop_rx.borrow() {
                     break;
                 }
+                let frame = tokio::select! {
+                    maybe_frame = stream.next() => match maybe_frame {
+                        Some(f) => f,
+                        None => break,
+                    },
+                    res = hub_stop_rx.changed() => {
+                        if res.is_err() || *hub_stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    res = task_stop_rx.changed() => {
+                        if res.is_err() || *task_stop_rx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 if !hub.has_viewers(&stream_key) {
                     continue;
                 }
@@ -235,8 +260,8 @@ impl VideoFrameHub {
 
     pub fn remove_stream(&self, stream_key: &str) {
         if let Ok(mut tasks) = self.remote_tasks.write() {
-            if let Some(flag) = tasks.remove(stream_key) {
-                flag.store(true, Ordering::Relaxed);
+            if let Some(tx) = tasks.remove(stream_key) {
+                let _ = tx.send(true);
             }
         }
         if let Ok(mut channels) = self.channels.write() {
@@ -355,7 +380,7 @@ async fn handle_client(
     mut socket: TcpStream,
     expected_token: &str,
     channels: Arc<RwLock<HashMap<String, Arc<StreamChannel>>>>,
-    stop: Arc<AtomicBool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     let _ = socket.set_nodelay(true);
 
@@ -394,7 +419,7 @@ async fn handle_client(
         return;
     };
 
-    if req_token != expected_token {
+    if !crate::auth_vault::constant_time_eq(req_token.as_bytes(), expected_token.as_bytes()) {
         let _ = socket
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -429,7 +454,7 @@ async fn handle_client(
 
     let mut eof_buf = [0u8; 16];
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if *stop_rx.borrow() {
             break;
         }
         tokio::select! {
@@ -449,7 +474,11 @@ async fn handle_client(
                     break;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }

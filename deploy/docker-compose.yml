@@ -1,3 +1,6 @@
+# Full self-hosted stack (bundled Postgres + LiveKit + Backend + Traefik labels).
+# For Coolify deployments using an external/managed Postgres and Coolify proxy,
+# see docker-compose.coolify.yml (keep shared backend env vars & limits aligned).
 version: '3.8'
 
 services:

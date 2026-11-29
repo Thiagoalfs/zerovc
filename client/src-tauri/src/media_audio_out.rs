@@ -168,10 +168,11 @@ impl MixerInner {
     }
 }
 
-/// Lists available audio output devices via `cpal::default_host()`.
-pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
-    let Ok(devices) = host.output_devices() else {
+pub(crate) fn list_cpal_devices<I>(devices: Option<I>, kind: &str) -> Vec<AudioDeviceInfo>
+where
+    I: Iterator<Item = cpal::Device>,
+{
+    let Some(devices) = devices else {
         return Vec::new();
     };
     devices
@@ -180,10 +181,44 @@ pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
             Some(AudioDeviceInfo {
                 device_id: name.clone(),
                 label: name,
-                kind: "audiooutput".to_string(),
+                kind: kind.to_string(),
             })
         })
         .collect()
+}
+
+pub(crate) fn select_cpal_device<I>(
+    devices: Option<I>,
+    default_device: Option<cpal::Device>,
+    device_id: Option<&str>,
+    log_tag: &str,
+    kind_label: &str,
+) -> Result<cpal::Device, String>
+where
+    I: Iterator<Item = cpal::Device>,
+{
+    if let Some(id) = device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "default")
+    {
+        if let Some(devs) = devices {
+            for dev in devs {
+                if let Ok(name) = dev.name() {
+                    if name == id {
+                        return Ok(dev);
+                    }
+                }
+            }
+        }
+        eprintln!("[{log_tag}] Requested device '{id}' not found; falling back to default");
+    }
+    default_device.ok_or_else(|| format!("No default audio {kind_label} device available"))
+}
+
+/// Lists available audio output devices via `cpal::default_host()`.
+pub fn list_output_devices() -> Vec<AudioDeviceInfo> {
+    let host = cpal::default_host();
+    list_cpal_devices(host.output_devices().ok(), "audiooutput")
 }
 
 pub struct AudioOutputMixer {
@@ -467,20 +502,13 @@ fn select_output_device(
     host: &cpal::Host,
     device_id: Option<&str>,
 ) -> Result<cpal::Device, String> {
-    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty() && *s != "default") {
-        if let Ok(devices) = host.output_devices() {
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    if name == id {
-                        return Ok(dev);
-                    }
-                }
-            }
-        }
-        eprintln!("[AudioOutput] Requested device '{id}' not found; falling back to default");
-    }
-    host.default_output_device()
-        .ok_or_else(|| "No default audio output device available".to_string())
+    select_cpal_device(
+        host.output_devices().ok(),
+        host.default_output_device(),
+        device_id,
+        "AudioOutput",
+        "output",
+    )
 }
 
 fn write_mixed_output<T>(

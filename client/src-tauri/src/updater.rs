@@ -367,37 +367,43 @@ pub async fn check_for_updates(app: AppHandle) {
     }
 }
 
+async fn download_and_install_update(
+    app: &AppHandle,
+    update: &tauri_plugin_updater::Update,
+) -> tauri_plugin_updater::Result<()> {
+    let app_clone = app.clone();
+    let mut downloaded: usize = 0;
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                downloaded += chunk_len;
+                let total = content_len.unwrap_or(0);
+                let percent = if total > 0 {
+                    ((downloaded as f64 / total as f64) * 100.0).min(100.0)
+                } else {
+                    0.0
+                };
+                let _ = app_clone.emit(
+                    "update-progress",
+                    serde_json::json!({
+                        "percent": percent,
+                        "bytesPerSecond": 0,
+                        "transferred": downloaded,
+                        "total": total,
+                    }),
+                );
+            },
+            || {},
+        )
+        .await
+}
+
 #[tauri::command]
 pub async fn start_download_update(app: AppHandle) {
     match app.updater() {
         Ok(updater) => match updater.check().await {
             Ok(Some(update)) => {
-                let app_clone = app.clone();
-                let mut downloaded: usize = 0;
-                match update
-                    .download_and_install(
-                        move |chunk_len, content_len| {
-                            downloaded += chunk_len;
-                            let total = content_len.unwrap_or(0);
-                            let percent = if total > 0 {
-                                ((downloaded as f64 / total as f64) * 100.0).min(100.0)
-                            } else {
-                                0.0
-                            };
-                            let _ = app_clone.emit(
-                                "update-progress",
-                                serde_json::json!({
-                                    "percent": percent,
-                                    "bytesPerSecond": 0,
-                                    "transferred": downloaded,
-                                    "total": total,
-                                }),
-                            );
-                        },
-                        || {},
-                    )
-                    .await
-                {
+                match download_and_install_update(&app, &update).await {
                     Ok(()) => {
                         let _ = app.emit(
                             "update-downloaded",
@@ -465,30 +471,7 @@ pub async fn restart_to_update(app: AppHandle, state: State<'_, AppState>) -> Re
         app.restart();
     }
 
-    let app_clone = app.clone();
-    let mut downloaded: usize = 0;
-    update
-        .download_and_install(
-            move |chunk_len, content_len| {
-                downloaded += chunk_len;
-                let total = content_len.unwrap_or(0);
-                let percent = if total > 0 {
-                    ((downloaded as f64 / total as f64) * 100.0).min(100.0)
-                } else {
-                    0.0
-                };
-                let _ = app_clone.emit(
-                    "update-progress",
-                    serde_json::json!({
-                        "percent": percent,
-                        "bytesPerSecond": 0,
-                        "transferred": downloaded,
-                        "total": total,
-                    }),
-                );
-            },
-            || {},
-        )
+    download_and_install_update(&app, &update)
         .await
         .map_err(|e| format!("Falha ao baixar/instalar atualização: {e}"))?;
 
@@ -527,32 +510,7 @@ pub async fn apply_titlebar_update(app: AppHandle) -> TitlebarUpdateAction {
                     return;
                 }
 
-                let progress_app = app_clone.clone();
-                let mut downloaded: usize = 0;
-                match update
-                    .download_and_install(
-                        move |chunk_len, content_len| {
-                            downloaded += chunk_len;
-                            let total = content_len.unwrap_or(0);
-                            let percent = if total > 0 {
-                                ((downloaded as f64 / total as f64) * 100.0).min(100.0)
-                            } else {
-                                0.0
-                            };
-                            let _ = progress_app.emit(
-                                "update-progress",
-                                serde_json::json!({
-                                    "percent": percent,
-                                    "bytesPerSecond": 0,
-                                    "transferred": downloaded,
-                                    "total": total,
-                                }),
-                            );
-                        },
-                        || {},
-                    )
-                    .await
-                {
+                match download_and_install_update(&app_clone, &update).await {
                     Ok(()) => {
                         if let Some(state) = app_clone.try_state::<AppState>() {
                             state.is_quitting.store(true, Ordering::SeqCst);

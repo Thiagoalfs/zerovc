@@ -1,4 +1,4 @@
-use crate::media_audio_out::AudioDeviceInfo;
+use crate::media_audio_out::{list_cpal_devices, select_cpal_device, AudioDeviceInfo};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat};
 use livekit::webrtc::audio_frame::AudioFrame;
@@ -361,19 +361,7 @@ impl Default for AudioDspPipeline {
 /// Lists available audio input devices via `cpal::default_host()`.
 pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
     let host = cpal::default_host();
-    let Ok(devices) = host.input_devices() else {
-        return Vec::new();
-    };
-    devices
-        .filter_map(|dev| {
-            let name = dev.name().ok()?;
-            Some(AudioDeviceInfo {
-                device_id: name.clone(),
-                label: name,
-                kind: "audioinput".to_string(),
-            })
-        })
-        .collect()
+    list_cpal_devices(host.input_devices().ok(), "audioinput")
 }
 
 pub struct AudioInputController {
@@ -617,20 +605,13 @@ fn select_input_device(
     host: &cpal::Host,
     device_id: Option<&str>,
 ) -> Result<cpal::Device, String> {
-    if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty() && *s != "default") {
-        if let Ok(devices) = host.input_devices() {
-            for dev in devices {
-                if let Ok(name) = dev.name() {
-                    if name == id {
-                        return Ok(dev);
-                    }
-                }
-            }
-        }
-        eprintln!("[AudioInput] Requested device '{id}' not found; falling back to default");
-    }
-    host.default_input_device()
-        .ok_or_else(|| "No default audio input device available".to_string())
+    select_cpal_device(
+        host.input_devices().ok(),
+        host.default_input_device(),
+        device_id,
+        "AudioInput",
+        "input",
+    )
 }
 
 fn push_interleaved_to_mono<T>(

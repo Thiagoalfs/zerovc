@@ -250,6 +250,7 @@ pub struct ProcessMonitorState {
     pub last_running_streamer_apps: Mutex<Vec<String>>,
     pub last_detected_activity: Mutex<Option<DetectedActivity>>,
     pub has_performed_initial_scan: Mutex<bool>,
+    pub system: Arc<std::sync::Mutex<System>>,
 }
 
 impl Default for ProcessMonitorState {
@@ -259,17 +260,21 @@ impl Default for ProcessMonitorState {
             last_running_streamer_apps: Mutex::new(Vec::new()),
             last_detected_activity: Mutex::new(None),
             has_performed_initial_scan: Mutex::new(false),
+            system: Arc::new(std::sync::Mutex::new(System::new())),
         }
     }
 }
 
-pub fn collect_running_process_names() -> HashSet<String> {
-    let mut sys = System::new();
+pub fn collect_running_process_names_with(sys: &mut System) -> HashSet<String> {
     sys.refresh_processes(ProcessesToUpdate::All, true);
     sys.processes()
         .values()
         .map(|p| p.name().to_string_lossy().to_lowercase())
         .collect()
+}
+
+pub fn collect_running_process_names() -> HashSet<String> {
+    collect_running_process_names_with(&mut System::new())
 }
 
 pub fn is_any_process_running(proc_set: &HashSet<String>, targets: &[String]) -> bool {
@@ -318,9 +323,13 @@ pub fn detect_activity(proc_set: &HashSet<String>, now_secs: u64) -> Option<Dete
 }
 
 pub async fn scan_processes_once(app: &AppHandle, state: &Arc<ProcessMonitorState>) {
-    let proc_set = tokio::task::spawn_blocking(collect_running_process_names)
-        .await
-        .unwrap_or_default();
+    let sys_lock = Arc::clone(&state.system);
+    let proc_set = tokio::task::spawn_blocking(move || {
+        let mut sys = sys_lock.lock().unwrap_or_else(|e| e.into_inner());
+        collect_running_process_names_with(&mut sys)
+    })
+    .await
+    .unwrap_or_default();
 
     let custom_procs = state.custom_streamer_processes.lock().await.clone();
     let detected_streamers = detect_streamer_apps(&proc_set, &custom_procs);
@@ -423,5 +432,14 @@ mod tests {
             &["  Spotify.EXE ".to_string()]
         ));
         assert!(!is_any_process_running(&procs, &["discord.exe".to_string()]));
+    }
+
+    #[test]
+    fn test_collect_running_process_names_reuses_system() {
+        let mut sys = System::new();
+        let first = collect_running_process_names_with(&mut sys);
+        let second = collect_running_process_names_with(&mut sys);
+        assert!(!first.is_empty());
+        assert!(!second.is_empty());
     }
 }
