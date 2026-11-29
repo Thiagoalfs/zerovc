@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/go-chi/chi/v5"
 )
 
 func TestGIFHandler_EmptyKey(t *testing.T) {
@@ -36,10 +38,12 @@ func TestGIFHandler_EmptyKey(t *testing.T) {
 
 func TestGIFHandler_MethodNotAllowed(t *testing.T) {
 	h := NewGIFHandler("test-key")
+	r := chi.NewRouter()
+	r.Get("/api/gifs/trending", h.Trending)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/gifs/trending", nil)
 	w := httptest.NewRecorder()
-	h.Trending(w, req)
+	r.ServeHTTP(w, req)
 
 	if w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected status 405, got %d", w.Code)

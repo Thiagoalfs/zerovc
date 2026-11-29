@@ -64,7 +64,7 @@ func TestChallengerM4_ParticipantMetadataEnforcement(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			rawJSON := handlers.BuildLiveKitParticipantMetadata(
+			rawJSON := voice.BuildLiveKitParticipantMetadata(
 				"https://avatar.test/pic.png",
 				tc.displayName,
 				tc.username,

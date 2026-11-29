@@ -56,11 +56,6 @@ func NewAuthHandler(db *database.DB, authService *auth.Service, emailService *em
 	}
 }
 
-// ContextWithUserID injects a user ID into the context (helper function).
-func ContextWithUserID(ctx context.Context, userID uuid.UUID) context.Context {
-	return auth.ContextWithUserID(ctx, userID)
-}
-
 type RegisterRequest struct {
 	Username       string `json:"username"`
 	Email          string `json:"email"`
@@ -412,30 +407,9 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	user.TwoFactorEnabled = user.TwoFactorSecret != ""
 
-	// Generate 6-digit numeric verification code
-	code, err := generateSixDigitCode()
-	if err != nil {
+	if err := h.issueAndSendVerificationCode(r.Context(), user.ID, user.Email, user.Username); err != nil {
 		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
 		return
-	}
-	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
-
-	// Clean older verifications and insert new one
-	h.db.Pool.Exec(r.Context(), "DELETE FROM email_verifications WHERE user_id = $1 OR LOWER(email) = $2", user.ID, user.Email)
-	_, _ = h.db.Pool.Exec(r.Context(), `
-		INSERT INTO email_verifications (user_id, email, code_hash, expires_at)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '15 minutes')
-	`, user.ID, user.Email, codeHash)
-
-	// Send verification email in background
-	if h.email != nil {
-		go func(toEmail, username, vCode string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := h.email.SendVerificationEmail(ctx, toEmail, username, vCode); err != nil {
-				log.Printf("[Auth] Failed to send verification email to %s: %v", toEmail, err)
-			}
-		}(user.Email, user.Username, code)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -598,27 +572,9 @@ func (h *AuthHandler) ResendVerification(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	code, err := generateSixDigitCode()
-	if err != nil {
+	if err := h.issueAndSendVerificationCode(r.Context(), user.ID, user.Email, user.Username); err != nil {
 		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
 		return
-	}
-	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
-
-	h.db.Pool.Exec(r.Context(), "DELETE FROM email_verifications WHERE user_id = $1 OR LOWER(email) = $2", user.ID, user.Email)
-	_, _ = h.db.Pool.Exec(r.Context(), `
-		INSERT INTO email_verifications (user_id, email, code_hash, expires_at)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '15 minutes')
-	`, user.ID, user.Email, codeHash)
-
-	if h.email != nil {
-		go func(toEmail, username, vCode string) {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			if err := h.email.SendVerificationEmail(ctx, toEmail, username, vCode); err != nil {
-				log.Printf("[Auth] Failed to send verification email to %s: %v", toEmail, err)
-			}
-		}(user.Email, user.Username, code)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -808,21 +764,7 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Invalidate all active sessions on password reset
-	rowsDel, errDel := h.db.Pool.Query(r.Context(), "DELETE FROM user_sessions WHERE user_id = $1 RETURNING token_hash", userID)
-	if errDel == nil {
-		defer rowsDel.Close()
-		if h.auth != nil {
-			for rowsDel.Next() {
-				var th string
-				if err := rowsDel.Scan(&th); err == nil && th != "" {
-					h.auth.RevokeTokenHash(th)
-				}
-			}
-		}
-	}
-	if h.auth != nil {
-		h.auth.RevokeAllUserTokens(userID)
-	}
+	_ = h.revokeUserSessions(r.Context(), userID, "", false)
 
 	// Mark token as used
 	h.db.Pool.Exec(r.Context(), "UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = $1", resetID)
@@ -1179,10 +1121,6 @@ func hashToken(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-func getClientIP(r *http.Request) string {
-	return ratelimit.ExtractClientIP(r)
-}
-
 func parseUserAgent(ua string) (deviceType, os, browser string) {
 	if ua == "" {
 		return "web", "Desconhecido", "Navegador Web"
@@ -1245,7 +1183,7 @@ func (h *AuthHandler) recordSession(ctx context.Context, userID uuid.UUID, token
 		return
 	}
 	tokenHash := hashToken(token)
-	ip := getClientIP(r)
+	ip := ratelimit.ExtractClientIP(r)
 	ua := ""
 	if r != nil {
 		ua = r.UserAgent()
@@ -1271,7 +1209,7 @@ func (h *AuthHandler) touchSession(ctx context.Context, userID uuid.UUID, token 
 		return
 	}
 	tokenHash := hashToken(token)
-	ip := getClientIP(r)
+	ip := ratelimit.ExtractClientIP(r)
 
 	if ip != "" {
 		_, _ = h.db.Pool.Exec(ctx, "UPDATE user_sessions SET last_active_at = CURRENT_TIMESTAMP, ip_address = $1 WHERE token_hash = $2", ip, tokenHash)
@@ -1370,29 +1308,9 @@ func (h *AuthHandler) RevokeOtherSessions(w http.ResponseWriter, r *http.Request
 	currentToken := extractTokenFromRequest(r)
 	currentTokenHash := hashToken(currentToken)
 
-	rows, err := h.db.Pool.Query(r.Context(), "DELETE FROM user_sessions WHERE user_id = $1 AND token_hash != $2 RETURNING token_hash", userID, currentTokenHash)
-	if err != nil {
+	if err := h.revokeUserSessions(r.Context(), userID, currentTokenHash, true); err != nil {
 		http.Error(w, `{"error":"falha ao revogar outras sessões"}`, http.StatusInternalServerError)
 		return
-	}
-	defer rows.Close()
-
-	if h.auth != nil {
-		for rows.Next() {
-			var th string
-			if err := rows.Scan(&th); err == nil && th != "" {
-				h.auth.RevokeTokenHash(th)
-			}
-		}
-	}
-
-	if h.hub != nil {
-		h.hub.SendToUser(userID, models.WSEvent{
-			Type: models.EventSessionRevoked,
-			Data: map[string]any{
-				"except_token_hash": currentTokenHash,
-			},
-		})
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1982,47 +1900,8 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Revoke other active sessions for this user
-	currentToken := extractTokenFromRequest(r)
-	currentTokenHash := hashToken(currentToken)
-	if currentTokenHash != "" {
-		rowsDel, errDel := h.db.Pool.Query(r.Context(), "DELETE FROM user_sessions WHERE user_id = $1 AND token_hash != $2 RETURNING token_hash", userID, currentTokenHash)
-		if errDel == nil {
-			defer rowsDel.Close()
-			if h.auth != nil {
-				for rowsDel.Next() {
-					var th string
-					if err := rowsDel.Scan(&th); err == nil && th != "" {
-						h.auth.RevokeTokenHash(th)
-					}
-				}
-			}
-		}
-	} else {
-		rowsDel, errDel := h.db.Pool.Query(r.Context(), "DELETE FROM user_sessions WHERE user_id = $1 RETURNING token_hash", userID)
-		if errDel == nil {
-			defer rowsDel.Close()
-			if h.auth != nil {
-				for rowsDel.Next() {
-					var th string
-					if err := rowsDel.Scan(&th); err == nil && th != "" {
-						h.auth.RevokeTokenHash(th)
-					}
-				}
-			}
-		}
-		if h.auth != nil {
-			h.auth.RevokeAllUserTokens(userID)
-		}
-	}
-
-	if h.hub != nil {
-		h.hub.SendToUser(userID, models.WSEvent{
-			Type: models.EventSessionRevoked,
-			Data: map[string]any{
-				"except_token_hash": currentTokenHash,
-			},
-		})
-	}
+	currentTokenHash := hashToken(extractTokenFromRequest(r))
+	_ = h.revokeUserSessions(r.Context(), userID, currentTokenHash, true)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "message": "senha alterada com sucesso"})
@@ -2084,41 +1963,26 @@ func (h *AuthHandler) ChangeEmail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.db.Pool.Exec(r.Context(), "DELETE FROM user_sessions WHERE user_id = $1", userID)
-	if h.auth != nil {
-		h.auth.RevokeAllUserTokens(userID)
-	}
+	_ = h.revokeUserSessions(r.Context(), userID, "", true)
 	clearAuthCookie(w, r)
+	if h.csrf != nil {
+		h.csrf.ClearCookie(w, isSecureRequest(r))
+	}
 
-	// Generate 6-digit verification code for new email
-	code, err := generateSixDigitCode()
-	if err != nil {
+	// Generate 6-digit verification code for new email and send notification to old email
+	if err := h.issueAndSendVerificationCode(r.Context(), userID, newEmail, username); err != nil {
 		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)
 		return
 	}
-	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
 
-	// Clean older verifications and insert new one for the new email
-	h.db.Pool.Exec(r.Context(), "DELETE FROM email_verifications WHERE user_id = $1 OR LOWER(email) = $2", userID, newEmail)
-	_, _ = h.db.Pool.Exec(r.Context(), `
-		INSERT INTO email_verifications (user_id, email, code_hash, expires_at)
-		VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '15 minutes')
-	`, userID, newEmail, codeHash)
-
-	// Send notification to old email and verification code to new email asynchronously
-	if h.email != nil {
-		go func(oldE, newE, uName, vCode string) {
+	if h.email != nil && oldEmail != "" {
+		go func(oldE, newE, uName string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
-			if oldE != "" {
-				if err := h.email.SendEmailChangedNotice(ctx, oldE, uName, newE); err != nil {
-					log.Printf("[Auth] Failed to send email changed notice to %s: %v", oldE, err)
-				}
+			if err := h.email.SendEmailChangedNotice(ctx, oldE, uName, newE); err != nil {
+				log.Printf("[Auth] Failed to send email changed notice to %s: %v", oldE, err)
 			}
-			if err := h.email.SendVerificationEmail(ctx, newE, uName, vCode); err != nil {
-				log.Printf("[Auth] Failed to send verification email to new email %s: %v", newE, err)
-			}
-		}(oldEmail, newEmail, username, code)
+		}(oldEmail, newEmail, username)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -2127,6 +1991,80 @@ func (h *AuthHandler) ChangeEmail(w http.ResponseWriter, r *http.Request) {
 		"email":                 newEmail,
 		"requires_verification": true,
 	})
+}
+
+func (h *AuthHandler) issueAndSendVerificationCode(ctx context.Context, userID uuid.UUID, emailAddr, username string) error {
+	code, err := generateSixDigitCode()
+	if err != nil {
+		return err
+	}
+	codeHash := fmt.Sprintf("%x", sha256.Sum256([]byte(code)))
+
+	_, _ = h.db.Pool.Exec(ctx, "DELETE FROM email_verifications WHERE user_id = $1 OR LOWER(email) = $2", userID, emailAddr)
+	_, _ = h.db.Pool.Exec(ctx, `
+		INSERT INTO email_verifications (user_id, email, code_hash, expires_at)
+		VALUES ($1, $2, $3, CURRENT_TIMESTAMP + INTERVAL '15 minutes')
+	`, userID, emailAddr, codeHash)
+
+	if h.email != nil {
+		go func(toEmail, uname, vCode string) {
+			sendCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := h.email.SendVerificationEmail(sendCtx, toEmail, uname, vCode); err != nil {
+				log.Printf("[Auth] Failed to send verification email to %s: %v", toEmail, err)
+			}
+		}(emailAddr, username, code)
+	}
+	return nil
+}
+
+func (h *AuthHandler) revokeUserSessions(ctx context.Context, userID uuid.UUID, exceptTokenHash string, broadcastWS bool) error {
+	var err error
+	if exceptTokenHash != "" {
+		rows, qErr := h.db.Pool.Query(ctx, "DELETE FROM user_sessions WHERE user_id = $1 AND token_hash != $2 RETURNING token_hash", userID, exceptTokenHash)
+		err = qErr
+		if qErr == nil {
+			defer rows.Close()
+			if h.auth != nil {
+				for rows.Next() {
+					var th string
+					if rows.Scan(&th) == nil && th != "" {
+						h.auth.RevokeTokenHash(th)
+					}
+				}
+			}
+		}
+	} else {
+		rows, qErr := h.db.Pool.Query(ctx, "DELETE FROM user_sessions WHERE user_id = $1 RETURNING token_hash", userID)
+		err = qErr
+		if qErr == nil {
+			defer rows.Close()
+			if h.auth != nil {
+				for rows.Next() {
+					var th string
+					if rows.Scan(&th) == nil && th != "" {
+						h.auth.RevokeTokenHash(th)
+					}
+				}
+			}
+		}
+		if h.auth != nil {
+			h.auth.RevokeAllUserTokens(userID)
+		}
+	}
+	if err != nil {
+		return err
+	}
+
+	if broadcastWS && h.hub != nil {
+		h.hub.SendToUser(userID, models.WSEvent{
+			Type: models.EventSessionRevoked,
+			Data: map[string]any{
+				"except_token_hash": exceptTokenHash,
+			},
+		})
+	}
+	return nil
 }
 
 func generateSixDigitCode() (string, error) {

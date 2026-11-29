@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/handlers"
+	"github.com/zerovc/zerovc/backend/internal/voice"
 )
 
 // TestE2EEM4_LiveKitParticipantMetadata tests that when E2EE is enabled,
@@ -19,7 +20,7 @@ func TestE2EEM4_LiveKitParticipantMetadata(t *testing.T) {
 	customStatus := "Testing E2EE"
 
 	// 1. E2EE enabled: metadata MUST contain e2ee_required: true and user_id
-	metaE2EE := handlers.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, true)
+	metaE2EE := voice.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, true)
 	var parsedE2EE map[string]any
 	if err := json.Unmarshal(metaE2EE, &parsedE2EE); err != nil {
 		t.Fatalf("Failed to parse E2EE metadata JSON: %v", err)
@@ -45,7 +46,7 @@ func TestE2EEM4_LiveKitParticipantMetadata(t *testing.T) {
 	}
 
 	// 2. Non-E2EE: metadata MUST NOT require E2EE nor leak user_id
-	metaPlain := handlers.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, false)
+	metaPlain := voice.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, false)
 	var parsedPlain map[string]any
 	if err := json.Unmarshal(metaPlain, &parsedPlain); err != nil {
 		t.Fatalf("Failed to parse plain metadata JSON: %v", err)
@@ -62,7 +63,7 @@ func TestE2EEM4_LiveKitParticipantMetadata(t *testing.T) {
 
 	// 3. E2EE with DeviceID: verify optional device_id inclusion
 	deviceID := "test-device-uuid-1234"
-	metaDevice := handlers.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, true, deviceID)
+	metaDevice := voice.BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus, userID, true, deviceID)
 	var parsedDevice map[string]any
 	if err := json.Unmarshal(metaDevice, &parsedDevice); err != nil {
 		t.Fatalf("Failed to parse device metadata JSON: %v", err)

@@ -88,18 +88,6 @@ func (h *ChannelHandler) checkChannelPermissions(ctx context.Context, guildID, u
 	return false, "você não tem permissão para gerenciar canais"
 }
 
-func (h *ChannelHandler) broadcastChannelEvent(ctx context.Context, guildID, channelID uuid.UUID, isPrivate bool, event models.WSEvent) {
-	if !channelHasViewRestrictions(ctx, h.db, guildID, channelID, isPrivate) {
-		h.hub.BroadcastToGuild(guildID, event)
-		return
-	}
-
-	allowedUserIDs, err := GetPrivateChannelAllowedUserIDs(ctx, h.db, guildID, channelID)
-	if err == nil && len(allowedUserIDs) > 0 {
-		h.hub.BroadcastToUsers(allowedUserIDs, event)
-	}
-}
-
 func (h *ChannelHandler) Create(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
@@ -170,7 +158,7 @@ func (h *ChannelHandler) Create(w http.ResponseWriter, r *http.Request) {
 		channel.RoleIDs = validRoleIDs
 	}
 
-	h.broadcastChannelEvent(r.Context(), guildID, channel.ID, channel.IsPrivate, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channel.ID, channel.IsPrivate, models.WSEvent{
 		Type: models.EventChannelCreate,
 		Data: channel,
 	})
@@ -436,7 +424,7 @@ func (h *ChannelHandler) Update(w http.ResponseWriter, r *http.Request) {
 		owRows.Close()
 	}
 
-	h.broadcastChannelEvent(r.Context(), guildID, channel.ID, channel.IsPrivate, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channel.ID, channel.IsPrivate, models.WSEvent{
 		Type: models.EventChannelUpdate,
 		Data: channel,
 	})
@@ -520,7 +508,7 @@ func (h *ChannelHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Post-Commit Side Effects
-	h.broadcastChannelEvent(r.Context(), guildID, channelID, isPrivate, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, isPrivate, models.WSEvent{
 		Type: models.EventChannelDelete,
 		Data: map[string]any{"id": channelID, "guild_id": guildID},
 	})
@@ -610,27 +598,6 @@ func (h *ChannelHandler) Reorder(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true})
-}
-
-// BuildLiveKitParticipantMetadata creates the standard JSON metadata payload for LiveKit voice/video participants.
-// If isE2EE is true, e2ee_required: true and user_id are strictly injected.
-// Optional deviceID can also be provided and included in the metadata.
-func BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus string, userID uuid.UUID, isE2EE bool, deviceID ...string) []byte {
-	metaMap := map[string]any{
-		"avatar_url":    avatarURL,
-		"display_name":  displayName,
-		"username":      username,
-		"custom_status": customStatus,
-	}
-	if isE2EE {
-		metaMap["e2ee_required"] = true
-		metaMap["user_id"] = userID.String()
-	}
-	if len(deviceID) > 0 && deviceID[0] != "" {
-		metaMap["device_id"] = deviceID[0]
-	}
-	b, _ := json.Marshal(metaMap)
-	return b
 }
 
 type JoinVoiceResponse struct {
@@ -769,7 +736,7 @@ func (h *ChannelHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 	session.User = user.ToPublic()
 
 	roomName := channelID.String()
-	metaJSON := BuildLiveKitParticipantMetadata(user.AvatarURL, user.DisplayName, user.Username, user.CustomStatus, userID, isE2EE)
+	metaJSON := voice.BuildLiveKitParticipantMetadata(user.AvatarURL, user.DisplayName, user.Username, user.CustomStatus, userID, isE2EE)
 	token, err := h.livekit.GenerateJoinToken(roomName, userID, user.Username, string(metaJSON), canSpeak)
 	if err != nil {
 		http.Error(w, `{"error":"failed to generate voice token"}`, http.StatusInternalServerError)
@@ -1226,8 +1193,8 @@ func (h *ChannelHandler) UpdatePermissionOverwrite(w http.ResponseWriter, r *htt
 		return
 	}
 
-	var guildID, ownerID uuid.UUID
-	err = h.db.Pool.QueryRow(r.Context(), "SELECT c.guild_id, g.owner_id FROM channels c INNER JOIN guilds g ON g.id = c.guild_id WHERE c.id = $1", channelID).Scan(&guildID, &ownerID)
+	var guildID uuid.UUID
+	err = h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", channelID).Scan(&guildID)
 	if err != nil {
 		http.Error(w, `{"error":"channel not found"}`, http.StatusNotFound)
 		return
@@ -1305,7 +1272,7 @@ func (h *ChannelHandler) UpdatePermissionOverwrite(w http.ResponseWriter, r *htt
 		owRows.Close()
 	}
 
-	h.broadcastChannelEvent(r.Context(), guildID, channel.ID, channel.IsPrivate, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channel.ID, channel.IsPrivate, models.WSEvent{
 		Type: models.EventChannelUpdate,
 		Data: channel,
 	})
@@ -1339,8 +1306,8 @@ func (h *ChannelHandler) DeletePermissionOverwrite(w http.ResponseWriter, r *htt
 		return
 	}
 
-	var guildID, ownerID uuid.UUID
-	err = h.db.Pool.QueryRow(r.Context(), "SELECT c.guild_id, g.owner_id FROM channels c INNER JOIN guilds g ON g.id = c.guild_id WHERE c.id = $1", channelID).Scan(&guildID, &ownerID)
+	var guildID uuid.UUID
+	err = h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", channelID).Scan(&guildID)
 	if err != nil {
 		http.Error(w, `{"error":"channel not found"}`, http.StatusNotFound)
 		return
@@ -1390,7 +1357,7 @@ func (h *ChannelHandler) DeletePermissionOverwrite(w http.ResponseWriter, r *htt
 		owRows.Close()
 	}
 
-	h.broadcastChannelEvent(r.Context(), guildID, channel.ID, channel.IsPrivate, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channel.ID, channel.IsPrivate, models.WSEvent{
 		Type: models.EventChannelUpdate,
 		Data: channel,
 	})

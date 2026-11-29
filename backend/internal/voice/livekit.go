@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -75,4 +76,25 @@ func (s *LiveKitService) GenerateScreenShareToken(roomName string, userID uuid.U
 
 func (s *LiveKitService) GetPublicURL() string {
 	return s.publicURL
+}
+
+// BuildLiveKitParticipantMetadata creates the standard JSON metadata payload for LiveKit voice/video participants.
+// If isE2EE is true, e2ee_required: true and user_id are strictly injected.
+// Optional deviceID can also be provided and included in the metadata.
+func BuildLiveKitParticipantMetadata(avatarURL, displayName, username, customStatus string, userID uuid.UUID, isE2EE bool, deviceID ...string) []byte {
+	metaMap := map[string]any{
+		"avatar_url":    avatarURL,
+		"display_name":  displayName,
+		"username":      username,
+		"custom_status": customStatus,
+	}
+	if isE2EE {
+		metaMap["e2ee_required"] = true
+		metaMap["user_id"] = userID.String()
+	}
+	if len(deviceID) > 0 && deviceID[0] != "" {
+		metaMap["device_id"] = deviceID[0]
+	}
+	b, _ := json.Marshal(metaMap)
+	return b
 }

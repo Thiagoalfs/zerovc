@@ -278,7 +278,7 @@ func TestE2EEM5_HTTP_Gating_Endpoints(t *testing.T) {
 	t.Run("EnableChannelE2EE_MethodNotAllowedOnGET", func(t *testing.T) {
 		handler := handlers.NewE2EEHandler(nil, nil)
 		r := chi.NewRouter()
-		r.HandleFunc("/api/channels/{id}/e2ee/enable", handler.EnableChannelE2EE)
+		r.Post("/api/channels/{id}/e2ee/enable", handler.EnableChannelE2EE)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/channels/"+uuid.New().String()+"/e2ee/enable", nil)
 		rec := httptest.NewRecorder()
@@ -310,7 +310,7 @@ func TestE2EEM5_HTTP_Gating_Endpoints(t *testing.T) {
 		r := chi.NewRouter()
 		r.Get("/api/channels/{id}/e2ee/audience", handler.GetChannelAudience)
 
-		ctx := auth.SetUserIDInContext(context.Background(), uuid.New())
+		ctx := auth.ContextWithUserID(context.Background(), uuid.New())
 		req := httptest.NewRequest(http.MethodGet, "/api/channels/invalid-uuid-string/e2ee/audience", nil).WithContext(ctx)
 		rec := httptest.NewRecorder()
 

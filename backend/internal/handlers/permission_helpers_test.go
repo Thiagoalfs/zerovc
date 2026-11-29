@@ -328,3 +328,35 @@ func TestEvalRoleOverwrites(t *testing.T) {
 		}
 	})
 }
+
+func TestCanUserViewChannelInMemory(t *testing.T) {
+	ownerID := uuid.New()
+	adminID := uuid.New()
+	memberID := uuid.New()
+	everyoneID := uuid.New()
+	adminRole := uuid.New()
+	vipRole := uuid.New()
+	rolePerms := map[uuid.UUID]int64{
+		everyoneID: models.PermViewChannel,
+		adminRole:  models.PermAdministrator,
+		vipRole:    0,
+	}
+
+	if !canUserViewChannelInMemory(ownerID, ownerID, everyoneID, models.PermViewChannel, nil, rolePerms, true, nil, nil, nil) {
+		t.Fatal("owner should always view private channel")
+	}
+	if !canUserViewChannelInMemory(adminID, ownerID, everyoneID, 0, []uuid.UUID{adminRole}, rolePerms, true, nil, nil, map[uuid.UUID]roleOverwrite{everyoneID: {Deny: models.PermViewChannel}}) {
+		t.Fatal("admin should bypass private and deny overwrites")
+	}
+	catOW := map[uuid.UUID]roleOverwrite{everyoneID: {Deny: models.PermViewChannel}}
+	chanOW := map[uuid.UUID]roleOverwrite{vipRole: {Allow: models.PermViewChannel}}
+	if canUserViewChannelInMemory(memberID, ownerID, everyoneID, models.PermViewChannel, []uuid.UUID{everyoneID}, rolePerms, false, nil, catOW, chanOW) {
+		t.Fatal("member without vipRole should be denied by category @everyone deny")
+	}
+	if !canUserViewChannelInMemory(memberID, ownerID, everyoneID, models.PermViewChannel, []uuid.UUID{everyoneID, vipRole}, rolePerms, false, nil, catOW, chanOW) {
+		t.Fatal("member with vipRole should be allowed by channel overwrite over category deny")
+	}
+	if !canUserViewChannelInMemory(memberID, ownerID, everyoneID, 0, []uuid.UUID{vipRole}, rolePerms, true, map[uuid.UUID]bool{vipRole: true}, nil, nil) {
+		t.Fatal("member with private role access should view private channel")
+	}
+}

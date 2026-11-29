@@ -3,14 +3,12 @@ package handlers
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5"
 	"github.com/zerovc/zerovc/backend/internal/auth"
 	"github.com/zerovc/zerovc/backend/internal/database"
 	"github.com/zerovc/zerovc/backend/internal/gateway"
@@ -689,26 +687,7 @@ func (h *DMGroupHandler) ListMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := 50
-	if l := r.URL.Query().Get("limit"); l != "" {
-		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 && parsed <= 50 {
-			limit = parsed
-		}
-	}
-
-	var beforeTime *time.Time
-	if b := r.URL.Query().Get("before"); b != "" {
-		if t, err := time.Parse(time.RFC3339Nano, b); err == nil {
-			beforeTime = &t
-		} else if t, err := time.Parse(time.RFC3339, b); err == nil {
-			beforeTime = &t
-		} else if beforeUUID, err := uuid.Parse(b); err == nil {
-			var t time.Time
-			if h.db.Pool.QueryRow(r.Context(), "SELECT created_at FROM dm_group_messages WHERE id = $1", beforeUUID).Scan(&t) == nil {
-				beforeTime = &t
-			}
-		}
-	}
+	limit, beforeTime := parseMessagePagination(r.Context(), h.db, "dm_group_messages", r)
 
 	query := `
 		SELECT m.id, m.group_id, m.author_id, m.content, m.attachments, m.embeds, m.invoker_id, m.reply_to_id, m.is_pinned, m.is_edited, m.is_tts, m.edited_at, COALESCE(m.encrypted, false), m.e2ee_ciphertext, m.e2ee_meta, m.created_at,
@@ -728,11 +707,18 @@ func (h *DMGroupHandler) ListMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
+	messages := scanDMGroupMessages(rows)
+	reverseSlice(messages)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(messages)
+}
+
+func scanDMGroupMessages(rows pgx.Rows) []models.DMGroupMessage {
 	messages := make([]models.DMGroupMessage, 0)
 	for rows.Next() {
 		var msg models.DMGroupMessage
-		var attachBytes []byte
-		var embedsBytes []byte
+		var attachBytes, embedsBytes []byte
 		var invID *uuid.UUID
 		var invUsername, invDisplayName, invAvatar *string
 
@@ -740,49 +726,15 @@ func (h *DMGroupHandler) ListMessages(w http.ResponseWriter, r *http.Request) {
 			&msg.ID, &msg.GroupID, &msg.AuthorID, &msg.Content, &attachBytes, &embedsBytes, &msg.InvokerID, &msg.ReplyToID, &msg.IsPinned, &msg.IsEdited, &msg.IsTTS, &msg.EditedAt, &msg.Encrypted, &msg.E2EECiphertext, &msg.E2EEMeta, &msg.CreatedAt,
 			&msg.Author.Username, &msg.Author.DisplayName, &msg.Author.AvatarURL, &msg.Author.BannerURL, &msg.Author.Bio, &msg.Author.Status, &msg.Author.CustomStatus,
 			&invID, &invUsername, &invDisplayName, &invAvatar,
-		); err == nil {
-			msg.Author.ID = msg.AuthorID
-			if len(attachBytes) > 0 {
-				json.Unmarshal(attachBytes, &msg.Attachments)
-			}
-			if msg.Attachments == nil {
-				msg.Attachments = make([]models.Attachment, 0)
-			}
-			if len(embedsBytes) > 0 {
-				json.Unmarshal(embedsBytes, &msg.Embeds)
-			}
-			if msg.Embeds == nil {
-				msg.Embeds = make([]models.MessageEmbed, 0)
-			}
-			if invID != nil {
-				var dName, aUrl, uName string
-				if invDisplayName != nil {
-					dName = *invDisplayName
-				}
-				if invAvatar != nil {
-					aUrl = *invAvatar
-				}
-				if invUsername != nil {
-					uName = *invUsername
-				}
-				msg.Invoker = &models.UserPublic{
-					ID:          *invID,
-					Username:    uName,
-					DisplayName: dName,
-					AvatarURL:   aUrl,
-				}
-			}
-			messages = append(messages, msg)
+		); err != nil {
+			continue
 		}
+		msg.Author.ID = msg.AuthorID
+		msg.Attachments, msg.Embeds = unmarshalAttachmentsAndEmbeds(attachBytes, embedsBytes)
+		msg.Invoker = buildOptionalUserPublic(invID, invUsername, invDisplayName, invAvatar)
+		messages = append(messages, msg)
 	}
-
-	// Reverse to chronological order
-	for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
-		messages[i], messages[j] = messages[j], messages[i]
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(messages)
+	return messages
 }
 
 func (h *DMGroupHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
@@ -814,42 +766,14 @@ func (h *DMGroupHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req struct {
-		ID             *uuid.UUID          `json:"id,omitempty"`
-		Content        string              `json:"content"`
-		Attachments    []models.Attachment `json:"attachments"`
-		ReplyToID      *uuid.UUID          `json:"reply_to_id,omitempty"`
-		IsTTS          bool                `json:"is_tts,omitempty"`
-		Encrypted      *bool               `json:"encrypted,omitempty"`
-		E2EECiphertext *string             `json:"e2ee_ciphertext,omitempty"`
-		E2EEMeta       json.RawMessage     `json:"e2ee_meta,omitempty"`
-	}
+	var req SendMessageRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 		return
 	}
 
-	isEncrypted := req.Encrypted != nil && *req.Encrypted
-
-	// Plaintext Gating State Machine:
-	if e2eeEnabled {
-		if !isEncrypted || req.E2EECiphertext == nil || *req.E2EECiphertext == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			w.Write([]byte(`{"error":"e2ee_required"}`))
-			return
-		}
-	} else {
-		if isEncrypted || (req.E2EECiphertext != nil && *req.E2EECiphertext != "") {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusConflict)
-			w.Write([]byte(`{"error":"e2ee_not_enabled"}`))
-			return
-		}
-	}
-
-	if len(req.Attachments) > 10 {
-		http.Error(w, `{"error":"O limite máximo é de 10 anexos por mensagem"}`, http.StatusBadRequest)
+	isEncrypted, contentToStore, ok := prepareIncomingMessage(w, req, e2eeEnabled)
+	if !ok {
 		return
 	}
 
@@ -862,94 +786,43 @@ func (h *DMGroupHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !isEncrypted {
-		if req.Content == "" && len(req.Attachments) == 0 {
-			http.Error(w, `{"error":"content required"}`, http.StatusBadRequest)
-			return
-		}
-		if len(req.Content) > 2000 {
-			http.Error(w, `{"error":"O limite de tamanho de mensagem é 2.000 caracteres"}`, http.StatusBadRequest)
-			return
-		}
-	} else {
-		if req.E2EECiphertext == nil || *req.E2EECiphertext == "" {
-			http.Error(w, `{"error":"ciphertext and metadata required for encrypted message"}`, http.StatusBadRequest)
-			return
-		}
-	}
-
 	// Fetch author details
-	var author models.UserPublic
-	h.db.Pool.QueryRow(r.Context(), "SELECT id, username, display_name, avatar_url, banner_url, bio, status, custom_status FROM users WHERE id = $1", userID).Scan(
-		&author.ID, &author.Username, &author.DisplayName, &author.AvatarURL, &author.BannerURL, &author.Bio, &author.Status, &author.CustomStatus,
-	)
+	author, _ := fetchAuthorPublic(r.Context(), h.db, userID)
 
-	// Idempotency Contract Check
-	if req.ID != nil && *req.ID != uuid.Nil {
+	messageID := resolveMessageID(req.ID)
+	fetchExisting := func(ctx context.Context) (*idempotentMessageResult, error) {
 		var existing models.DMGroupMessage
 		var existAttach, existEmbeds []byte
-		checkQuery := `
+		err := h.db.Pool.QueryRow(ctx, `
 			SELECT id, group_id, author_id, content, attachments, embeds, reply_to_id, is_pinned, is_edited, is_tts, edited_at, COALESCE(encrypted, false), e2ee_ciphertext, e2ee_meta, created_at
 			FROM dm_group_messages
 			WHERE group_id = $1 AND id = $2
-		`
-		rowErr := h.db.Pool.QueryRow(r.Context(), checkQuery, groupID, *req.ID).Scan(
+		`, groupID, messageID).Scan(
 			&existing.ID, &existing.GroupID, &existing.AuthorID, &existing.Content, &existAttach, &existEmbeds, &existing.ReplyToID, &existing.IsPinned, &existing.IsEdited, &existing.IsTTS, &existing.EditedAt, &existing.Encrypted, &existing.E2EECiphertext, &existing.E2EEMeta, &existing.CreatedAt,
 		)
-		if rowErr == nil {
-			if existing.AuthorID != userID {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusConflict)
-				w.Write([]byte(`{"error":"idempotency_conflict"}`))
-				return
-			}
+		if err != nil {
+			return nil, err
+		}
+		existing.Author = author
+		existing.Attachments, existing.Embeds = unmarshalAttachmentsAndEmbeds(existAttach, existEmbeds)
+		existing.Reactions = make([]models.MessageReaction, 0)
+		return &idempotentMessageResult{
+			AuthorID:   existing.AuthorID,
+			Encrypted:  existing.Encrypted,
+			Ciphertext: existing.E2EECiphertext,
+			Content:    existing.Content,
+			Payload:    existing,
+		}, nil
+	}
 
-			payloadMatches := false
-			if isEncrypted {
-				if existing.Encrypted && existing.E2EECiphertext != nil && req.E2EECiphertext != nil && *existing.E2EECiphertext == *req.E2EECiphertext {
-					payloadMatches = true
-				}
-			} else {
-				if !existing.Encrypted && existing.Content == req.Content {
-					payloadMatches = true
-				}
-			}
-
-			if !payloadMatches {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusConflict)
-				w.Write([]byte(`{"error":"idempotency_conflict"}`))
-				return
-			}
-
-			existing.Author = author
-			if len(existAttach) > 0 {
-				_ = json.Unmarshal(existAttach, &existing.Attachments)
-			}
-			if existing.Attachments == nil {
-				existing.Attachments = make([]models.Attachment, 0)
-			}
-			existing.Reactions = make([]models.MessageReaction, 0)
-
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			json.NewEncoder(w).Encode(existing)
+	// Idempotency Contract Check
+	if req.ID != nil && *req.ID != uuid.Nil {
+		if respondIfIdempotent(w, r.Context(), fetchExisting, userID, isEncrypted, req) {
 			return
 		}
 	}
 
-	// Zero plaintext storage
-	contentToStore := req.Content
-	if isEncrypted {
-		contentToStore = ""
-	}
-
 	attachBytes, _ := json.Marshal(req.Attachments)
-	messageID := uuid.New()
-	if req.ID != nil && *req.ID != uuid.Nil {
-		messageID = *req.ID
-	}
-
 	var msg models.DMGroupMessage
 	insertQuery := `
 		INSERT INTO dm_group_messages (id, group_id, author_id, content, attachments, reply_to_id, is_tts, encrypted, e2ee_ciphertext, e2ee_meta)
@@ -961,55 +834,7 @@ func (h *DMGroupHandler) SendMessage(w http.ResponseWriter, r *http.Request) {
 		&msg.ID, &msg.GroupID, &msg.AuthorID, &msg.Content, &rawAttach, &msg.ReplyToID, &msg.IsPinned, &msg.IsEdited, &msg.IsTTS, &msg.EditedAt, &msg.Encrypted, &msg.E2EECiphertext, &msg.E2EEMeta, &msg.CreatedAt,
 	)
 	if err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			var existing models.DMGroupMessage
-			var existAttach, existEmbeds []byte
-			checkQuery := `
-				SELECT id, group_id, author_id, content, attachments, embeds, reply_to_id, is_pinned, is_edited, is_tts, edited_at, COALESCE(encrypted, false), e2ee_ciphertext, e2ee_meta, created_at
-				FROM dm_group_messages
-				WHERE group_id = $1 AND id = $2
-			`
-			if qErr := h.db.Pool.QueryRow(r.Context(), checkQuery, groupID, messageID).Scan(
-				&existing.ID, &existing.GroupID, &existing.AuthorID, &existing.Content, &existAttach, &existEmbeds, &existing.ReplyToID, &existing.IsPinned, &existing.IsEdited, &existing.IsTTS, &existing.EditedAt, &existing.Encrypted, &existing.E2EECiphertext, &existing.E2EEMeta, &existing.CreatedAt,
-			); qErr == nil {
-				if existing.AuthorID != userID {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusConflict)
-					w.Write([]byte(`{"error":"idempotency_conflict"}`))
-					return
-				}
-				payloadMatches := false
-				if isEncrypted {
-					if existing.Encrypted && existing.E2EECiphertext != nil && req.E2EECiphertext != nil && *existing.E2EECiphertext == *req.E2EECiphertext {
-						payloadMatches = true
-					}
-				} else {
-					if !existing.Encrypted && existing.Content == req.Content {
-						payloadMatches = true
-					}
-				}
-				if !payloadMatches {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusConflict)
-					w.Write([]byte(`{"error":"idempotency_conflict"}`))
-					return
-				}
-				existing.Author = author
-				if len(existAttach) > 0 {
-					_ = json.Unmarshal(existAttach, &existing.Attachments)
-				}
-				if existing.Attachments == nil {
-					existing.Attachments = make([]models.Attachment, 0)
-				}
-				existing.Reactions = make([]models.MessageReaction, 0)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusOK)
-				json.NewEncoder(w).Encode(existing)
-				return
-			}
-		}
-		http.Error(w, `{"error":"failed to insert message"}`, http.StatusInternalServerError)
+		handleInsertIdempotency(w, r.Context(), err, fetchExisting, userID, isEncrypted, req, "failed to insert message")
 		return
 	}
 
@@ -1152,7 +977,7 @@ func (h *DMGroupHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 		&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.BannerURL, &u.Bio, &u.Status, &u.CustomStatus,
 	)
 
-	metaJSON := BuildLiveKitParticipantMetadata(u.AvatarURL, u.DisplayName, u.Username, u.CustomStatus, userID, isE2EE)
+	metaJSON := voice.BuildLiveKitParticipantMetadata(u.AvatarURL, u.DisplayName, u.Username, u.CustomStatus, userID, isE2EE)
 
 	userName := u.DisplayName
 	if userName == "" {
@@ -1430,47 +1255,7 @@ func (h *DMGroupHandler) ListPinned(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 
-	messages := make([]models.DMGroupMessage, 0)
-	for rows.Next() {
-		var msg models.DMGroupMessage
-		var attachBytes, embedsBytes []byte
-		var invokerID, invokerUserID *uuid.UUID
-		var invokerUsername, invokerDisplayName, invokerAvatarURL *string
-
-		if err := rows.Scan(
-			&msg.ID, &msg.GroupID, &msg.AuthorID, &msg.Content, &attachBytes, &embedsBytes, &invokerID, &msg.ReplyToID, &msg.IsPinned, &msg.IsEdited, &msg.IsTTS, &msg.EditedAt, &msg.Encrypted, &msg.E2EECiphertext, &msg.E2EEMeta, &msg.CreatedAt,
-			&msg.Author.Username, &msg.Author.DisplayName, &msg.Author.AvatarURL, &msg.Author.BannerURL, &msg.Author.Bio, &msg.Author.Status, &msg.Author.CustomStatus,
-			&invokerUserID, &invokerUsername, &invokerDisplayName, &invokerAvatarURL,
-		); err == nil {
-			msg.Author.ID = msg.AuthorID
-			msg.InvokerID = invokerID
-			if invokerUserID != nil && invokerUsername != nil {
-				var dName, aUrl string
-				if invokerDisplayName != nil {
-					dName = *invokerDisplayName
-				}
-				if invokerAvatarURL != nil {
-					aUrl = *invokerAvatarURL
-				}
-				msg.Invoker = &models.UserPublic{
-					ID:          *invokerUserID,
-					Username:    *invokerUsername,
-					DisplayName: dName,
-					AvatarURL:   aUrl,
-				}
-			}
-			if len(attachBytes) > 0 {
-				json.Unmarshal(attachBytes, &msg.Attachments)
-			}
-			if msg.Attachments == nil {
-				msg.Attachments = make([]models.Attachment, 0)
-			}
-			if len(embedsBytes) > 0 {
-				json.Unmarshal(embedsBytes, &msg.Embeds)
-			}
-			messages = append(messages, msg)
-		}
-	}
+	messages := scanDMGroupMessages(rows)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(messages)

@@ -161,7 +161,7 @@ func TestE2EEBackup_HTTP_Gating_Endpoints(t *testing.T) {
 
 	t.Run("UploadBackup_MethodNotAllowedOnGET", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/backup", handler.UploadBackup)
+		r.Post("/api/e2ee/backup", handler.UploadBackup)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/e2ee/backup", nil)
 		rec := httptest.NewRecorder()
@@ -219,7 +219,7 @@ func TestE2EEBackup_HTTP_Gating_Endpoints(t *testing.T) {
 
 	t.Run("GetBackup_MethodNotAllowedOnPOST", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/backup", handler.GetBackup)
+		r.Get("/api/e2ee/backup", handler.GetBackup)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/e2ee/backup", nil)
 		rec := httptest.NewRecorder()
@@ -247,7 +247,7 @@ func TestE2EEBackup_HTTP_Gating_Endpoints(t *testing.T) {
 
 	t.Run("DeleteBackup_MethodNotAllowedOnGET", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/backup/delete", handler.DeleteBackup)
+		r.Post("/api/e2ee/backup/delete", handler.DeleteBackup)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/e2ee/backup/delete", nil)
 		rec := httptest.NewRecorder()

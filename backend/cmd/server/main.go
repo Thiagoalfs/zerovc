@@ -18,7 +18,6 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/go-chi/httprate"
-	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/auth"
 	"github.com/zerovc/zerovc/backend/internal/config"
 	"github.com/zerovc/zerovc/backend/internal/database"
@@ -26,7 +25,6 @@ import (
 	"github.com/zerovc/zerovc/backend/internal/gateway"
 	"github.com/zerovc/zerovc/backend/internal/handlers"
 	appMiddleware "github.com/zerovc/zerovc/backend/internal/middleware"
-	"github.com/zerovc/zerovc/backend/internal/models"
 	"github.com/zerovc/zerovc/backend/internal/ratelimit"
 	"github.com/zerovc/zerovc/backend/internal/services"
 	"github.com/zerovc/zerovc/backend/internal/voice"
@@ -96,150 +94,13 @@ func main() {
 
 	// 3. Initialize Services
 	authService := auth.NewService(jwtSecret)
-	authService.SessionValidator = func(ctx context.Context, userID uuid.UUID, tokenHash string) bool {
-		var exists bool
-		err := db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM user_sessions WHERE user_id = $1 AND token_hash = $2)", userID, tokenHash).Scan(&exists)
-		return err == nil && exists
-	}
+	authService.SessionValidator = handlers.NewSessionValidator(db)
 	csrfService := appMiddleware.NewCSRFService(jwtSecret)
 	livekitService := voice.NewLiveKitService(livekitKey, livekitSecret, livekitPublicURL)
 	hub := gateway.NewHub()
 	userGuildsCache := gateway.NewUserGuildsCache(5 * time.Minute)
 	hub.UserGuildsCache = userGuildsCache
-	hub.DeviceValidator = func(ctx context.Context, userID, deviceID uuid.UUID) bool {
-		var exists bool
-		err := db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM e2ee_devices WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL)", deviceID, userID).Scan(&exists)
-		return err == nil && exists
-	}
-	hub.ChannelUsersProvider = func(ctx context.Context, guildID, channelID uuid.UUID) ([]uuid.UUID, bool) {
-		var isPrivate bool
-		err := db.Pool.QueryRow(ctx, "SELECT is_private FROM channels WHERE id = $1 AND guild_id = $2", channelID, guildID).Scan(&isPrivate)
-		if err != nil || !isPrivate {
-			return nil, false
-		}
-
-		uids, err := handlers.GetPrivateChannelAllowedUserIDs(ctx, db, guildID, channelID)
-		if err != nil {
-			return nil, true
-		}
-		return uids, true
-	}
-	hub.DMParticipantsProvider = func(ctx context.Context, conversationID, senderID uuid.UUID) []uuid.UUID {
-		var user1ID, user2ID uuid.UUID
-		err := db.Pool.QueryRow(ctx, `
-			SELECT user1_id, user2_id
-			FROM dm_rooms
-			WHERE id = $1 AND (user1_id = $2 OR user2_id = $2)
-		`, conversationID, senderID).Scan(&user1ID, &user2ID)
-		if err == nil {
-			if user1ID == senderID {
-				return []uuid.UUID{user2ID}
-			}
-			return []uuid.UUID{user1ID}
-		}
-
-		var isMember bool
-		err = db.Pool.QueryRow(ctx, `
-			SELECT EXISTS(
-				SELECT 1 FROM dm_group_members
-				WHERE group_id = $1 AND user_id = $2
-			)
-		`, conversationID, senderID).Scan(&isMember)
-		if err != nil || !isMember {
-			return nil
-		}
-
-		rows, err := db.Pool.Query(ctx, `
-			SELECT user_id
-			FROM dm_group_members
-			WHERE group_id = $1 AND user_id <> $2
-		`, conversationID, senderID)
-		if err != nil {
-			return nil
-		}
-		defer rows.Close()
-
-		var participants []uuid.UUID
-		for rows.Next() {
-			var uid uuid.UUID
-			if err := rows.Scan(&uid); err == nil && uid != uuid.Nil {
-				participants = append(participants, uid)
-			}
-		}
-		return participants
-	}
-
-	// On user connection: update user status to 'online' if was 'offline', and broadcast
-	hub.OnUserConnected = func(userID uuid.UUID) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		var savedStatus string
-		_ = db.Pool.QueryRow(ctx, "SELECT COALESCE(NULLIF(saved_status, ''), 'online') FROM users WHERE id = $1", userID).Scan(&savedStatus)
-		if savedStatus == "offline" || savedStatus == "" {
-			savedStatus = "online"
-		}
-		db.Pool.Exec(ctx, "UPDATE users SET status = $1 WHERE id = $2", savedStatus, userID)
-
-		targetIDs := hub.GetRelatedUserIDs(userID)
-		hasSelf := false
-		for _, id := range targetIDs {
-			if id == userID {
-				hasSelf = true
-				break
-			}
-		}
-		if !hasSelf {
-			targetIDs = append(targetIDs, userID)
-		}
-		hub.BroadcastToUsers(targetIDs, models.WSEvent{
-			Type: models.EventUserUpdate,
-			Data: map[string]any{
-				"id":     userID,
-				"status": savedStatus,
-			},
-		})
-	}
-
-	// Auto-clean voice session on user disconnection and mark as offline
-	hub.OnUserDisconnected = func(userID uuid.UUID) {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		var channelID, guildID uuid.UUID
-		query := `
-			SELECT vs.channel_id, c.guild_id
-			FROM voice_sessions vs
-			INNER JOIN channels c ON c.id = vs.channel_id
-			WHERE vs.user_id = $1
-		`
-		err := db.Pool.QueryRow(ctx, query, userID).Scan(&channelID, &guildID)
-		if err == nil {
-			db.Pool.Exec(ctx, "DELETE FROM voice_sessions WHERE user_id = $1", userID)
-			if guildID != uuid.Nil {
-				hub.BroadcastToGuild(guildID, models.WSEvent{
-					Type: models.EventVoiceStateUpdate,
-					Data: map[string]any{
-						"action":     "leave",
-						"channel_id": channelID,
-						"user_id":    userID,
-					},
-				})
-			}
-		}
-
-		// Update database status to offline, clear activity and broadcast
-		db.Pool.Exec(ctx, "UPDATE users SET status = 'offline', custom_activity = NULL WHERE id = $1", userID)
-		targetIDs := hub.GetRelatedUserIDs(userID)
-		hub.BroadcastToUsers(targetIDs, models.WSEvent{
-			Type: models.EventUserUpdate,
-			Data: map[string]any{
-				"id":              userID,
-				"status":          "offline",
-				"custom_activity": nil,
-			},
-		})
-	}
+	handlers.ConfigureHubCallbacks(db, hub)
 
 	go hub.Run()
 
@@ -266,7 +127,7 @@ func main() {
 	commandHandler := handlers.NewCommandHandler(db, hub, uploadDir)
 
 	// Temp Cleaner: auto-deletes bot temporary files after 24 hours & purges existing bot files
-	tempCleaner := services.NewTempCleaner(db, uploadDir, hub)
+	tempCleaner := services.NewTempCleaner(db, uploadDir)
 	go tempCleaner.Start(context.Background())
 
 	rawgAPIKey := getEnv("RAWG_API_KEY", "")
@@ -637,38 +498,7 @@ func main() {
 		})
 
 		// WebSocket Gateway (Protected)
-		r.Get("/ws", func(w http.ResponseWriter, r *http.Request) {
-			userID, ok := auth.GetUserIDFromContext(r.Context())
-			if !ok {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
-
-			// Otimização de Concorrência: Cache em memória de guildas do usuário para evitar sobrecarga no PostgreSQL
-			if cachedGuilds, found := userGuildsCache.Get(userID); found {
-				for _, gID := range cachedGuilds {
-					hub.AddGuildMember(gID, userID)
-				}
-			} else {
-				queryCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-				rows, err := db.Pool.Query(queryCtx, "SELECT guild_id FROM guild_members WHERE user_id = $1", userID)
-				if err == nil {
-					var gIDs []uuid.UUID
-					for rows.Next() {
-						var gID uuid.UUID
-						if scanErr := rows.Scan(&gID); scanErr == nil {
-							gIDs = append(gIDs, gID)
-							hub.AddGuildMember(gID, userID)
-						}
-					}
-					rows.Close()
-					userGuildsCache.Set(userID, gIDs)
-				}
-				cancel()
-			}
-
-			gateway.ServeWs(hub, w, r, userID)
-		})
+		r.Get("/ws", handlers.ServeWebSocket(db, hub, userGuildsCache))
 	})
 
 	// 6. Internal CDN for user, guild and temporary bot uploaded media
@@ -751,16 +581,7 @@ func main() {
 			segments := strings.Split(trimmedPath, "/")
 			if len(segments) >= 2 && (segments[0] == "invite" || segments[0] == "invites") && len(segments[1]) == 10 {
 				code := segments[1]
-				var guildName string
-				var guildIcon *string
-				var memberCount int
-				q := `
-					SELECT g.name, g.icon_url, (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id)
-					FROM guild_invites gi
-					INNER JOIN guilds g ON g.id = gi.guild_id
-					WHERE gi.code = $1
-				`
-				if err := db.Pool.QueryRow(r.Context(), q, code).Scan(&guildName, &guildIcon, &memberCount); err == nil {
+				if guildName, guildIcon, memberCount, ok := inviteHandler.GetInvitePreviewMeta(r.Context(), code); ok {
 					inviteTitle := fmt.Sprintf("Você foi convidado para participar do servidor %s no ZeroVC!", guildName)
 					inviteDesc := fmt.Sprintf("Junte-se a %d membros no servidor %s. Converse por voz, vídeo e texto com latência zero.", memberCount, guildName)
 					inviteImg := appURL + "/icon.png"

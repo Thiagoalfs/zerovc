@@ -431,27 +431,31 @@ func (h *RoleHandler) Delete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *RoleHandler) AssignRole(w http.ResponseWriter, r *http.Request) {
+	h.mutateMemberRole(w, r, true)
+}
+
+func (h *RoleHandler) RemoveRole(w http.ResponseWriter, r *http.Request) {
+	h.mutateMemberRole(w, r, false)
+}
+
+func (h *RoleHandler) mutateMemberRole(w http.ResponseWriter, r *http.Request, assign bool) {
 	actorID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	guildIDStr := chi.URLParam(r, "guildID")
-	userIDStr := chi.URLParam(r, "userID")
-	roleIDStr := chi.URLParam(r, "roleID")
-
-	guildID, err := uuid.Parse(guildIDStr)
+	guildID, err := uuid.Parse(chi.URLParam(r, "guildID"))
 	if err != nil {
 		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
 		return
 	}
-	targetUserID, err := uuid.Parse(userIDStr)
+	targetUserID, err := uuid.Parse(chi.URLParam(r, "userID"))
 	if err != nil {
 		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
 		return
 	}
-	roleID, err := uuid.Parse(roleIDStr)
+	roleID, err := uuid.Parse(chi.URLParam(r, "roleID"))
 	if err != nil {
 		http.Error(w, `{"error":"invalid role id"}`, http.StatusBadRequest)
 		return
@@ -465,6 +469,11 @@ func (h *RoleHandler) AssignRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !assign && roleName == "@everyone" {
+		http.Error(w, `{"error":"o cargo @everyone não pode ser removido dos membros"}`, http.StatusBadRequest)
+		return
+	}
+
 	actorCtx, err := loadActorGuildContext(r.Context(), h.db, guildID, actorID)
 	if err != nil {
 		http.Error(w, `{"error":"guild not found"}`, http.StatusNotFound)
@@ -475,7 +484,7 @@ func (h *RoleHandler) AssignRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !actorCtx.IsOwner && !actorCtx.HasAdmin {
+	if assign && !actorCtx.IsOwner && !actorCtx.HasAdmin {
 		if (rolePerms & models.PermAdministrator) != 0 {
 			http.Error(w, `{"error":"forbidden: apenas administradores podem atribuir cargos com permissão de administrador"}`, http.StatusForbidden)
 			return
@@ -509,139 +518,24 @@ func (h *RoleHandler) AssignRole(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var isMember bool
-	err = h.db.Pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM guild_members WHERE guild_id = $1 AND user_id = $2)", guildID, targetUserID).Scan(&isMember)
-	if err != nil || !isMember {
-		http.Error(w, `{"error":"member not found in guild"}`, http.StatusNotFound)
-		return
-	}
-
-	_, err = h.db.Pool.Exec(r.Context(), "INSERT INTO guild_member_roles (guild_id, user_id, role_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", guildID, targetUserID, roleID)
-	if err != nil {
-		http.Error(w, `{"error":"failed to assign role"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// Fetch updated roles for member and broadcast
-	var updatedRoles []models.Role
-	rRows, rErr := h.db.Pool.Query(r.Context(), `
-		SELECT gr.id, gr.guild_id, gr.name, gr.color, gr.position, gr.permissions, COALESCE(gr.hoist, false), COALESCE(gr.mentionable, false), gr.created_at
-		FROM guild_roles gr
-		INNER JOIN guild_member_roles gmr ON gmr.role_id = gr.id
-		WHERE gmr.guild_id = $1 AND gmr.user_id = $2
-		ORDER BY gr.position ASC
-	`, guildID, targetUserID)
-	if rErr == nil {
-		for rRows.Next() {
-			var r models.Role
-			if rRows.Scan(&r.ID, &r.GuildID, &r.Name, &r.Color, &r.Position, &r.Permissions, &r.Hoist, &r.Mentionable, &r.CreatedAt) == nil {
-				updatedRoles = append(updatedRoles, r)
-			}
-		}
-		rRows.Close()
-	}
-
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
-		Type: models.EventGuildMemberUpdate,
-		Data: map[string]any{
-			"guild_id": guildID,
-			"user_id":  targetUserID,
-			"roles":    updatedRoles,
-		},
-	})
-
-	audit.Log(r.Context(), h.db, h.hub, guildID, actorID, "ROLE_ASSIGN", &targetUserID, map[string]any{
-		"role_id":   roleID,
-		"role_name": roleName,
-	})
-
-	if h.debouncer != nil {
-		h.debouncer.TriggerGuildChannels(r.Context(), guildID)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{"success": true, "roles": updatedRoles})
-}
-
-func (h *RoleHandler) RemoveRole(w http.ResponseWriter, r *http.Request) {
-	actorID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return
-	}
-
-	guildIDStr := chi.URLParam(r, "guildID")
-	userIDStr := chi.URLParam(r, "userID")
-	roleIDStr := chi.URLParam(r, "roleID")
-
-	guildID, err := uuid.Parse(guildIDStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid guild id"}`, http.StatusBadRequest)
-		return
-	}
-	targetUserID, err := uuid.Parse(userIDStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid user id"}`, http.StatusBadRequest)
-		return
-	}
-	roleID, err := uuid.Parse(roleIDStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid role id"}`, http.StatusBadRequest)
-		return
-	}
-
-	var rolePosition int
-	var roleName string
-	if err := h.db.Pool.QueryRow(r.Context(), "SELECT position, name FROM guild_roles WHERE id = $1 AND guild_id = $2", roleID, guildID).Scan(&rolePosition, &roleName); err != nil {
-		http.Error(w, `{"error":"role not found"}`, http.StatusNotFound)
-		return
-	}
-
-	if roleName == "@everyone" {
-		http.Error(w, `{"error":"o cargo @everyone não pode ser removido dos membros"}`, http.StatusBadRequest)
-		return
-	}
-
-	actorCtx, err := loadActorGuildContext(r.Context(), h.db, guildID, actorID)
-	if err != nil {
-		http.Error(w, `{"error":"guild not found"}`, http.StatusNotFound)
-		return
-	}
-	if allowed, msg := actorCtx.canAssignRolePosition(rolePosition); !allowed {
-		http.Error(w, `{"error":"`+msg+`"}`, http.StatusForbidden)
-		return
-	}
-
-	if !actorCtx.IsOwner {
-		var targetIsOwner bool
-		if err := h.db.Pool.QueryRow(r.Context(), "SELECT owner_id = $1 FROM guilds WHERE id = $2", targetUserID, guildID).Scan(&targetIsOwner); err == nil && targetIsOwner {
-			http.Error(w, `{"error":"forbidden: não é possível alterar cargos do dono do servidor"}`, http.StatusForbidden)
+	if assign {
+		var isMember bool
+		err = h.db.Pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM guild_members WHERE guild_id = $1 AND user_id = $2)", guildID, targetUserID).Scan(&isMember)
+		if err != nil || !isMember {
+			http.Error(w, `{"error":"member not found in guild"}`, http.StatusNotFound)
 			return
 		}
-
-		if actorID != targetUserID {
-			var targetHighestPos int = 999999
-			_ = h.db.Pool.QueryRow(r.Context(), `
-				SELECT COALESCE(MIN(gr.position), 999999)
-				FROM guild_roles gr
-				INNER JOIN guild_member_roles gmr ON gmr.role_id = gr.id
-				WHERE gmr.guild_id = $1 AND gmr.user_id = $2 AND gr.name != '@everyone'
-			`, guildID, targetUserID).Scan(&targetHighestPos)
-
-			if targetHighestPos <= actorCtx.MaxPos {
-				http.Error(w, `{"error":"forbidden: você não pode alterar cargos de um membro com hierarquia igual ou superior à sua"}`, http.StatusForbidden)
-				return
-			}
+		if _, err = h.db.Pool.Exec(r.Context(), "INSERT INTO guild_member_roles (guild_id, user_id, role_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", guildID, targetUserID, roleID); err != nil {
+			http.Error(w, `{"error":"failed to assign role"}`, http.StatusInternalServerError)
+			return
+		}
+	} else {
+		if _, err = h.db.Pool.Exec(r.Context(), "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2 AND role_id = $3", guildID, targetUserID, roleID); err != nil {
+			http.Error(w, `{"error":"failed to remove role"}`, http.StatusInternalServerError)
+			return
 		}
 	}
 
-	_, err = h.db.Pool.Exec(r.Context(), "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2 AND role_id = $3", guildID, targetUserID, roleID)
-	if err != nil {
-		http.Error(w, `{"error":"failed to remove role"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// Fetch updated roles for member and broadcast
 	var updatedRoles []models.Role
 	rRows, rErr := h.db.Pool.Query(r.Context(), `
 		SELECT gr.id, gr.guild_id, gr.name, gr.color, gr.position, gr.permissions, COALESCE(gr.hoist, false), COALESCE(gr.mentionable, false), gr.created_at
@@ -652,9 +546,9 @@ func (h *RoleHandler) RemoveRole(w http.ResponseWriter, r *http.Request) {
 	`, guildID, targetUserID)
 	if rErr == nil {
 		for rRows.Next() {
-			var r models.Role
-			if rRows.Scan(&r.ID, &r.GuildID, &r.Name, &r.Color, &r.Position, &r.Permissions, &r.Hoist, &r.Mentionable, &r.CreatedAt) == nil {
-				updatedRoles = append(updatedRoles, r)
+			var role models.Role
+			if rRows.Scan(&role.ID, &role.GuildID, &role.Name, &role.Color, &role.Position, &role.Permissions, &role.Hoist, &role.Mentionable, &role.CreatedAt) == nil {
+				updatedRoles = append(updatedRoles, role)
 			}
 		}
 		rRows.Close()
@@ -669,7 +563,11 @@ func (h *RoleHandler) RemoveRole(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
-	audit.Log(r.Context(), h.db, h.hub, guildID, actorID, "ROLE_REMOVE", &targetUserID, map[string]any{
+	auditAction := "ROLE_REMOVE"
+	if assign {
+		auditAction = "ROLE_ASSIGN"
+	}
+	audit.Log(r.Context(), h.db, h.hub, guildID, actorID, auditAction, &targetUserID, map[string]any{
 		"role_id":   roleID,
 		"role_name": roleName,
 	})

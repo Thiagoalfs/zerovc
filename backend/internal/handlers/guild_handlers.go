@@ -10,6 +10,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/zerovc/zerovc/backend/internal/audit"
 	"github.com/zerovc/zerovc/backend/internal/auth"
 	"github.com/zerovc/zerovc/backend/internal/database"
 	"github.com/zerovc/zerovc/backend/internal/gateway"
@@ -190,6 +192,9 @@ func (h *GuildHandler) List(w http.ResponseWriter, r *http.Request) {
 			guildIndexMap[g.ID] = i
 		}
 
+		rolesByGuild, userRolesByGuild, _ := loadGuildsUserRoles(r.Context(), h.db, guildIDs, userID)
+		roleAccess, overwrites, _ := loadChannelAccessAndOverwrites(r.Context(), h.db, guildIDs)
+
 		chanQuery := `
 			SELECT c.id, c.guild_id, c.name, c.type, c.position, c.is_private, c.category_id, c.topic, COALESCE(c.slowmode_seconds, 0), c.created_at
 			FROM channels c
@@ -204,12 +209,26 @@ func (h *GuildHandler) List(w http.ResponseWriter, r *http.Request) {
 				if err := chanRows.Scan(
 					&ch.ID, &ch.GuildID, &ch.Name, &ch.Type, &ch.Position, &ch.IsPrivate, &ch.CategoryID, &ch.Topic, &ch.SlowmodeSeconds, &ch.CreatedAt,
 				); err == nil {
-					if canAccess, accessErr := canUserAccessChannel(r.Context(), h.db, ch.GuildID, ch.ID, userID); accessErr != nil || !canAccess {
+					idx, ok := guildIndexMap[ch.GuildID]
+					if !ok {
 						continue
 					}
-					if idx, ok := guildIndexMap[ch.GuildID]; ok {
-						guilds[idx].Channels = append(guilds[idx].Channels, ch)
+					roleIdx := rolesByGuild[ch.GuildID]
+					if roleIdx == nil {
+						roleIdx = &guildRoleIndex{}
 					}
+					var catOW map[uuid.UUID]roleOverwrite
+					if ch.CategoryID != nil {
+						catOW = overwrites[*ch.CategoryID]
+					}
+					if !canUserViewChannelInMemory(
+						userID, guilds[idx].OwnerID, roleIdx.EveryoneRoleID, roleIdx.EveryonePerms,
+						userRolesByGuild[ch.GuildID], roleIdx.RolePerms, ch.IsPrivate,
+						roleAccess[ch.ID], catOW, overwrites[ch.ID],
+					) {
+						continue
+					}
+					guilds[idx].Channels = append(guilds[idx].Channels, ch)
 				}
 			}
 		}
@@ -295,26 +314,19 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 		emRows.Close()
 	}
 
-	// 4. Get User's Role IDs and Check Admin
+	// 4. Get User's Role IDs
 	userRoleMap := make(map[uuid.UUID]bool)
-	hasAdminPerm := (guild.OwnerID == userID)
-	if !hasAdminPerm {
+	if guild.OwnerID != userID {
 		uRolesQuery := `
-			SELECT gr.id, gr.permissions
-			FROM guild_roles gr
-			INNER JOIN guild_member_roles gmr ON gmr.role_id = gr.id
-			WHERE gmr.guild_id = $1 AND gmr.user_id = $2
+			SELECT role_id
+			FROM guild_member_roles
+			WHERE guild_id = $1 AND user_id = $2
 		`
-		urRows, urErr := h.db.Pool.Query(r.Context(), uRolesQuery, guildID, userID)
-		if urErr == nil {
+		if urRows, urErr := h.db.Pool.Query(r.Context(), uRolesQuery, guildID, userID); urErr == nil {
 			for urRows.Next() {
 				var rID uuid.UUID
-				var perms int64
-				if urRows.Scan(&rID, &perms) == nil {
+				if urRows.Scan(&rID) == nil {
 					userRoleMap[rID] = true
-					if (perms & models.PermAdministrator) != 0 {
-						hasAdminPerm = true
-					}
 				}
 			}
 			urRows.Close()
@@ -323,6 +335,7 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 
 	// 5. Batch-load Channel Metadata (Role Access, Permission Overwrites, and Voice Sessions)
 	roleAccessMap := make(map[uuid.UUID][]uuid.UUID)
+	roleAccessSet := make(map[uuid.UUID]map[uuid.UUID]bool)
 	accessQuery := `
 		SELECT cra.channel_id, cra.role_id 
 		FROM channel_role_access cra
@@ -334,12 +347,17 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 			var chID, rID uuid.UUID
 			if aRows.Scan(&chID, &rID) == nil {
 				roleAccessMap[chID] = append(roleAccessMap[chID], rID)
+				if roleAccessSet[chID] == nil {
+					roleAccessSet[chID] = make(map[uuid.UUID]bool)
+				}
+				roleAccessSet[chID][rID] = true
 			}
 		}
 		aRows.Close()
 	}
 
 	overwritesMap := make(map[uuid.UUID][]models.ChannelPermissionOverwrite)
+	overwritesLookup := make(map[uuid.UUID]map[uuid.UUID]roleOverwrite)
 	owQuery := `
 		SELECT cpo.channel_id, cpo.role_id, cpo.allow, cpo.deny 
 		FROM channel_permission_overwrites cpo
@@ -351,6 +369,10 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 			var ow models.ChannelPermissionOverwrite
 			if owRows.Scan(&ow.ChannelID, &ow.RoleID, &ow.Allow, &ow.Deny) == nil {
 				overwritesMap[ow.ChannelID] = append(overwritesMap[ow.ChannelID], ow)
+				if overwritesLookup[ow.ChannelID] == nil {
+					overwritesLookup[ow.ChannelID] = make(map[uuid.UUID]roleOverwrite)
+				}
+				overwritesLookup[ow.ChannelID][ow.RoleID] = roleOverwrite{Allow: ow.Allow, Deny: ow.Deny}
 			}
 		}
 		owRows.Close()
@@ -380,28 +402,19 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 		vRows.Close()
 	}
 
-	// 5.1 Get Channels with in-memory metadata attachment & full PermViewChannel/overwrite check
+	// 5.1 Get Channels with in-memory metadata attachment & unified PermViewChannel/overwrite check
 	var everyoneRoleID uuid.UUID
-	var basePerms int64
+	var everyonePerms int64
+	rolePerms := make(map[uuid.UUID]int64, len(guild.Roles))
 	userRoleIDs := make([]uuid.UUID, 0, len(userRoleMap))
 	for _, role := range guild.Roles {
+		rolePerms[role.ID] = role.Permissions
 		if role.Name == "@everyone" {
 			everyoneRoleID = role.ID
-			basePerms |= role.Permissions
+			everyonePerms = role.Permissions
 		} else if userRoleMap[role.ID] {
-			basePerms |= role.Permissions
 			userRoleIDs = append(userRoleIDs, role.ID)
 		}
-	}
-	toOverwriteMap := func(list []models.ChannelPermissionOverwrite) map[uuid.UUID]roleOverwrite {
-		if len(list) == 0 {
-			return nil
-		}
-		m := make(map[uuid.UUID]roleOverwrite, len(list))
-		for _, ow := range list {
-			m[ow.RoleID] = roleOverwrite{Allow: ow.Allow, Deny: ow.Deny}
-		}
-		return m
 	}
 
 	chanQuery := `SELECT id, guild_id, name, type, category_id, topic, position, is_private, COALESCE(slowmode_seconds, 0), created_at FROM channels WHERE guild_id = $1 ORDER BY position ASC, name ASC`
@@ -414,29 +427,16 @@ func (h *GuildHandler) GetDetails(w http.ResponseWriter, r *http.Request) {
 				if ch.IsPrivate {
 					ch.RoleIDs = roleAccessMap[ch.ID]
 				}
-				if !hasAdminPerm {
-					var hasChannelAccess bool
-					if ch.IsPrivate {
-						for _, allowedRoleID := range ch.RoleIDs {
-							if userRoleMap[allowedRoleID] {
-								hasChannelAccess = true
-								break
-							}
-						}
-					} else {
-						hasChannelAccess = (basePerms & models.PermViewChannel) != 0
-					}
-					if ch.CategoryID != nil {
-						if catOW := toOverwriteMap(overwritesMap[*ch.CategoryID]); catOW != nil {
-							hasChannelAccess = evalRoleOverwrites(catOW, everyoneRoleID, userRoleIDs, models.PermViewChannel, hasChannelAccess)
-						}
-					}
-					if chOW := toOverwriteMap(overwritesMap[ch.ID]); chOW != nil {
-						hasChannelAccess = evalRoleOverwrites(chOW, everyoneRoleID, userRoleIDs, models.PermViewChannel, hasChannelAccess)
-					}
-					if !hasChannelAccess {
-						continue
-					}
+				var catOW map[uuid.UUID]roleOverwrite
+				if ch.CategoryID != nil {
+					catOW = overwritesLookup[*ch.CategoryID]
+				}
+				if !canUserViewChannelInMemory(
+					userID, guild.OwnerID, everyoneRoleID, everyonePerms,
+					userRoleIDs, rolePerms, ch.IsPrivate,
+					roleAccessSet[ch.ID], catOW, overwritesLookup[ch.ID],
+				) {
+					continue
 				}
 
 				ch.PermissionOverwrites = overwritesMap[ch.ID]
@@ -533,6 +533,32 @@ type MuteMemberRequest struct {
 	DurationSeconds int `json:"duration_seconds"` // -1: permanente, 0: desmutar, >0: segundos
 }
 
+type dbExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func removeGuildMemberRecords(ctx context.Context, exec dbExecer, guildID, targetUserID uuid.UUID) error {
+	if _, err := exec.Exec(ctx, "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2", guildID, targetUserID); err != nil {
+		return fmt.Errorf("failed to remove member roles: %w", err)
+	}
+	if _, err := exec.Exec(ctx, "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE guild_id = $2)", targetUserID, guildID); err != nil {
+		return fmt.Errorf("failed to remove voice session: %w", err)
+	}
+	if _, err := exec.Exec(ctx, "DELETE FROM guild_members WHERE guild_id = $1 AND user_id = $2", guildID, targetUserID); err != nil {
+		return fmt.Errorf("failed to remove member: %w", err)
+	}
+	return nil
+}
+
+func (h *GuildHandler) finalizeMemberRemoval(ctx context.Context, guildID, actorID, targetUserID uuid.UUID, wsEvent models.WSEvent, auditAction string, auditDetails map[string]any) {
+	h.hub.RemoveGuildMember(guildID, targetUserID)
+	h.hub.BroadcastToGuild(guildID, wsEvent)
+	audit.Log(ctx, h.db, h.hub, guildID, actorID, auditAction, &targetUserID, auditDetails)
+	if h.debouncer != nil {
+		h.debouncer.TriggerGuildChannels(ctx, guildID)
+	}
+}
+
 func (h *GuildHandler) KickMember(w http.ResponseWriter, r *http.Request) {
 	actorID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
@@ -559,7 +585,6 @@ func (h *GuildHandler) KickMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Begin Atomic Transaction
 	tx, err := h.db.Pool.Begin(r.Context())
 	if err != nil {
 		http.Error(w, `{"error":"failed to start transaction"}`, http.StatusInternalServerError)
@@ -567,45 +592,23 @@ func (h *GuildHandler) KickMember(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	// 1. Remove from guild_member_roles
-	if _, err := tx.Exec(r.Context(), "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2", guildID, targetUserID); err != nil {
-		http.Error(w, `{"error":"failed to remove member roles"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// 2. Remove from voice_sessions
-	if _, err := tx.Exec(r.Context(), "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE guild_id = $2)", targetUserID, guildID); err != nil {
-		http.Error(w, `{"error":"failed to remove voice session"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// 3. Remove from guild_members
-	if _, err := tx.Exec(r.Context(), "DELETE FROM guild_members WHERE guild_id = $1 AND user_id = $2", guildID, targetUserID); err != nil {
+	if err := removeGuildMemberRecords(r.Context(), tx, guildID, targetUserID); err != nil {
 		http.Error(w, `{"error":"failed to remove member"}`, http.StatusInternalServerError)
 		return
 	}
 
-	// Commit Transaction
 	if err := tx.Commit(r.Context()); err != nil {
 		http.Error(w, `{"error":"failed to commit kick transaction"}`, http.StatusInternalServerError)
 		return
 	}
 
-	// Post-Commit Side Effects
-	h.hub.RemoveGuildMember(guildID, targetUserID)
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
+	h.finalizeMemberRemoval(r.Context(), guildID, actorID, targetUserID, models.WSEvent{
 		Type: models.EventGuildMemberRemove,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  targetUserID,
 		},
-	})
-
-	h.LogAudit(r.Context(), guildID, actorID, "MEMBER_KICK", &targetUserID, map[string]any{"reason": "Expulso por moderador"})
-
-	if h.debouncer != nil {
-		h.debouncer.TriggerGuildChannels(r.Context(), guildID)
-	}
+	}, "MEMBER_KICK", map[string]any{"reason": "Expulso por moderador"})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "user_id": targetUserID})
@@ -637,7 +640,6 @@ func (h *GuildHandler) BanMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Begin Atomic Transaction
 	tx, err := h.db.Pool.Begin(r.Context())
 	if err != nil {
 		http.Error(w, `{"error":"failed to start transaction"}`, http.StatusInternalServerError)
@@ -645,7 +647,6 @@ func (h *GuildHandler) BanMember(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	// 1. Insert or update guild_bans
 	banQuery := `
 		INSERT INTO guild_bans (guild_id, user_id, reason, banned_by)
 		VALUES ($1, $2, $3, $4)
@@ -656,46 +657,24 @@ func (h *GuildHandler) BanMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Remove member roles for this guild
-	if _, err := tx.Exec(r.Context(), "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2", guildID, req.UserID); err != nil {
-		http.Error(w, `{"error":"failed to clean member roles"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// 3. Terminate voice session if user is connected to a channel in this guild
-	if _, err := tx.Exec(r.Context(), "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE guild_id = $2)", req.UserID, guildID); err != nil {
-		http.Error(w, `{"error":"failed to terminate voice session"}`, http.StatusInternalServerError)
-		return
-	}
-
-	// 4. Remove member record from guild
-	if _, err := tx.Exec(r.Context(), "DELETE FROM guild_members WHERE guild_id = $1 AND user_id = $2", guildID, req.UserID); err != nil {
+	if err := removeGuildMemberRecords(r.Context(), tx, guildID, req.UserID); err != nil {
 		http.Error(w, `{"error":"failed to remove guild member"}`, http.StatusInternalServerError)
 		return
 	}
 
-	// Commit Transaction
 	if err := tx.Commit(r.Context()); err != nil {
 		http.Error(w, `{"error":"failed to commit ban transaction"}`, http.StatusInternalServerError)
 		return
 	}
 
-	// Post-Commit Side Effects
-	h.hub.RemoveGuildMember(guildID, req.UserID)
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
+	h.finalizeMemberRemoval(r.Context(), guildID, actorID, req.UserID, models.WSEvent{
 		Type: models.EventGuildBanAdd,
 		Data: map[string]any{
 			"guild_id": guildID,
 			"user_id":  req.UserID,
 			"reason":   req.Reason,
 		},
-	})
-
-	h.LogAudit(r.Context(), guildID, actorID, "MEMBER_BAN", &req.UserID, map[string]any{"reason": req.Reason})
-
-	if h.debouncer != nil {
-		h.debouncer.TriggerGuildChannels(r.Context(), guildID)
-	}
+	}, "MEMBER_BAN", map[string]any{"reason": req.Reason})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "user_id": req.UserID})
@@ -758,7 +737,7 @@ func (h *GuildHandler) UnbanMember(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
-	h.LogAudit(r.Context(), guildID, actorID, "MEMBER_UNBAN", &targetUserID, nil)
+	audit.Log(r.Context(), h.db, h.hub, guildID, actorID, "MEMBER_UNBAN", &targetUserID, nil)
 
 	if h.debouncer != nil {
 		h.debouncer.TriggerGuildChannels(r.Context(), guildID)
@@ -825,7 +804,7 @@ func (h *GuildHandler) MuteMember(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
-	h.LogAudit(r.Context(), guildID, actorID, "MEMBER_MUTE", &targetUserID, map[string]any{"duration_seconds": req.DurationSeconds})
+	audit.Log(r.Context(), h.db, h.hub, guildID, actorID, "MEMBER_MUTE", &targetUserID, map[string]any{"duration_seconds": req.DurationSeconds})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
@@ -977,50 +956,15 @@ func (h *GuildHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if owner has 2FA enabled
-	var twoFactorSecret string
-	err = h.db.Pool.QueryRow(r.Context(), "SELECT COALESCE(two_factor_secret, '') FROM users WHERE id = $1", userID).Scan(&twoFactorSecret)
-	if err == nil && twoFactorSecret != "" {
-		code := strings.TrimSpace(r.Header.Get("X-2FA-Code"))
-		if code == "" {
-			code = strings.TrimSpace(r.URL.Query().Get("code"))
-		}
-		if code == "" && r.Body != nil {
-			var bodyReq struct {
-				Code string `json:"code"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&bodyReq)
-			code = strings.TrimSpace(bodyReq.Code)
-		}
-
-		if code == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusPreconditionRequired)
-			json.NewEncoder(w).Encode(map[string]any{
-				"error":        "2fa_required",
-				"requires_2fa": true,
-				"message":      "Autenticação de dois fatores (2FA) necessária para excluir o servidor.",
-			})
-			return
-		}
-
-		cleanCode := strings.TrimSpace(code)
-		totpValid := auth.VerifyTOTPCode(twoFactorSecret, cleanCode)
-		if !totpValid {
-			backupHash := auth.HashBackupCode(cleanCode)
-			var backupID uuid.UUID
-			err := h.db.Pool.QueryRow(r.Context(), `
-				SELECT id FROM user_2fa_backup_codes
-				WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL
-			`, userID, backupHash).Scan(&backupID)
-
-			if err == nil {
-				h.db.Pool.Exec(r.Context(), `UPDATE user_2fa_backup_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1`, backupID)
-			} else {
-				http.Error(w, `{"error":"código de 2fa inválido ou expirado"}`, http.StatusUnauthorized)
-				return
-			}
-		}
+	var bodyReq struct {
+		Code string `json:"code"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&bodyReq)
+	}
+	if twoFAErr := verifyUser2FA(r.Context(), h.db, userID, extract2FACode(r, bodyReq.Code)); twoFAErr != nil {
+		writeTwoFAError(w, twoFAErr)
+		return
 	}
 
 	// Broadcast GUILD_DELETE to all connected members before deleting
@@ -1131,81 +1075,6 @@ func (h *GuildHandler) ToggleMute(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "guild_id": guildID, "is_muted": isMuted})
-}
-
-func (h *GuildHandler) LogAudit(ctx context.Context, guildID, actorID uuid.UUID, actionType string, targetID *uuid.UUID, details map[string]any) {
-	if details == nil {
-		details = make(map[string]any)
-	}
-	detailsJSON, err := json.Marshal(details)
-	if err != nil {
-		detailsJSON = []byte("{}")
-	}
-
-	var entry models.AuditLog
-	entry.GuildID = guildID
-	entry.ActorID = actorID
-	entry.ActionType = actionType
-	entry.TargetID = targetID
-	entry.Details = details
-
-	query := `
-		INSERT INTO audit_logs (guild_id, actor_id, action_type, target_id, details)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, created_at
-	`
-	err = h.db.Pool.QueryRow(ctx, query, guildID, actorID, actionType, targetID, detailsJSON).Scan(&entry.ID, &entry.CreatedAt)
-	if err != nil {
-		return
-	}
-
-	// Fetch actor details
-	var actor models.UserPublic
-	_ = h.db.Pool.QueryRow(ctx, `SELECT id, username, display_name, avatar_url, banner_url, bio, status, custom_status FROM users WHERE id = $1`, actorID).Scan(
-		&actor.ID, &actor.Username, &actor.DisplayName, &actor.AvatarURL, &actor.BannerURL, &actor.Bio, &actor.Status, &actor.CustomStatus,
-	)
-	entry.Actor = &actor
-
-	// If target is a user, fetch target user details
-	if targetID != nil {
-		var tu models.UserPublic
-		err = h.db.Pool.QueryRow(ctx, `SELECT id, username, display_name, avatar_url, banner_url, bio, status, custom_status FROM users WHERE id = $1`, *targetID).Scan(
-			&tu.ID, &tu.Username, &tu.DisplayName, &tu.AvatarURL, &tu.BannerURL, &tu.Bio, &tu.Status, &tu.CustomStatus,
-		)
-		if err == nil {
-			entry.TargetUser = &tu
-		}
-	}
-
-	// Broadcast only to users with PermAdministrator or PermManageGuild (or guild owner)
-	rows, err := h.db.Pool.Query(ctx, `
-		SELECT DISTINCT gm.user_id
-		FROM guild_members gm
-		LEFT JOIN guild_member_roles gmr ON gmr.guild_id = gm.guild_id AND gmr.user_id = gm.user_id
-		LEFT JOIN guild_roles gr ON gr.id = gmr.role_id
-		INNER JOIN guilds g ON g.id = gm.guild_id
-		WHERE gm.guild_id = $1
-		  AND (gm.user_id = g.owner_id OR (gr.permissions & ($2 | $3)) != 0)
-	`, guildID, models.PermAdministrator, models.PermManageGuild)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-
-	var allowedIDs []uuid.UUID
-	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err == nil {
-			allowedIDs = append(allowedIDs, id)
-		}
-	}
-
-	if len(allowedIDs) > 0 {
-		h.hub.BroadcastToUsers(allowedIDs, models.WSEvent{
-			Type: models.EventAuditLogCreate,
-			Data: entry,
-		})
-	}
 }
 
 func (h *GuildHandler) ListAuditLogs(w http.ResponseWriter, r *http.Request) {
@@ -1368,45 +1237,9 @@ func (h *GuildHandler) TransferOwnership(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Check if owner has 2FA enabled
-	var twoFactorSecret string
-	err = h.db.Pool.QueryRow(r.Context(), "SELECT COALESCE(two_factor_secret, '') FROM users WHERE id = $1", userID).Scan(&twoFactorSecret)
-	if err == nil && twoFactorSecret != "" {
-		code := strings.TrimSpace(r.Header.Get("X-2FA-Code"))
-		if code == "" {
-			code = strings.TrimSpace(r.URL.Query().Get("code"))
-		}
-		if code == "" && req.Code != "" {
-			code = strings.TrimSpace(req.Code)
-		}
-		if code == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusPreconditionRequired)
-			json.NewEncoder(w).Encode(map[string]any{
-				"error":        "2fa_required",
-				"requires_2fa": true,
-				"message":      "Autenticação de dois fatores (2FA) necessária para transferir a posse do servidor.",
-			})
-			return
-		}
-
-		cleanCode := strings.TrimSpace(code)
-		totpValid := auth.VerifyTOTPCode(twoFactorSecret, cleanCode)
-		if !totpValid {
-			backupHash := auth.HashBackupCode(cleanCode)
-			var backupID uuid.UUID
-			err := h.db.Pool.QueryRow(r.Context(), `
-				SELECT id FROM user_2fa_backup_codes
-				WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL
-			`, userID, backupHash).Scan(&backupID)
-
-			if err == nil {
-				h.db.Pool.Exec(r.Context(), `UPDATE user_2fa_backup_codes SET used_at = CURRENT_TIMESTAMP WHERE id = $1`, backupID)
-			} else {
-				http.Error(w, `{"error":"código de 2fa inválido ou expirado"}`, http.StatusUnauthorized)
-				return
-			}
-		}
+	if twoFAErr := verifyUser2FA(r.Context(), h.db, userID, extract2FACode(r, req.Code)); twoFAErr != nil {
+		writeTwoFAError(w, twoFAErr)
+		return
 	}
 
 	// 2. Verify target is a member of the guild
@@ -1448,7 +1281,7 @@ func (h *GuildHandler) TransferOwnership(w http.ResponseWriter, r *http.Request)
 		},
 	})
 
-	h.LogAudit(r.Context(), guildID, userID, "GUILD_OWNERSHIP_TRANSFER", &req.NewOwnerID, map[string]any{
+	audit.Log(r.Context(), h.db, h.hub, guildID, userID, "GUILD_OWNERSHIP_TRANSFER", &req.NewOwnerID, map[string]any{
 		"previous_owner_id": userID,
 		"new_owner_id":      req.NewOwnerID,
 	})
@@ -1616,7 +1449,7 @@ func (h *GuildHandler) CreateEmoji(w http.ResponseWriter, r *http.Request) {
 		Data: emoji,
 	})
 
-	h.LogAudit(r.Context(), guildID, userID, "EMOJI_CREATE", &emoji.ID, map[string]any{"name": emoji.Name})
+	audit.Log(r.Context(), h.db, h.hub, guildID, userID, "EMOJI_CREATE", &emoji.ID, map[string]any{"name": emoji.Name})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -1678,7 +1511,7 @@ func (h *GuildHandler) DeleteEmoji(w http.ResponseWriter, r *http.Request) {
 		},
 	})
 
-	h.LogAudit(r.Context(), guildID, userID, "EMOJI_DELETE", &emojiID, map[string]any{"name": emojiName})
+	audit.Log(r.Context(), h.db, h.hub, guildID, userID, "EMOJI_DELETE", &emojiID, map[string]any{"name": emojiName})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "id": emojiID})
@@ -1764,7 +1597,7 @@ func (h *GuildHandler) UpdateEmoji(w http.ResponseWriter, r *http.Request) {
 		Data: emoji,
 	})
 
-	h.LogAudit(r.Context(), guildID, userID, "EMOJI_UPDATE", &emojiID, map[string]any{"name": emoji.Name})
+	audit.Log(r.Context(), h.db, h.hub, guildID, userID, "EMOJI_UPDATE", &emojiID, map[string]any{"name": emoji.Name})
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(emoji)

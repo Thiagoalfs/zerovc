@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"math/big"
@@ -280,6 +281,20 @@ func (h *InviteHandler) DeleteInvite(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"success": true, "code": code})
+}
+
+// GetInvitePreviewMeta returns basic guild metadata for SSR OpenGraph tags on /invite/:code.
+func (h *InviteHandler) GetInvitePreviewMeta(ctx context.Context, code string) (guildName string, guildIcon *string, memberCount int, ok bool) {
+	q := `
+		SELECT g.name, g.icon_url, (SELECT COUNT(*) FROM guild_members gm WHERE gm.guild_id = g.id)
+		FROM guild_invites gi
+		INNER JOIN guilds g ON g.id = gi.guild_id
+		WHERE gi.code = $1
+	`
+	if err := h.db.Pool.QueryRow(ctx, q, code).Scan(&guildName, &guildIcon, &memberCount); err != nil {
+		return "", nil, 0, false
+	}
+	return guildName, guildIcon, memberCount, true
 }
 
 // Get invite details preview by 10-character code

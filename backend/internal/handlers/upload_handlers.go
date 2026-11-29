@@ -101,56 +101,51 @@ var allowedImageExtensions = map[string]bool{
 }
 
 func (h *UploadHandler) UploadAvatar(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
+	if _, ok := auth.GetUserIDFromContext(r.Context()); !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	h.handleUpload(w, r, "user", "avatar", true, userID)
+	h.handleUpload(w, r, "user", "avatar", true)
 }
 
 func (h *UploadHandler) UploadGuildIcon(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
+	if _, ok := auth.GetUserIDFromContext(r.Context()); !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	h.handleUpload(w, r, "guild", "icon", true, userID)
+	h.handleUpload(w, r, "guild", "icon", true)
 }
 
 func (h *UploadHandler) UploadGuildBanner(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
+	if _, ok := auth.GetUserIDFromContext(r.Context()); !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	h.handleUpload(w, r, "guild", "banner", true, userID)
+	h.handleUpload(w, r, "guild", "banner", true)
 }
 
 func (h *UploadHandler) UploadBanner(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
+	if _, ok := auth.GetUserIDFromContext(r.Context()); !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	h.handleUpload(w, r, "user", "banner", true, userID)
+	h.handleUpload(w, r, "user", "banner", true)
 }
 
 func (h *UploadHandler) UploadAttachment(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
+	if _, ok := auth.GetUserIDFromContext(r.Context()); !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
 	}
 
-	h.handleUpload(w, r, "user", "att", false, userID)
+	h.handleUpload(w, r, "user", "att", false)
 }
 
-func (h *UploadHandler) handleUpload(w http.ResponseWriter, r *http.Request, folder string, prefix string, imageOnly bool, userID uuid.UUID) {
+func (h *UploadHandler) handleUpload(w http.ResponseWriter, r *http.Request, folder string, prefix string, imageOnly bool) {
 	maxSize := int64(20 << 20) // 20 MB padrão
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)

@@ -183,143 +183,15 @@ func RecomputeAudience(ctx context.Context, db *database.DB, hub *gateway.Hub, c
 		return nil, fmt.Errorf("channel not found: %w", err)
 	}
 
-	// 2. Query all unbanned members of this guild
-	queryMembers := `
-		SELECT gm.user_id
-		FROM guild_members gm
-		WHERE gm.guild_id = $1
-		  AND NOT EXISTS (
-		      SELECT 1 FROM guild_bans gb
-		      WHERE gb.guild_id = gm.guild_id AND gb.user_id = gm.user_id
-		  )
-		ORDER BY gm.user_id ASC
-	`
-	memberRows, err := db.Pool.Query(ctx, queryMembers, guildID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query guild members: %w", err)
-	}
-	defer memberRows.Close()
-
-	candidates := make([]uuid.UUID, 0)
-	for memberRows.Next() {
-		var uid uuid.UUID
-		if err := memberRows.Scan(&uid); err == nil {
-			candidates = append(candidates, uid)
-		}
-	}
-
-	// 3. Query all roles for this guild
-	type roleInfo struct {
-		ID          uuid.UUID
-		Name        string
-		Permissions int64
-	}
-	guildRoles := make(map[uuid.UUID]roleInfo)
-	var everyoneRoleID uuid.UUID
-	var everyonePerms int64
-
-	roleRows, err := db.Pool.Query(ctx, "SELECT id, name, permissions FROM guild_roles WHERE guild_id = $1", guildID)
-	if err == nil {
-		for roleRows.Next() {
-			var r roleInfo
-			if err := roleRows.Scan(&r.ID, &r.Name, &r.Permissions); err == nil {
-				guildRoles[r.ID] = r
-				if r.Name == "@everyone" {
-					everyoneRoleID = r.ID
-					everyonePerms = r.Permissions
-				}
-			}
-		}
-		roleRows.Close()
-	}
-
-	// 4. Query all member-role assignments for this guild
-	memberRoleMap := make(map[uuid.UUID][]uuid.UUID)
-	mrRows, err := db.Pool.Query(ctx, "SELECT user_id, role_id FROM guild_member_roles WHERE guild_id = $1", guildID)
-	if err == nil {
-		for mrRows.Next() {
-			var uid, rid uuid.UUID
-			if err := mrRows.Scan(&uid, &rid); err == nil {
-				memberRoleMap[uid] = append(memberRoleMap[uid], rid)
-			}
-		}
-		mrRows.Close()
-	}
-
-	// 5. Query channel role access (for private channels)
-	channelRoleAccess := make(map[uuid.UUID]bool)
-	if isPrivate {
-		craRows, err := db.Pool.Query(ctx, "SELECT role_id FROM channel_role_access WHERE channel_id = $1", channelID)
-		if err == nil {
-			for craRows.Next() {
-				var rid uuid.UUID
-				if err := craRows.Scan(&rid); err == nil {
-					channelRoleAccess[rid] = true
-				}
-			}
-			craRows.Close()
-		}
-	}
-
-	// 6. Query category (if present) and channel permission overwrites
-	var categoryOverwrites map[uuid.UUID]roleOverwrite
+	// 2. Evaluate channel authorized members using the unified permission & overwrite evaluator
+	var catPtr *uuid.UUID
 	if categoryID.Valid {
-		categoryOverwrites, _ = loadOverwritesMap(ctx, db, categoryID.UUID)
+		cat := categoryID.UUID
+		catPtr = &cat
 	}
-	channelOverwrites, _ := loadOverwritesMap(ctx, db, channelID)
-
-	// 7. Evaluate PermViewChannel (1 << 14) for each candidate
-	authorizedMembers := make([]uuid.UUID, 0, len(candidates))
-	for _, uid := range candidates {
-		// Owner bypasses all restrictions
-		if uid == ownerID {
-			authorizedMembers = append(authorizedMembers, uid)
-			continue
-		}
-
-		userRoles := memberRoleMap[uid]
-		var combinedPerms int64 = everyonePerms
-		hasAdmin := false
-
-		for _, rid := range userRoles {
-			if r, ok := guildRoles[rid]; ok {
-				combinedPerms |= r.Permissions
-				if (r.Permissions & models.PermAdministrator) != 0 {
-					hasAdmin = true
-				}
-			}
-		}
-
-		// Administrator bypasses all overwrites
-		if hasAdmin || (combinedPerms&models.PermAdministrator) != 0 {
-			authorizedMembers = append(authorizedMembers, uid)
-			continue
-		}
-
-		// Base view permission
-		canView := false
-		if isPrivate {
-			// Private channel: requires explicit role in channel_role_access
-			for _, rid := range userRoles {
-				if channelRoleAccess[rid] {
-					canView = true
-					break
-				}
-			}
-		} else {
-			// Public channel: check base PermViewChannel
-			canView = (combinedPerms & models.PermViewChannel) != 0
-		}
-
-		// Overwrite evaluation: category overwrites first, then channel overwrites
-		if categoryID.Valid {
-			canView = evalRoleOverwrites(categoryOverwrites, everyoneRoleID, userRoles, models.PermViewChannel, canView)
-		}
-		canView = evalRoleOverwrites(channelOverwrites, everyoneRoleID, userRoles, models.PermViewChannel, canView)
-
-		if canView {
-			authorizedMembers = append(authorizedMembers, uid)
-		}
+	authorizedMembers, err := evaluateChannelAuthorizedMembers(ctx, db, guildID, channelID, ownerID, isPrivate, catPtr, true)
+	if err != nil {
+		return nil, fmt.Errorf("failed to evaluate channel audience: %w", err)
 	}
 
 	// 8. Query active non-revoked E2EE devices for authorized members
@@ -496,11 +368,6 @@ func (h *E2EEHandler) GetChannelAudience(w http.ResponseWriter, r *http.Request)
 
 // EnableChannelE2EE handles POST /api/channels/{id}/e2ee/enable.
 func (h *E2EEHandler) EnableChannelE2EE(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)

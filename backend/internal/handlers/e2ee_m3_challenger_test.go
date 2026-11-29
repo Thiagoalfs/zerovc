@@ -567,7 +567,7 @@ func TestChallengerM3_DMGroup15MemberCap_BoundaryConditions(t *testing.T) {
 func TestChallengerM3_E2EEAttachment_SecurityHardening(t *testing.T) {
 	handler := &handlers.E2EEHandler{}
 	testUserID := uuid.New()
-	ctx := auth.SetUserIDInContext(context.Background(), testUserID)
+	ctx := auth.ContextWithUserID(context.Background(), testUserID)
 	r := chi.NewRouter()
 	r.Get("/api/e2ee/attachments/{id}", handler.DownloadAttachment)
 	r.Post("/api/e2ee/attachments", handler.UploadAttachment)
@@ -649,7 +649,7 @@ func TestChallengerM3_E2EEAttachment_SecurityHardening(t *testing.T) {
 func TestChallengerM3_KeyRequests_StructuralValidation(t *testing.T) {
 	handler := &handlers.E2EEHandler{}
 	testUserID := uuid.New()
-	ctx := auth.SetUserIDInContext(context.Background(), testUserID)
+	ctx := auth.ContextWithUserID(context.Background(), testUserID)
 
 	fuzzCases := []struct {
 		name        string

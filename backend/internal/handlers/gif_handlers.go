@@ -121,11 +121,6 @@ func (h *GIFHandler) normalizeKlipyItem(item klipyGIFItem) GIFItem {
 
 // Trending returns trending GIFs from Klipy
 func (h *GIFHandler) Trending(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	perPage := 24
 	if p := r.URL.Query().Get("per_page"); p != "" {
 		if val, err := strconv.Atoi(p); err == nil && val > 0 && val <= 50 {
@@ -174,11 +169,6 @@ func (h *GIFHandler) Trending(w http.ResponseWriter, r *http.Request) {
 
 // Search searches GIFs in Klipy by query
 func (h *GIFHandler) Search(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" {
 		h.Trending(w, r)

@@ -377,9 +377,7 @@ func (h *CommandHandler) processCommand(
 			reason = reason[:500]
 		}
 
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2", *guildID, targetID)
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE guild_id = $2)", targetID, *guildID)
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM guild_members WHERE guild_id = $1 AND user_id = $2", *guildID, targetID)
+		_ = removeGuildMemberRecords(ctx, h.db.Pool, *guildID, targetID)
 
 		h.hub.RemoveGuildMember(*guildID, targetID)
 		h.hub.BroadcastToGuild(*guildID, models.WSEvent{
@@ -501,9 +499,7 @@ func (h *CommandHandler) processCommand(
 			return CommandResult{}, fmt.Errorf("falha ao registrar banimento: %w", err)
 		}
 
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM guild_member_roles WHERE guild_id = $1 AND user_id = $2", *guildID, targetID)
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id IN (SELECT id FROM channels WHERE guild_id = $2)", targetID, *guildID)
-		_, _ = h.db.Pool.Exec(ctx, "DELETE FROM guild_members WHERE guild_id = $1 AND user_id = $2", *guildID, targetID)
+		_ = removeGuildMemberRecords(ctx, h.db.Pool, *guildID, targetID)
 
 		h.hub.RemoveGuildMember(*guildID, targetID)
 		h.hub.BroadcastToGuild(*guildID, models.WSEvent{
@@ -912,46 +908,12 @@ func (h *CommandHandler) ExecuteGuildCommand(w http.ResponseWriter, r *http.Requ
 	msg.Embeds = result.Embeds
 	msg.Attachments = result.Attachments
 
-	// Broadcast WS event
+	// Broadcast WS event using unified channel visibility evaluator
 	wsEvent := models.WSEvent{
 		Type: models.EventMessageCreate,
 		Data: msg,
 	}
-	if !isPrivate {
-		h.hub.BroadcastToGuild(guildID, wsEvent)
-	} else {
-		query := `
-			SELECT DISTINCT gm.user_id
-			FROM guild_members gm
-			INNER JOIN guilds g ON g.id = gm.guild_id
-			WHERE g.id = $1 AND (
-				g.owner_id = gm.user_id
-				OR EXISTS (
-					SELECT 1 FROM guild_roles gr
-					INNER JOIN guild_member_roles gmr ON gmr.role_id = gr.id
-					WHERE gmr.guild_id = $1 AND gmr.user_id = gm.user_id
-					  AND (gr.permissions & $3) != 0
-				)
-				OR EXISTS (
-					SELECT 1 FROM channel_role_access cra
-					INNER JOIN guild_member_roles gmr ON gmr.role_id = cra.role_id
-					WHERE cra.channel_id = $2 AND gmr.guild_id = $1 AND gmr.user_id = gm.user_id
-				)
-			)
-		`
-		rows, err := h.db.Pool.Query(ctx, query, guildID, channelID, models.PermAdministrator)
-		if err == nil {
-			defer rows.Close()
-			allowedUserIDs := make([]uuid.UUID, 0)
-			for rows.Next() {
-				var uid uuid.UUID
-				if err := rows.Scan(&uid); err == nil {
-					allowedUserIDs = append(allowedUserIDs, uid)
-				}
-			}
-			h.hub.BroadcastToUsers(allowedUserIDs, wsEvent)
-		}
-	}
+	broadcastChannelEvent(ctx, h.db, h.hub, guildID, channelID, isPrivate, wsEvent)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(msg)

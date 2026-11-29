@@ -53,3 +53,13 @@ func verifyUser2FA(ctx context.Context, db *database.DB, userID uuid.UUID, rawCo
 
 	return nil
 }
+
+func extract2FACode(r *http.Request, bodyCode string) string {
+	if code := strings.TrimSpace(r.Header.Get("X-2FA-Code")); code != "" {
+		return code
+	}
+	if code := strings.TrimSpace(r.URL.Query().Get("code")); code != "" {
+		return code
+	}
+	return strings.TrimSpace(bodyCode)
+}

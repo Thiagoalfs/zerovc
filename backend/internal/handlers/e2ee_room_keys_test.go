@@ -117,7 +117,7 @@ func TestE2EERoomKeys_HandlerValidation(t *testing.T) {
 
 	t.Run("SaveRoomKey_MethodNotAllowedOnGET", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/room-keys", handler.SaveRoomKey)
+		r.Post("/api/e2ee/room-keys", handler.SaveRoomKey)
 
 		req := httptest.NewRequest(http.MethodGet, "/api/e2ee/room-keys", nil)
 		rec := httptest.NewRecorder()
@@ -192,7 +192,7 @@ func TestE2EERoomKeys_HandlerValidation(t *testing.T) {
 
 	t.Run("GetMyRoomKeys_MethodNotAllowedOnPOST", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/my-room-keys", handler.GetMyRoomKeys)
+		r.Get("/api/e2ee/my-room-keys", handler.GetMyRoomKeys)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/e2ee/my-room-keys", nil)
 		rec := httptest.NewRecorder()
@@ -220,7 +220,7 @@ func TestE2EERoomKeys_HandlerValidation(t *testing.T) {
 
 	t.Run("GetConversationRoomKeys_MethodNotAllowedOnPOST", func(t *testing.T) {
 		r := chi.NewRouter()
-		r.HandleFunc("/api/e2ee/conversations/{conversation_id}/keys", handler.GetConversationRoomKeys)
+		r.Get("/api/e2ee/conversations/{conversation_id}/keys", handler.GetConversationRoomKeys)
 
 		req := httptest.NewRequest(http.MethodPost, "/api/e2ee/conversations/"+uuid.New().String()+"/keys", nil)
 		rec := httptest.NewRecorder()

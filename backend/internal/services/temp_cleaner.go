@@ -13,21 +13,18 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/zerovc/zerovc/backend/internal/database"
-	"github.com/zerovc/zerovc/backend/internal/gateway"
 	"github.com/zerovc/zerovc/backend/internal/models"
 )
 
 type TempCleaner struct {
 	db        *database.DB
 	uploadDir string
-	hub       *gateway.Hub
 }
 
-func NewTempCleaner(db *database.DB, uploadDir string, hub *gateway.Hub) *TempCleaner {
+func NewTempCleaner(db *database.DB, uploadDir string) *TempCleaner {
 	return &TempCleaner{
 		db:        db,
 		uploadDir: uploadDir,
-		hub:       hub,
 	}
 }
 

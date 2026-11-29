@@ -1425,11 +1425,6 @@ func (h *E2EEHandler) GetConfig(w http.ResponseWriter, r *http.Request) {
 
 // UploadBackup handles POST /api/e2ee/backup
 func (h *E2EEHandler) UploadBackup(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -1485,11 +1480,6 @@ func (h *E2EEHandler) UploadBackup(w http.ResponseWriter, r *http.Request) {
 
 // GetBackup handles GET /api/e2ee/backup
 func (h *E2EEHandler) GetBackup(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -1540,11 +1530,6 @@ func (h *E2EEHandler) GetBackup(w http.ResponseWriter, r *http.Request) {
 
 // DeleteBackup handles POST /api/e2ee/backup/delete and DELETE /api/e2ee/backup
 func (h *E2EEHandler) DeleteBackup(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -1975,11 +1960,6 @@ func (h *E2EEHandler) verifyAndResolveConversationType(ctx context.Context, conv
 
 // SaveRoomKey handles POST /api/e2ee/room-keys
 func (h *E2EEHandler) SaveRoomKey(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -2040,11 +2020,6 @@ func (h *E2EEHandler) SaveRoomKey(w http.ResponseWriter, r *http.Request) {
 
 // SaveRoomKeysBatch handles POST /api/e2ee/room-keys/batch
 func (h *E2EEHandler) SaveRoomKeysBatch(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -2093,11 +2068,6 @@ func (h *E2EEHandler) SaveRoomKeysBatch(w http.ResponseWriter, r *http.Request) 
 
 // GetMyRoomKeys handles GET /api/e2ee/my-room-keys
 func (h *E2EEHandler) GetMyRoomKeys(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -2191,11 +2161,6 @@ func (h *E2EEHandler) GetMyRoomKeys(w http.ResponseWriter, r *http.Request) {
 
 // GetConversationRoomKeys handles GET /api/e2ee/conversations/{conversation_id}/keys
 func (h *E2EEHandler) GetConversationRoomKeys(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, `{"error":"method_not_allowed"}`, http.StatusMethodNotAllowed)
-		return
-	}
-
 	userID, ok := auth.GetUserIDFromContext(r.Context())
 	if !ok {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)

@@ -409,7 +409,7 @@ func TestM3_E2EEAttachment_UploadAndDownload(t *testing.T) {
 	}
 
 	// 2. Download invalid UUID -> 400 Bad Request
-	ctx := auth.SetUserIDInContext(context.Background(), testUserID)
+	ctx := auth.ContextWithUserID(context.Background(), testUserID)
 	r := chi.NewRouter()
 	r.Get("/api/e2ee/attachments/{id}", handler.DownloadAttachment)
 
@@ -496,7 +496,7 @@ func TestM3_E2EEAttachment_UploadAndDownload(t *testing.T) {
 func TestM3_E2EEKeyRequest_Validation(t *testing.T) {
 	handler := &handlers.E2EEHandler{}
 	testUserID := uuid.New()
-	ctx := auth.SetUserIDInContext(context.Background(), testUserID)
+	ctx := auth.ContextWithUserID(context.Background(), testUserID)
 
 	// 1. Submit key request unauthorized -> 401
 	unauthReq := httptest.NewRequest(http.MethodPost, "/api/e2ee/key-requests", bytes.NewReader([]byte(`{}`)))

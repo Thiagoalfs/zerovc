@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/zerovc/zerovc/backend/internal/database"
+	"github.com/zerovc/zerovc/backend/internal/gateway"
 	"github.com/zerovc/zerovc/backend/internal/models"
 )
 
@@ -404,23 +405,222 @@ func channelHasViewRestrictions(ctx context.Context, db *database.DB, guildID, c
 	return hasOverwrite
 }
 
-// GetPrivateChannelAllowedUserIDs returns all user IDs authorized to access a restricted channel,
-// matching canUserAccessChannel semantics (owner/admin, channel_role_access, category & channel overwrites).
-func GetPrivateChannelAllowedUserIDs(ctx context.Context, db *database.DB, guildID, channelID uuid.UUID) ([]uuid.UUID, error) {
+type guildRoleIndex struct {
+	EveryoneRoleID uuid.UUID
+	EveryonePerms  int64
+	RolePerms      map[uuid.UUID]int64
+}
+
+func canUserViewChannelInMemory(
+	userID uuid.UUID,
+	ownerID uuid.UUID,
+	everyoneRoleID uuid.UUID,
+	everyonePerms int64,
+	userRoleIDs []uuid.UUID,
+	rolePerms map[uuid.UUID]int64,
+	isPrivate bool,
+	channelRoleAccess map[uuid.UUID]bool,
+	categoryOverwrites map[uuid.UUID]roleOverwrite,
+	channelOverwrites map[uuid.UUID]roleOverwrite,
+) bool {
+	if userID == ownerID {
+		return true
+	}
+
+	combinedPerms := everyonePerms
+	for _, rid := range userRoleIDs {
+		combinedPerms |= rolePerms[rid]
+	}
+	if (combinedPerms & models.PermAdministrator) != 0 {
+		return true
+	}
+
+	var hasAccess bool
+	if isPrivate {
+		for _, rid := range userRoleIDs {
+			if channelRoleAccess[rid] {
+				hasAccess = true
+				break
+			}
+		}
+	} else {
+		hasAccess = (combinedPerms & models.PermViewChannel) != 0
+	}
+
+	if categoryOverwrites != nil {
+		hasAccess = evalRoleOverwrites(categoryOverwrites, everyoneRoleID, userRoleIDs, models.PermViewChannel, hasAccess)
+	}
+	if channelOverwrites != nil {
+		hasAccess = evalRoleOverwrites(channelOverwrites, everyoneRoleID, userRoleIDs, models.PermViewChannel, hasAccess)
+	}
+	return hasAccess
+}
+
+func loadGuildsUserRoles(ctx context.Context, db *database.DB, guildIDs []uuid.UUID, userID uuid.UUID) (map[uuid.UUID]*guildRoleIndex, map[uuid.UUID][]uuid.UUID, error) {
+	rolesByGuild := make(map[uuid.UUID]*guildRoleIndex, len(guildIDs))
+	userRolesByGuild := make(map[uuid.UUID][]uuid.UUID, len(guildIDs))
+	if len(guildIDs) == 0 {
+		return rolesByGuild, userRolesByGuild, nil
+	}
+
+	roleRows, err := db.Pool.Query(ctx, "SELECT guild_id, id, name, permissions FROM guild_roles WHERE guild_id = ANY($1)", guildIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for roleRows.Next() {
+		var gid, rid uuid.UUID
+		var name string
+		var perms int64
+		if roleRows.Scan(&gid, &rid, &name, &perms) == nil {
+			idx := rolesByGuild[gid]
+			if idx == nil {
+				idx = &guildRoleIndex{RolePerms: make(map[uuid.UUID]int64)}
+				rolesByGuild[gid] = idx
+			}
+			idx.RolePerms[rid] = perms
+			if name == "@everyone" {
+				idx.EveryoneRoleID = rid
+				idx.EveryonePerms = perms
+			}
+		}
+	}
+	roleRows.Close()
+
+	mrRows, err := db.Pool.Query(ctx, "SELECT guild_id, role_id FROM guild_member_roles WHERE guild_id = ANY($1) AND user_id = $2", guildIDs, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for mrRows.Next() {
+		var gid, rid uuid.UUID
+		if mrRows.Scan(&gid, &rid) == nil {
+			userRolesByGuild[gid] = append(userRolesByGuild[gid], rid)
+		}
+	}
+	mrRows.Close()
+
+	return rolesByGuild, userRolesByGuild, nil
+}
+
+func loadChannelAccessAndOverwrites(ctx context.Context, db *database.DB, guildIDs []uuid.UUID) (map[uuid.UUID]map[uuid.UUID]bool, map[uuid.UUID]map[uuid.UUID]roleOverwrite, error) {
+	roleAccess := make(map[uuid.UUID]map[uuid.UUID]bool)
+	overwrites := make(map[uuid.UUID]map[uuid.UUID]roleOverwrite)
+	if len(guildIDs) == 0 {
+		return roleAccess, overwrites, nil
+	}
+
+	craRows, err := db.Pool.Query(ctx, `
+		SELECT cra.channel_id, cra.role_id
+		FROM channel_role_access cra
+		INNER JOIN channels c ON c.id = cra.channel_id
+		WHERE c.guild_id = ANY($1)
+	`, guildIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for craRows.Next() {
+		var chID, rid uuid.UUID
+		if craRows.Scan(&chID, &rid) == nil {
+			if roleAccess[chID] == nil {
+				roleAccess[chID] = make(map[uuid.UUID]bool)
+			}
+			roleAccess[chID][rid] = true
+		}
+	}
+	craRows.Close()
+
+	owRows, err := db.Pool.Query(ctx, `
+		SELECT cpo.channel_id, cpo.role_id, cpo.allow, cpo.deny
+		FROM channel_permission_overwrites cpo
+		INNER JOIN channels c ON c.id = cpo.channel_id
+		WHERE c.guild_id = ANY($1)
+	`, guildIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for owRows.Next() {
+		var chID, rid uuid.UUID
+		var allow, deny int64
+		if owRows.Scan(&chID, &rid, &allow, &deny) == nil {
+			if overwrites[chID] == nil {
+				overwrites[chID] = make(map[uuid.UUID]roleOverwrite)
+			}
+			overwrites[chID][rid] = roleOverwrite{Allow: allow, Deny: deny}
+		}
+	}
+	owRows.Close()
+
+	return roleAccess, overwrites, nil
+}
+
+func getUserAccessibleChannelIDs(ctx context.Context, db *database.DB, guildID, userID uuid.UUID) ([]uuid.UUID, error) {
 	var ownerID uuid.UUID
 	if err := db.Pool.QueryRow(ctx, "SELECT owner_id FROM guilds WHERE id = $1", guildID).Scan(&ownerID); err != nil {
 		return nil, err
 	}
 
-	var isPrivate bool
-	var categoryID *uuid.UUID
-	channelErr := db.Pool.QueryRow(ctx, "SELECT is_private, category_id FROM channels WHERE id = $1 AND guild_id = $2", channelID, guildID).Scan(&isPrivate, &categoryID)
-	if channelErr != nil && !errors.Is(channelErr, pgx.ErrNoRows) {
-		return nil, channelErr
+	guildIDs := []uuid.UUID{guildID}
+	rolesByGuild, userRolesByGuild, err := loadGuildsUserRoles(ctx, db, guildIDs, userID)
+	if err != nil {
+		return nil, err
 	}
-	channelExists := channelErr == nil
+	roleAccess, overwrites, err := loadChannelAccessAndOverwrites(ctx, db, guildIDs)
+	if err != nil {
+		return nil, err
+	}
 
-	memberRows, err := db.Pool.Query(ctx, "SELECT user_id FROM guild_members WHERE guild_id = $1", guildID)
+	rows, err := db.Pool.Query(ctx, "SELECT id, is_private, category_id FROM channels WHERE guild_id = $1", guildID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	roleIdx := rolesByGuild[guildID]
+	if roleIdx == nil {
+		roleIdx = &guildRoleIndex{}
+	}
+	userRoles := userRolesByGuild[guildID]
+
+	var accessible []uuid.UUID
+	for rows.Next() {
+		var chID uuid.UUID
+		var isPrivate bool
+		var catID *uuid.UUID
+		if rows.Scan(&chID, &isPrivate, &catID) != nil {
+			continue
+		}
+		var catOW map[uuid.UUID]roleOverwrite
+		if catID != nil {
+			catOW = overwrites[*catID]
+		}
+		if canUserViewChannelInMemory(
+			userID, ownerID, roleIdx.EveryoneRoleID, roleIdx.EveryonePerms,
+			userRoles, roleIdx.RolePerms, isPrivate,
+			roleAccess[chID], catOW, overwrites[chID],
+		) {
+			accessible = append(accessible, chID)
+		}
+	}
+	return accessible, rows.Err()
+}
+
+func evaluateChannelAuthorizedMembers(
+	ctx context.Context,
+	db *database.DB,
+	guildID, channelID, ownerID uuid.UUID,
+	isPrivate bool,
+	categoryID *uuid.UUID,
+	channelExists bool,
+) ([]uuid.UUID, error) {
+	memberRows, err := db.Pool.Query(ctx, `
+		SELECT gm.user_id
+		FROM guild_members gm
+		WHERE gm.guild_id = $1
+		  AND NOT EXISTS (
+		      SELECT 1 FROM guild_bans gb
+		      WHERE gb.guild_id = gm.guild_id AND gb.user_id = gm.user_id
+		  )
+		ORDER BY gm.user_id ASC
+	`, guildID)
 	if err != nil {
 		return nil, err
 	}
@@ -496,48 +696,65 @@ func GetPrivateChannelAllowedUserIDs(ctx context.Context, db *database.DB, guild
 		}
 	}
 
-	var uids []uuid.UUID
+	authorizedMembers := make([]uuid.UUID, 0, len(memberIDs))
 	for _, uid := range memberIDs {
-		if uid == ownerID {
-			uids = append(uids, uid)
-			continue
-		}
-
 		userRoles := memberRoles[uid]
-		combinedPerms := everyonePerms
-		for _, rid := range userRoles {
-			combinedPerms |= rolePerms[rid]
-		}
-		if (combinedPerms & models.PermAdministrator) != 0 {
-			uids = append(uids, uid)
-			continue
-		}
-
 		if !channelExists {
+			if uid == ownerID {
+				authorizedMembers = append(authorizedMembers, uid)
+				continue
+			}
+			combinedPerms := everyonePerms
+			for _, rid := range userRoles {
+				combinedPerms |= rolePerms[rid]
+			}
+			if (combinedPerms & models.PermAdministrator) != 0 {
+				authorizedMembers = append(authorizedMembers, uid)
+			}
 			continue
 		}
 
-		var hasAccess bool
-		if isPrivate {
-			for _, rid := range userRoles {
-				if channelRoleAccess[rid] {
-					hasAccess = true
-					break
-				}
-			}
-		} else {
-			hasAccess = (combinedPerms & models.PermViewChannel) != 0
-		}
-
-		if categoryID != nil {
-			hasAccess = evalRoleOverwrites(categoryOverwrites, everyoneRoleID, userRoles, models.PermViewChannel, hasAccess)
-		}
-		hasAccess = evalRoleOverwrites(channelOverwrites, everyoneRoleID, userRoles, models.PermViewChannel, hasAccess)
-
-		if hasAccess {
-			uids = append(uids, uid)
+		if canUserViewChannelInMemory(
+			uid, ownerID, everyoneRoleID, everyonePerms,
+			userRoles, rolePerms, isPrivate,
+			channelRoleAccess, categoryOverwrites, channelOverwrites,
+		) {
+			authorizedMembers = append(authorizedMembers, uid)
 		}
 	}
 
-	return uids, nil
+	return authorizedMembers, nil
+}
+
+// GetPrivateChannelAllowedUserIDs returns all user IDs authorized to access a restricted channel,
+// matching canUserAccessChannel semantics (owner/admin, channel_role_access, category & channel overwrites).
+func GetPrivateChannelAllowedUserIDs(ctx context.Context, db *database.DB, guildID, channelID uuid.UUID) ([]uuid.UUID, error) {
+	var ownerID uuid.UUID
+	if err := db.Pool.QueryRow(ctx, "SELECT owner_id FROM guilds WHERE id = $1", guildID).Scan(&ownerID); err != nil {
+		return nil, err
+	}
+
+	var isPrivate bool
+	var categoryID *uuid.UUID
+	channelErr := db.Pool.QueryRow(ctx, "SELECT is_private, category_id FROM channels WHERE id = $1 AND guild_id = $2", channelID, guildID).Scan(&isPrivate, &categoryID)
+	if channelErr != nil && !errors.Is(channelErr, pgx.ErrNoRows) {
+		return nil, channelErr
+	}
+
+	return evaluateChannelAuthorizedMembers(ctx, db, guildID, channelID, ownerID, isPrivate, categoryID, channelErr == nil)
+}
+
+func broadcastChannelEvent(ctx context.Context, db *database.DB, hub *gateway.Hub, guildID, channelID uuid.UUID, isPrivate bool, event models.WSEvent) {
+	if hub == nil {
+		return
+	}
+	if !channelHasViewRestrictions(ctx, db, guildID, channelID, isPrivate) {
+		hub.BroadcastToGuild(guildID, event)
+		return
+	}
+
+	allowedUserIDs, err := GetPrivateChannelAllowedUserIDs(ctx, db, guildID, channelID)
+	if err == nil && len(allowedUserIDs) > 0 {
+		hub.BroadcastToUsers(allowedUserIDs, event)
+	}
 }

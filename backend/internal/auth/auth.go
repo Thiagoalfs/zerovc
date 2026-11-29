@@ -338,8 +338,3 @@ func ContextWithUserID(ctx context.Context, userID uuid.UUID) context.Context {
 	return context.WithValue(ctx, UserContextKey, userID)
 }
 
-// SetUserIDInContext is an alias for ContextWithUserID for backward/testing compatibility.
-func SetUserIDInContext(ctx context.Context, userID uuid.UUID) context.Context {
-	return context.WithValue(ctx, UserContextKey, userID)
-}
-

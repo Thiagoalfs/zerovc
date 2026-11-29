@@ -158,7 +158,7 @@ func TestIsAllowedOrigin_ProductionAndTauri(t *testing.T) {
 
 func TestE2EE_BatchCapsAndUploadConversationValidation(t *testing.T) {
 	h := &E2EEHandler{}
-	ctx := auth.SetUserIDInContext(context.Background(), uuid.New())
+	ctx := auth.ContextWithUserID(context.Background(), uuid.New())
 
 	// ClaimKeys > 100 devices rejected with 400
 	ids := make([]string, 101)
@@ -211,7 +211,7 @@ func TestGenerateSixDigitCode_RangeAndFormat(t *testing.T) {
 }
 
 func TestHandlers_InvalidUUIDParamsReturn400(t *testing.T) {
-	ctx := auth.SetUserIDInContext(context.Background(), uuid.New())
+	ctx := auth.ContextWithUserID(context.Background(), uuid.New())
 	validID := uuid.New().String()
 	gh := &GuildHandler{}
 	dmh := &DMGroupHandler{}
