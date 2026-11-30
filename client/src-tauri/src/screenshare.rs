@@ -41,9 +41,22 @@ pub struct NativeScreenShareResult {
     pub error: Option<String>,
 }
 
-pub async fn get_screen_sources(_opts: Option<ScreenSourcesOptions>) -> Vec<ScreenSource> {
+pub async fn get_screen_sources(opts: Option<ScreenSourcesOptions>) -> Vec<ScreenSource> {
+    #[cfg(target_os = "windows")]
+    {
+        let include_thumbnails = opts.as_ref().and_then(|o| o.thumbnail).unwrap_or(true);
+        if let Ok(sources) =
+            tokio::task::spawn_blocking(move || enumerate_windows_sources(include_thumbnails)).await
+        {
+            if !sources.is_empty() {
+                return sources;
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
+        let _ = &opts;
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return vec![ScreenSource {
                 id: "screen:wayland-portal".to_string(),
@@ -54,12 +67,359 @@ pub async fn get_screen_sources(_opts: Option<ScreenSourcesOptions>) -> Vec<Scre
         }
     }
 
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    let _ = &opts;
+
     vec![ScreenSource {
         id: "screen:0:0".to_string(),
         name: "Tela Principal".to_string(),
         thumbnail: String::new(),
         app_icon: None,
     }]
+}
+
+#[cfg(target_os = "windows")]
+fn fit_thumbnail_size(src_w: i32, src_h: i32, max_w: i32, max_h: i32) -> (i32, i32) {
+    if src_w <= 0 || src_h <= 0 {
+        return (max_w.max(2), max_h.max(2));
+    }
+    let scale = (max_w as f64 / src_w as f64)
+        .min(max_h as f64 / src_h as f64)
+        .min(1.0);
+    let w = ((src_w as f64 * scale).round() as i32).clamp(2, max_w);
+    let h = ((src_h as f64 * scale).round() as i32).clamp(2, max_h);
+    (w, h)
+}
+
+#[cfg(target_os = "windows")]
+fn encode_bgr24_dib_to_bmp_data_url(width: i32, height: i32, pixel_bytes: &[u8]) -> String {
+    use base64::Engine;
+
+    let pixel_len = pixel_bytes.len() as u32;
+    let file_size = 54u32.saturating_add(pixel_len);
+    let mut bmp = Vec::with_capacity(54 + pixel_bytes.len());
+
+    // BITMAPFILEHEADER (14 bytes)
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&file_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes)
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&width.to_le_bytes());
+    bmp.extend_from_slice(&height.to_le_bytes()); // positive = bottom-up DIB
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    bmp.extend_from_slice(&pixel_len.to_le_bytes());
+    bmp.extend_from_slice(&[0u8; 16]);
+
+    bmp.extend_from_slice(pixel_bytes);
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bmp);
+    format!("data:image/bmp;base64,{b64}")
+}
+
+#[cfg(target_os = "windows")]
+fn enumerate_windows_sources(include_thumbnails: bool) -> Vec<ScreenSource> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
+        EnumDisplayMonitors, GdiFlush, GetDC, GetMonitorInfoW, ReleaseDC, SelectObject,
+        SetBrushOrgEx, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFO, SRCCOPY,
+    };
+    use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, MONITORINFOF_PRIMARY,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    const MAX_THUMB_W: i32 = 320;
+    const MAX_THUMB_H: i32 = 180;
+
+    unsafe fn capture_dc_region_thumbnail(
+        src_dc: HDC,
+        src_x: i32,
+        src_y: i32,
+        src_w: i32,
+        src_h: i32,
+    ) -> String {
+        if src_w <= 0 || src_h <= 0 {
+            return String::new();
+        }
+        let (tw, th) = fit_thumbnail_size(src_w, src_h, MAX_THUMB_W, MAX_THUMB_H);
+        let mem_dc = CreateCompatibleDC(Some(src_dc));
+        if mem_dc.is_invalid() {
+            return String::new();
+        }
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: tw,
+            biHeight: th,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(src_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let Ok(dib) = dib else {
+            let _ = DeleteDC(mem_dc);
+            return String::new();
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(dib.into());
+            let _ = DeleteDC(mem_dc);
+            return String::new();
+        }
+
+        let old = SelectObject(mem_dc, dib.into());
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc, 0, 0, None);
+        let ok = StretchBlt(
+            mem_dc, 0, 0, tw, th, Some(src_dc), src_x, src_y, src_w, src_h, SRCCOPY,
+        )
+        .as_bool();
+        let _ = GdiFlush();
+
+        let result = if ok {
+            let stride = ((tw as usize) * 3 + 3) & !3;
+            let byte_len = stride * (th as usize);
+            let slice = std::slice::from_raw_parts(bits_ptr as *const u8, byte_len);
+            encode_bgr24_dib_to_bmp_data_url(tw, th, slice)
+        } else {
+            String::new()
+        };
+
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(dib.into());
+        let _ = DeleteDC(mem_dc);
+        result
+    }
+
+    unsafe fn capture_window_thumbnail(hwnd: HWND, win_w: i32, win_h: i32) -> String {
+        if win_w <= 0 || win_h <= 0 || win_w > 8192 || win_h > 8192 {
+            return String::new();
+        }
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return String::new();
+        }
+        let full_dc = CreateCompatibleDC(Some(screen_dc));
+        if full_dc.is_invalid() {
+            ReleaseDC(None, screen_dc);
+            return String::new();
+        }
+        let full_bmp = CreateCompatibleBitmap(screen_dc, win_w, win_h);
+        if full_bmp.is_invalid() {
+            let _ = DeleteDC(full_dc);
+            ReleaseDC(None, screen_dc);
+            return String::new();
+        }
+        let old_bmp = SelectObject(full_dc, full_bmp.into());
+
+        // PW_RENDERFULLCONTENT (2) captures DWM-composited & hardware-accelerated windows
+        let printed = PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(2)).as_bool()
+            || PrintWindow(hwnd, full_dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+
+        let thumb = if printed {
+            capture_dc_region_thumbnail(full_dc, 0, 0, win_w, win_h)
+        } else {
+            String::new()
+        };
+
+        SelectObject(full_dc, old_bmp);
+        let _ = DeleteObject(full_bmp.into());
+        let _ = DeleteDC(full_dc);
+        ReleaseDC(None, screen_dc);
+        thumb
+    }
+
+    struct MonitorEntry {
+        rect: RECT,
+        is_primary: bool,
+    }
+
+    unsafe extern "system" fn enum_monitors_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<MonitorEntry>);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            list.push(MonitorEntry {
+                rect: info.rcMonitor,
+                is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        BOOL(1)
+    }
+
+    struct WindowEntry {
+        hwnd: HWND,
+        title: String,
+        width: i32,
+        height: i32,
+        is_iconic: bool,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+
+        let title_len = GetWindowTextLengthW(hwnd);
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let is_app_window = (ex_style & WS_EX_APPWINDOW.0) != 0;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 && !is_app_window {
+            return BOOL(1);
+        }
+        if (ex_style & WS_EX_NOACTIVATE.0) != 0 && !is_app_window {
+            return BOOL(1);
+        }
+        if !is_app_window {
+            if let Ok(owner) = GetWindow(hwnd, GW_OWNER) {
+                if !owner.0.is_null() {
+                    return BOOL(1);
+                }
+            }
+        }
+
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let mut rect = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rect);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if !is_iconic && (width < 32 || height < 32) {
+            return BOOL(1);
+        }
+
+        let mut buf = vec![0u16; (title_len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        if copied <= 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&buf[..copied as usize])
+            .trim()
+            .to_string();
+        if title.is_empty()
+            || title == "Program Manager"
+            || title == "Windows Input Experience"
+            || title == "Microsoft Text Input Application"
+        {
+            return BOOL(1);
+        }
+
+        let list = &mut *(lparam.0 as *mut Vec<WindowEntry>);
+        list.push(WindowEntry {
+            hwnd,
+            title,
+            width,
+            height,
+            is_iconic,
+        });
+        BOOL(1)
+    }
+
+    let mut sources = Vec::new();
+
+    unsafe {
+        // 1. Monitors
+        let mut monitors: Vec<MonitorEntry> = Vec::new();
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitors_proc),
+            LPARAM(&mut monitors as *mut Vec<MonitorEntry> as isize),
+        );
+
+        let screen_dc = if include_thumbnails {
+            Some(GetDC(None))
+        } else {
+            None
+        };
+
+        for (idx, mon) in monitors.iter().enumerate() {
+            let mon_w = mon.rect.right - mon.rect.left;
+            let mon_h = mon.rect.bottom - mon.rect.top;
+            let thumbnail = match screen_dc {
+                Some(dc) if !dc.is_invalid() => {
+                    capture_dc_region_thumbnail(dc, mon.rect.left, mon.rect.top, mon_w, mon_h)
+                }
+                _ => String::new(),
+            };
+            let name = if mon.is_primary {
+                format!("Tela {} (Principal)", idx + 1)
+            } else {
+                format!("Tela {}", idx + 1)
+            };
+            sources.push(ScreenSource {
+                id: format!("screen:{idx}:0"),
+                name,
+                thumbnail,
+                app_icon: None,
+            });
+        }
+
+        if let Some(dc) = screen_dc {
+            if !dc.is_invalid() {
+                ReleaseDC(None, dc);
+            }
+        }
+
+        // 2. Windows
+        let mut windows: Vec<WindowEntry> = Vec::new();
+        let _ = EnumWindows(
+            Some(enum_windows_proc),
+            LPARAM(&mut windows as *mut Vec<WindowEntry> as isize),
+        );
+
+        for win in windows {
+            let thumbnail = if include_thumbnails && !win.is_iconic {
+                capture_window_thumbnail(win.hwnd, win.width, win.height)
+            } else {
+                String::new()
+            };
+            sources.push(ScreenSource {
+                id: format!("window:{}:0", win.hwnd.0 as isize),
+                name: win.title,
+                thumbnail,
+                app_icon: None,
+            });
+        }
+    }
+
+    sources
 }
 
 /// Fast nearest-neighbor BGRA -> I420 (BT.709 limited range) conversion into `dst`.
@@ -122,5 +482,34 @@ mod tests {
         assert!(y[0] >= 234 && y[0] <= 236, "expected studio white Y~235, got {}", y[0]);
         assert!((u[0] as i32 - 128).abs() <= 1);
         assert!((v[0] as i32 - 128).abs() <= 1);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_screen_sources_enumerate_and_encode_bmp() {
+        use base64::Engine;
+
+        // 1. Verify monitor enumeration always finds at least screen:0:0
+        let sources = enumerate_windows_sources(false);
+        assert!(
+            sources.iter().any(|s| s.id == "screen:0:0"),
+            "expected at least primary monitor screen:0:0"
+        );
+
+        // 2. Verify aspect-ratio thumbnail sizing
+        assert_eq!(fit_thumbnail_size(1920, 1080, 320, 180), (320, 180));
+        assert_eq!(fit_thumbnail_size(800, 800, 320, 180), (180, 180));
+
+        // 3. Verify 24-bit BMP data URL header & payload
+        let pixels = vec![0x42u8; 8 * 2]; // 2x2 BGR24 (row stride = 8 bytes)
+        let url = encode_bgr24_dib_to_bmp_data_url(2, 2, &pixels);
+        let b64 = url
+            .strip_prefix("data:image/bmp;base64,")
+            .expect("expected BMP data URL prefix");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        assert_eq!(&raw[0..2], b"BM");
+        assert_eq!(raw.len(), 54 + pixels.len());
     }
 }

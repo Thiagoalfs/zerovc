@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
-use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
+use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoding};
 use livekit::prelude::*;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::AudioSourceOptions;
@@ -1141,6 +1141,7 @@ impl MediaBridge {
         match ready_rx.await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                eprintln!("[MediaBridge][ScreenShare] Failed to start video capture ({source_id}): {err}");
                 stop_flag.store(true, Ordering::Relaxed);
                 video_task.abort();
                 return NativeScreenShareResult {
@@ -1149,6 +1150,7 @@ impl MediaBridge {
                 };
             }
             Err(_) => {
+                eprintln!("[MediaBridge][ScreenShare] Video capture aborted before starting ({source_id})");
                 stop_flag.store(true, Ordering::Relaxed);
                 video_task.abort();
                 return NativeScreenShareResult {
@@ -1164,7 +1166,6 @@ impl MediaBridge {
             source: TrackSource::Screenshare,
             simulcast: false,
             video_codec: VideoCodec::H264,
-            video_encoder: VideoEncoderBackend::Hardware,
             video_encoding: Some(VideoEncoding {
                 max_bitrate: bitrate,
                 max_framerate: fps as f64,
@@ -1179,6 +1180,7 @@ impl MediaBridge {
         {
             Ok(pub_t) => pub_t,
             Err(err) => {
+                eprintln!("[MediaBridge][ScreenShare] Failed to publish screen video: {err}");
                 stop_flag.store(true, Ordering::Relaxed);
                 video_task.abort();
                 video_hub.remove_stream(&preview_key);

@@ -26,7 +26,7 @@ struct CaptureFlags {
     frame_tx: SyncSender<RawFrameMsg>,
     stop: Arc<AtomicBool>,
     frame_interval: Duration,
-    ready: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    ready: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>>,
 }
 
 struct WgcHandler {
@@ -38,9 +38,11 @@ impl GraphicsCaptureApiHandler for WgcHandler {
     type Flags = CaptureFlags;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
-    fn new(mut ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
-        if let Some(tx) = ctx.flags.ready.take() {
-            let _ = tx.send(Ok(()));
+    fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        if let Ok(mut guard) = ctx.flags.ready.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(Ok(()));
+            }
         }
         Ok(Self {
             flags: ctx.flags,
@@ -91,103 +93,136 @@ pub async fn run_video_capture(
     stop: Arc<AtomicBool>,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let (frame_tx, frame_rx) = mpsc::sync_channel::<RawFrameMsg>(1);
-        let target_w = width as usize;
-        let target_h = height as usize;
-        let w_stop = Arc::clone(&stop);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
 
-        let worker = std::thread::spawn(move || {
-            let start_ts = Instant::now();
-            let mut cached_src_w = 0usize;
-            let mut sx_map: Vec<usize> = Vec::new();
-            while let Ok(msg) = frame_rx.recv() {
-                if w_stop.load(Ordering::Relaxed) {
-                    break;
+    // Dedicated OS thread: WGC calls RoInitialize(MTA) + CreateDispatcherQueueController,
+    // which fails if run on a reused Tokio blocking thread with an existing COM/dispatcher state.
+    std::thread::Builder::new()
+        .name("zerovc-wgc".to_string())
+        .spawn(move || {
+            let (frame_tx, frame_rx) = mpsc::sync_channel::<RawFrameMsg>(1);
+            let target_w = width as usize;
+            let target_h = height as usize;
+            let w_stop = Arc::clone(&stop);
+
+            let worker = std::thread::spawn(move || {
+                let start_ts = Instant::now();
+                let mut cached_src_w = 0usize;
+                let mut sx_map: Vec<usize> = Vec::new();
+                while let Ok(msg) = frame_rx.recv() {
+                    if w_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if msg.src_w != cached_src_w {
+                        cached_src_w = msg.src_w;
+                        sx_map = (0..target_w).map(|dx| (dx * msg.src_w) / target_w).collect();
+                    }
+
+                    let mut i420 = I420Buffer::new(target_w as u32, target_h as u32);
+                    bgra_scale_to_i420(
+                        &msg.bgra,
+                        msg.src_w,
+                        msg.src_h,
+                        &mut i420,
+                        target_w,
+                        target_h,
+                        &sx_map,
+                    );
+
+                    if video_hub.has_viewers(&preview_key) {
+                        let (y_plane, u_plane, v_plane) = i420.data();
+                        let y_size = target_w * target_h;
+                        let uv_size = (target_w / 2) * (target_h / 2);
+                        let mut raw = Vec::with_capacity(y_size + uv_size * 2);
+                        raw.extend_from_slice(&y_plane[..y_size]);
+                        raw.extend_from_slice(&u_plane[..uv_size]);
+                        raw.extend_from_slice(&v_plane[..uv_size]);
+                        video_hub.publish_i420_with_max_fps(&preview_key, width, height, raw, 30);
+                    }
+
+                    source.capture_frame(&VideoFrame {
+                        rotation: VideoRotation::VideoRotation0,
+                        timestamp_us: start_ts.elapsed().as_micros() as i64,
+                        buffer: i420,
+                        frame_metadata: None,
+                    });
                 }
-                if msg.src_w != cached_src_w {
-                    cached_src_w = msg.src_w;
-                    sx_map = (0..target_w).map(|dx| (dx * msg.src_w) / target_w).collect();
+            });
+
+            let ready_shared = Arc::new(std::sync::Mutex::new(Some(ready)));
+            let flags = CaptureFlags {
+                frame_tx,
+                stop: Arc::clone(&stop),
+                // Allow 1.5ms DWM jitter tolerance so 60Hz WGC callbacks don't drop to 30fps
+                frame_interval: Duration::from_micros(1_000_000 / fps.max(1) as u64)
+                    .saturating_sub(Duration::from_micros(1500)),
+                ready: Arc::clone(&ready_shared),
+            };
+
+            let res = if source_id.starts_with("window:") {
+                let parts: Vec<&str> = source_id.split(':').collect();
+                match parts.get(1).and_then(|s| s.parse::<isize>().ok()) {
+                    Some(hwnd_val) => {
+                        let window = Window::from_raw_hwnd(hwnd_val as *mut std::ffi::c_void);
+                        let settings = Settings::new(
+                            window,
+                            CursorCaptureSettings::Default,
+                            DrawBorderSettings::Default,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Bgra8,
+                            flags,
+                        );
+                        WgcHandler::start(settings)
+                            .map_err(|e| format!("WGC window capture error: {e}"))
+                    }
+                    None => Err(format!("Invalid window HWND in source_id: {source_id}")),
                 }
-
-                let mut i420 = I420Buffer::new(target_w as u32, target_h as u32);
-                bgra_scale_to_i420(
-                    &msg.bgra,
-                    msg.src_w,
-                    msg.src_h,
-                    &mut i420,
-                    target_w,
-                    target_h,
-                    &sx_map,
-                );
-
-                if video_hub.has_viewers(&preview_key) {
-                    let (y_plane, u_plane, v_plane) = i420.data();
-                    let y_size = target_w * target_h;
-                    let uv_size = (target_w / 2) * (target_h / 2);
-                    let mut raw = Vec::with_capacity(y_size + uv_size * 2);
-                    raw.extend_from_slice(&y_plane[..y_size]);
-                    raw.extend_from_slice(&u_plane[..uv_size]);
-                    raw.extend_from_slice(&v_plane[..uv_size]);
-                    video_hub.publish_i420_with_max_fps(&preview_key, width, height, raw, 30);
+            } else {
+                let monitor_idx: usize = source_id
+                    .split(':')
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                match Monitor::enumerate()
+                    .ok()
+                    .and_then(|list| list.into_iter().nth(monitor_idx))
+                    .or_else(|| Monitor::primary().ok())
+                {
+                    Some(monitor) => {
+                        let settings = Settings::new(
+                            monitor,
+                            CursorCaptureSettings::Default,
+                            DrawBorderSettings::Default,
+                            SecondaryWindowSettings::Default,
+                            MinimumUpdateIntervalSettings::Default,
+                            DirtyRegionSettings::Default,
+                            ColorFormat::Bgra8,
+                            flags,
+                        );
+                        WgcHandler::start(settings)
+                            .map_err(|e| format!("WGC monitor capture error: {e}"))
+                    }
+                    None => Err("Failed to get monitor for capture".to_string()),
                 }
+            };
 
-                source.capture_frame(&VideoFrame {
-                    rotation: VideoRotation::VideoRotation0,
-                    timestamp_us: start_ts.elapsed().as_micros() as i64,
-                    buffer: i420,
-                    frame_metadata: None,
-                });
+            if let Err(ref err) = res {
+                if let Ok(mut guard) = ready_shared.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Err(err.clone()));
+                    }
+                }
             }
-        });
 
-        let flags = CaptureFlags {
-            frame_tx,
-            stop: Arc::clone(&stop),
-            // Allow 1.5ms DWM jitter tolerance so 60Hz WGC callbacks don't drop to 30fps
-            frame_interval: Duration::from_micros(1_000_000 / fps.max(1) as u64)
-                .saturating_sub(Duration::from_micros(1500)),
-            ready: Some(ready),
-        };
+            stop.store(true, Ordering::Relaxed);
+            let _ = worker.join();
+            let _ = done_tx.send(res);
+        })
+        .map_err(|e| format!("Failed to spawn WGC thread: {e}"))?;
 
-        let res = if source_id.starts_with("window:") {
-            let parts: Vec<&str> = source_id.split(':').collect();
-            let hwnd_val: isize = parts
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("Invalid window HWND in source_id: {source_id}"))?;
-            let window = Window::from_raw_hwnd(hwnd_val as *mut std::ffi::c_void);
-            let settings = Settings::new(
-                window,
-                CursorCaptureSettings::Default,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
-            WgcHandler::start(settings).map_err(|e| format!("WGC window capture error: {e}"))
-        } else {
-            let monitor = Monitor::primary()
-                .map_err(|e| format!("Failed to get primary monitor: {e}"))?;
-            let settings = Settings::new(
-                monitor,
-                CursorCaptureSettings::Default,
-                DrawBorderSettings::WithoutBorder,
-                SecondaryWindowSettings::Default,
-                MinimumUpdateIntervalSettings::Default,
-                DirtyRegionSettings::Default,
-                ColorFormat::Bgra8,
-                flags,
-            );
-            WgcHandler::start(settings).map_err(|e| format!("WGC monitor capture error: {e}"))
-        };
-
-        stop.store(true, Ordering::Relaxed);
-        let _ = worker.join();
-        res
-    })
-    .await
-    .map_err(|e| format!("WGC task panicked: {e}"))?
+    done_rx
+        .await
+        .map_err(|_| "WGC thread exited unexpectedly".to_string())?
 }

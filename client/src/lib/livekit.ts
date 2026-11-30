@@ -1108,7 +1108,7 @@ class LiveKitManager {
           this.activeGameFamily = explicitFamily;
           this.startGameFamilyWindowWatcher();
         } else {
-          desktopAPI.getScreenSources().then((sources: any[]) => {
+          desktopAPI.getScreenSources({ thumbnail: false, fetchWindowIcons: false }).then((sources: any[]) => {
             const curSource = sources.find((s: any) => s.id === resolvedSourceId);
             const matched = curSource ? matchWindowToGameFamily(curSource.name, sources, curSource.id) : null;
             if (matched) {

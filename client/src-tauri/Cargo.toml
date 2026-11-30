@@ -1,6 +1,6 @@
 [package]
 name = "zerovc"
-version = "1.1.14"
+version = "1.1.15"
 description = "ZeroVC Desktop Client"
 authors = ["ZeroVC"]
 edition = "2021"
@@ -52,10 +52,13 @@ windows-core = "0.62.2"
 windows-capture = "1.5"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+  "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_KernelStreaming",
   "Win32_Media_Multimedia",
   "Win32_Security",
+  "Win32_Storage_Xps",
   "Win32_System_Com",
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Threading",
