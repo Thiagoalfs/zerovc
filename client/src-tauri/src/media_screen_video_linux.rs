@@ -231,24 +231,48 @@ fn run_pipewire_video_loop(
 
     // shortcut: request BGRx/BGRA raw frames from portal; add DMA-BUF GPU import later if 4K60 CPU copy becomes hot.
     let mut pod_buf = Vec::new();
-    let obj = pw::spa::pod::object!(
-        pw::spa::utils::SpaTypes::ObjectParamFormat,
-        pw::spa::param::ParamType::EnumFormat,
-        pw::spa::param::format::FormatProperties::MediaType => pw::spa::param::format::MediaType::Video,
-        pw::spa::param::format::FormatProperties::MediaSubtype => pw::spa::param::format::MediaSubtype::Raw,
-        pw::spa::param::format::FormatProperties::VideoFormat => pw::spa::pod::Value::Choice(
-            pw::spa::pod::ChoiceValue::Id(pw::spa::utils::Choice(
-                pw::spa::utils::ChoiceFlags::empty(),
-                pw::spa::utils::ChoiceEnum::Enum {
-                    default: pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRx.as_raw()),
-                    alternatives: vec![
-                        pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRx.as_raw()),
-                        pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRA.as_raw()),
-                    ],
-                },
-            ))
-        ),
-    );
+    let obj = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamFormat.as_raw(),
+        id: pw::spa::param::ParamType::EnumFormat.as_raw(),
+        properties: vec![
+            pw::spa::pod::Property {
+                key: pw::spa::param::format::FormatProperties::MediaType.as_raw(),
+                flags: pw::spa::pod::PropertyFlags::empty(),
+                value: pw::spa::pod::Value::Id(pw::spa::utils::Id(
+                    pw::spa::param::format::MediaType::Video.as_raw(),
+                )),
+            },
+            pw::spa::pod::Property {
+                key: pw::spa::param::format::FormatProperties::MediaSubtype.as_raw(),
+                flags: pw::spa::pod::PropertyFlags::empty(),
+                value: pw::spa::pod::Value::Id(pw::spa::utils::Id(
+                    pw::spa::param::format::MediaSubtype::Raw.as_raw(),
+                )),
+            },
+            pw::spa::pod::Property {
+                key: pw::spa::param::format::FormatProperties::VideoFormat.as_raw(),
+                flags: pw::spa::pod::PropertyFlags::empty(),
+                value: pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Id(
+                    pw::spa::utils::Choice(
+                        pw::spa::utils::ChoiceFlags::empty(),
+                        pw::spa::utils::ChoiceEnum::Enum {
+                            default: pw::spa::utils::Id(
+                                pw::spa::param::video::VideoFormat::BGRx.as_raw(),
+                            ),
+                            alternatives: vec![
+                                pw::spa::utils::Id(
+                                    pw::spa::param::video::VideoFormat::BGRx.as_raw(),
+                                ),
+                                pw::spa::utils::Id(
+                                    pw::spa::param::video::VideoFormat::BGRA.as_raw(),
+                                ),
+                            ],
+                        },
+                    ),
+                )),
+            },
+        ],
+    };
     let _ = pw::spa::pod::serialize::PodSerializer::serialize(
         std::io::Cursor::new(&mut pod_buf),
         &pw::spa::pod::Value::Object(obj),
