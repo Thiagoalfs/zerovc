@@ -97,7 +97,7 @@ fn run_pipewire_audio_loop(
 
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| format!("PipeWire MainLoopRc init failed: {e}"))?;
-    let context = pw::context::ContextRc::new(mainloop.loop_(), None)
+    let context = pw::context::ContextRc::new(&mainloop, None)
         .map_err(|e| format!("PipeWire ContextRc init failed: {e}"))?;
     let core = context
         .connect_rc(None)

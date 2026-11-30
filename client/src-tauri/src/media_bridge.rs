@@ -1071,17 +1071,20 @@ impl MediaBridge {
             .await;
 
             #[cfg(target_os = "linux")]
-            let res = crate::media_screen_video_linux::run_video_capture(
-                width,
-                height,
-                fps,
-                v_source,
-                v_hub,
-                v_key,
-                Arc::clone(&v_stop),
-                ready_tx,
-            )
-            .await;
+            let res = {
+                let _ = &v_source_id;
+                crate::media_screen_video_linux::run_video_capture(
+                    width,
+                    height,
+                    fps,
+                    v_source,
+                    v_hub,
+                    v_key,
+                    Arc::clone(&v_stop),
+                    ready_tx,
+                )
+                .await
+            };
 
             #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let res: Result<(), String> = {

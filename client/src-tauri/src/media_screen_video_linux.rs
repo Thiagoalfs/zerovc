@@ -155,7 +155,7 @@ fn run_pipewire_video_loop(
 
     let mainloop = pw::main_loop::MainLoopRc::new(None)
         .map_err(|e| format!("PipeWire MainLoopRc failed: {e}"))?;
-    let context = pw::context::ContextRc::new(mainloop.loop_(), None)
+    let context = pw::context::ContextRc::new(&mainloop, None)
         .map_err(|e| format!("PipeWire ContextRc failed: {e}"))?;
     let core = context
         .connect_fd_rc(pw_fd, None)
@@ -344,7 +344,7 @@ async fn run_x11_shm_capture(
 
         while !stop.load(Ordering::Relaxed) {
             let tick = Instant::now();
-            match conn
+            let reply = conn
                 .get_image(
                     ImageFormat::Z_PIXMAP,
                     root,
@@ -354,15 +354,13 @@ async fn run_x11_shm_capture(
                     src_h as u16,
                     !0,
                 )
-                .and_then(|c| c.reply())
-            {
-                Ok(img) if img.data.len() >= src_w * src_h * 4 => {
-                    let mut i420 = I420Buffer::new(width, height);
-                    bgra_scale_to_i420(&img.data, src_w, src_h, &mut i420, target_w, target_h, &sx_map);
-                    publish_and_capture(&source, &video_hub, &preview_key, width, height, i420, start_ts);
-                }
-                Ok(_) => {}
-                Err(err) => return Err(format!("X11 get_image failed: {err}")),
+                .map_err(|e| format!("X11 get_image failed: {e}"))?
+                .reply()
+                .map_err(|e| format!("X11 get_image reply failed: {e}"))?;
+            if reply.data.len() >= src_w * src_h * 4 {
+                let mut i420 = I420Buffer::new(width, height);
+                bgra_scale_to_i420(&reply.data, src_w, src_h, &mut i420, target_w, target_h, &sx_map);
+                publish_and_capture(&source, &video_hub, &preview_key, width, height, i420, start_ts);
             }
             if let Some(rem) = frame_interval.checked_sub(tick.elapsed()) {
                 std::thread::sleep(rem);
