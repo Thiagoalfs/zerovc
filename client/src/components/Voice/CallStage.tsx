@@ -63,7 +63,7 @@ function computeStageLayout(
 ) {
   const count = participants.length;
   if (count === 0 || width <= 0 || height <= 0) {
-    return { rows: [] as Participant[][], cardWidth: 0, cardHeight: 0 };
+    return { cols: 0, cardWidth: 0, cardHeight: 0 };
   }
 
   const padding = isCompactVariant ? 16 : 32;
@@ -76,7 +76,7 @@ function computeStageLayout(
     const maxH = Math.min(300, availH);
     const cardWidth = Math.max(120, Math.min(maxW, (maxH * 16) / 9));
     const cardHeight = (cardWidth * 9) / 16;
-    return { rows: [participants], cardWidth, cardHeight };
+    return { cols: 1, cardWidth, cardHeight };
   }
 
   let bestCols = 1;
@@ -99,13 +99,8 @@ function computeStageLayout(
     }
   }
 
-  const rows: Participant[][] = [];
-  for (let i = 0; i < count; i += bestCols) {
-    rows.push(participants.slice(i, i + bestCols));
-  }
-
   return {
-    rows,
+    cols: bestCols,
     cardWidth: Math.max(80, bestCardWidth),
     cardHeight: Math.max(45, bestCardHeight),
   };
@@ -263,99 +258,95 @@ export const CallStage: React.FC<CallStageProps> = ({
               />
             ))}
           </div>
-        ) : spotlightParticipant ? (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-2 min-h-0">
-            <div className="flex-1 min-h-0 w-full flex items-center justify-center">
-              <div className="w-full h-full max-w-full max-h-full aspect-video flex items-center justify-center">
-                <ParticipantCard
-                  participant={spotlightParticipant}
-                  showNamePill={showNamePill}
-                  onOpenUserProfile={onOpenUserProfile}
-                  onOpenDM={onOpenDM}
-                  onOpenScreenShare={onOpenScreenShare}
-                  onWatchStream={onWatchStream}
-                  onClick={() => setSpotlightId(null)}
-                />
-              </div>
-            </div>
+        ) : (
+          (() => {
+            const padding = isCompactVariant ? 16 : 32;
+            const stripReservedH =
+              otherParticipants.length === 0
+                ? 0
+                : isBottomStripCollapsed
+                ? 40
+                : isCompactVariant
+                ? 138
+                : 186;
+            const spotAvailW = Math.max(120, dimensions.width - padding);
+            const spotAvailH = Math.max(80, dimensions.height - padding - stripReservedH);
+            const spotW = Math.min(spotAvailW, (spotAvailH * 16) / 9);
+            const spotH = (spotW * 9) / 16;
+            const gridMaxWidth =
+              stageLayout.cols > 0
+                ? stageLayout.cols * stageLayout.cardWidth + Math.max(0, stageLayout.cols - 1) * GAP + 2
+                : undefined;
 
-            {otherParticipants.length > 0 && (
-              <div className="shrink-0 w-full flex flex-col items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setIsBottomStripCollapsed((prev) => !prev)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-700/80 hover:bg-surface-600/80 text-xs text-gray-300 border border-white/10 transition-colors cursor-pointer"
+            return (
+              <div className="flex flex-col items-center justify-center gap-3 w-full h-full min-h-0">
+                <div
+                  className={`flex flex-wrap items-center justify-center content-center ${
+                    spotlightParticipant ? 'gap-2 w-full h-full min-h-0' : 'gap-3'
+                  }`}
+                  style={spotlightParticipant ? undefined : { maxWidth: gridMaxWidth }}
                 >
-                  {isBottomStripCollapsed ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  )}
-                  <Users className="w-3.5 h-3.5" />
-                  <span>{otherParticipants.length}</span>
-                </button>
+                  {participants.map((participant, idx) => {
+                    const isSpotlight = spotlightParticipant?.identity === participant.identity;
+                    const cardStyle: React.CSSProperties = spotlightParticipant
+                      ? isSpotlight
+                        ? { width: `${spotW}px`, height: `${spotH}px`, order: 0 }
+                        : {
+                            width: isCompactVariant ? '160px' : '240px',
+                            height: isCompactVariant ? '90px' : '135px',
+                            order: 2,
+                            display: isBottomStripCollapsed ? 'none' : undefined,
+                          }
+                      : {
+                          width: `${stageLayout.cardWidth}px`,
+                          height: `${stageLayout.cardHeight}px`,
+                          order: idx,
+                        };
 
-                {!isBottomStripCollapsed && (
-                  <div className="w-full flex items-center justify-center gap-2 overflow-x-auto pb-1">
-                    {otherParticipants.map((participant) => (
-                      <div
-                        key={participant.identity}
-                        className={
-                          isCompactVariant
-                            ? 'shrink-0 w-[160px] h-[90px]'
-                            : 'shrink-0 w-[240px] h-[135px]'
-                        }
-                      >
+                    return (
+                      <div key={participant.identity} className="shrink-0" style={cardStyle}>
                         <ParticipantCard
                           participant={participant}
-                          isCompact={isCompactVariant}
+                          isCompact={spotlightParticipant ? (isSpotlight ? false : isCompactVariant) : isCompactVariant}
                           showNamePill={showNamePill}
                           onOpenUserProfile={onOpenUserProfile}
                           onOpenDM={onOpenDM}
                           onOpenScreenShare={onOpenScreenShare}
                           onWatchStream={onWatchStream}
-                          onClick={() => setSpotlightId(participant.identity)}
+                          onClick={() =>
+                            setSpotlightId(isSpotlight ? null : participant.identity)
+                          }
                         />
                       </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-        ) : (
-          <div className="flex flex-col items-center justify-center gap-3 w-full h-full min-h-0">
-            <div className="flex flex-col items-center justify-center gap-3">
-              {stageLayout.rows.map((row, rowIdx) => (
-                <div
-                  key={rowIdx}
-                  className="flex items-center justify-center gap-3"
-                >
-                  {row.map((participant) => (
+                    );
+                  })}
+
+                  {spotlightParticipant && otherParticipants.length > 0 && (
                     <div
-                      key={participant.identity}
-                      style={{
-                        width: `${stageLayout.cardWidth}px`,
-                        height: `${stageLayout.cardHeight}px`,
-                      }}
+                      key="__spotlight_strip_toggle__"
+                      className="w-full flex justify-center shrink-0"
+                      style={{ order: 1 }}
                     >
-                      <ParticipantCard
-                        participant={participant}
-                        isCompact={isCompactVariant}
-                        showNamePill={showNamePill}
-                        onOpenUserProfile={onOpenUserProfile}
-                        onOpenDM={onOpenDM}
-                        onOpenScreenShare={onOpenScreenShare}
-                        onWatchStream={onWatchStream}
-                        onClick={() => setSpotlightId(participant.identity)}
-                      />
+                      <button
+                        type="button"
+                        onClick={() => setIsBottomStripCollapsed((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-surface-700/80 hover:bg-surface-600/80 text-xs text-gray-300 border border-white/10 transition-colors cursor-pointer"
+                      >
+                        {isBottomStripCollapsed ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                        <Users className="w-3.5 h-3.5" />
+                        <span>{otherParticipants.length}</span>
+                      </button>
                     </div>
-                  ))}
+                  )}
                 </div>
-              ))}
-            </div>
-            {gridFooter}
-          </div>
+                {!spotlightParticipant && gridFooter}
+              </div>
+            );
+          })()
         )}
       </div>
 

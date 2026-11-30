@@ -943,11 +943,10 @@ class LiveKitManager {
         return commsEntry.deviceId;
       }
 
-      // 3) Sem preferência do SO disponível: pega o primeiro dispositivo físico que não
-      // seja o principal (evitando também os apelidos 'default'/'communications', que não
-      // são hardware por si só).
-      const candidate = outputs.find((d) => d.deviceId !== mainId && d.deviceId !== 'default');
-      return candidate?.deviceId ?? null;
+      // 3) Sem preferência explícita do usuário nem dispositivo de comunicação dedicado do SO:
+      // nunca escolher aleatoriamente outro audiooutput (ex.: HDMI de monitor mudo), pois isso
+      // silencia as vozes de todos os participantes enquanto o áudio da tela continua no fone.
+      return null;
     } catch (err) {
       console.warn('[LiveKit] Failed to enumerate output devices for call audio routing:', err);
       return null;
@@ -1131,17 +1130,16 @@ class LiveKitManager {
 
       if (
         resolvedSourceId &&
-        this.currentLivekitUrl &&
-        this.currentScreenshareToken &&
-        desktopAPI?.startNativeScreenShare
+        desktopAPI?.startNativeScreenShare &&
+        (isTauri() || (this.currentLivekitUrl && this.currentScreenshareToken))
       ) {
         // Padrão: publicar áudio (fluxo DM não passa config; o modal passa true/false explícito)
         const nativeIncludeAudio = config?.includeAudio !== false;
 
-        // 1. Try Native Rust Sidecar first (bypasses Chromium capture/encode lag & keeps self-audio exclusion)
+        // 1. Try Native Rust ScreenShare (in-process MediaBridge on Tauri; zero-echo WASAPI/PipeWire)
         try {
-          // Stop any active Chromium screen share tracks before starting native sidecar
-          if (this.room) {
+          // Stop any active Chromium screen share tracks before starting native capture
+          if (this.room && !isTauri()) {
             await this.room.localParticipant.setScreenShareEnabled(false);
           }
 
@@ -1167,8 +1165,8 @@ class LiveKitManager {
           });
 
           const nativeRes = await desktopAPI.startNativeScreenShare({
-            url: this.currentLivekitUrl,
-            token: this.currentScreenshareToken,
+            url: this.currentLivekitUrl || '',
+            token: this.currentScreenshareToken || '',
             sourceId: resolvedSourceId,
             width: dims.width,
             height: dims.height,

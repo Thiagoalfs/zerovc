@@ -19,7 +19,7 @@ import { useDMGroupStore } from '../../stores/dmGroupStore';
 import { User } from '../../types';
 import { formatAssetUrl } from '../../lib/api';
 import { livekit } from '../../lib/livekit';
-import { renderI420StreamToCanvas } from '../../lib/rustMediaAdapter';
+import { renderI420StreamToCanvas, renderRawI420PreviewToCanvas } from '../../lib/rustMediaAdapter';
 import { ContextMenu } from '../ContextMenu';
 import { ModalButton } from '@/components/ui/modal-button';
 
@@ -207,82 +207,19 @@ export const ParticipantCard: React.FC<ParticipantCardProps> = ({
     }
 
     const { port, token, width, height } = nativePreview;
-    const frameSize = (width * height * 3) >>> 1;
     const controller = new AbortController();
     previewAbortRef.current = controller;
-    let cancelled = false;
-    let firstFrameDrawn = false;
 
-    const run = async () => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/preview/${token}`, {
-          signal: controller.signal,
-          cache: 'no-store',
-        });
-        if (!res.ok || !res.body) return;
+    void renderRawI420PreviewToCanvas(
+      `http://127.0.0.1:${port}/preview/${token}`,
+      width,
+      height,
+      () => fullscreenCanvasRef.current || localPreviewCanvasRef.current,
+      controller.signal,
+      () => setHasNativePreviewFrame(true)
+    );
 
-        const reader = res.body.getReader();
-        const frameBuf = new Uint8Array(frameSize);
-        let offset = 0;
-
-        try {
-          while (!cancelled) {
-            const { value, done } = await reader.read();
-            if (done || !value) break;
-
-            let srcOff = 0;
-            while (srcOff < value.length) {
-              const copyLen = Math.min(frameSize - offset, value.length - srcOff);
-              frameBuf.set(value.subarray(srcOff, srcOff + copyLen), offset);
-              offset += copyLen;
-              srcOff += copyLen;
-
-              if (offset === frameSize) {
-                offset = 0;
-                const canvas = fullscreenCanvasRef.current || localPreviewCanvasRef.current;
-                if (canvas && typeof VideoFrame !== 'undefined') {
-                  if (canvas.width !== width || canvas.height !== height) {
-                    canvas.width = width;
-                    canvas.height = height;
-                  }
-                  const ctx = canvas.getContext('2d', { alpha: false });
-                  if (ctx) {
-                    const vf = new VideoFrame(frameBuf, {
-                      format: 'I420',
-                      codedWidth: width,
-                      codedHeight: height,
-                      timestamp: Math.round(performance.now() * 1000),
-                      colorSpace: {
-                        primaries: 'bt709',
-                        transfer: 'bt709',
-                        matrix: 'bt709',
-                        fullRange: false,
-                      },
-                    });
-                    ctx.drawImage(vf, 0, 0);
-                    vf.close();
-                    if (!firstFrameDrawn) {
-                      firstFrameDrawn = true;
-                      setHasNativePreviewFrame(true);
-                    }
-                  }
-                }
-              }
-            }
-          }
-        } finally {
-          try {
-            await reader.cancel();
-          } catch {}
-        }
-      } catch {
-        // Aborted on pause/stop/unmount
-      }
-    };
-
-    void run();
     return () => {
-      cancelled = true;
       if (previewAbortRef.current === controller) {
         previewAbortRef.current = null;
       }

@@ -84,6 +84,23 @@ function encodeKeyToBase64(callKey: string | ArrayBuffer): string {
   return btoa(binary);
 }
 
+class IndexedE2EEKeyProvider extends ExternalE2EEKeyProvider {
+  private pendingKeyIndex = 0;
+
+  async setKeyAtIndex(key: string | ArrayBuffer, keyIndex: number): Promise<void> {
+    this.pendingKeyIndex = ((Math.trunc(keyIndex) % 16) + 16) % 16;
+    await this.setKey(key);
+  }
+
+  protected override onSetEncryptionKey(
+    key: CryptoKey,
+    participantIdentity?: string,
+    keyIndex?: number
+  ): void {
+    super.onSetEncryptionKey(key, participantIdentity, keyIndex ?? this.pendingKeyIndex);
+  }
+}
+
 export class LiveKitE2EEManager {
   private keyProvider: ExternalE2EEKeyProvider | null = null;
   private worker: Worker | null = null;
@@ -93,8 +110,8 @@ export class LiveKitE2EEManager {
     assertE2EESupported();
     if (isTauri()) {
       const bridgeProvider = {
-        setKey: async (key: string | ArrayBuffer) => {
-          await this.setCallKey(key);
+        setKey: async (key: string | ArrayBuffer, _participantIdentity?: string, keyIndex?: number) => {
+          await this.setCallKey(key, keyIndex ?? 0);
         },
         ratchetKey: (participantIdentity?: string, keyIndex?: number) => {
           this.ratchetKey(participantIdentity, keyIndex);
@@ -108,7 +125,7 @@ export class LiveKitE2EEManager {
         worker: undefined as unknown as Worker,
       };
     }
-    this.keyProvider = new ExternalE2EEKeyProvider({
+    this.keyProvider = new IndexedE2EEKeyProvider({
       keySize: 256,
       ratchetSalt: 'LK_RATCHET_SALT_V1',
       ratchetWindowSize: 16,
@@ -131,18 +148,27 @@ export class LiveKitE2EEManager {
     return this.worker;
   }
 
-  async setCallKey(callKey: string | ArrayBuffer): Promise<void> {
+  async setCallKey(callKey: string | ArrayBuffer, keyIndex: number = 0): Promise<void> {
+    const resolvedSlot = ((Math.trunc(keyIndex) % 16) + 16) % 16;
+    this.currentKeyIndex = resolvedSlot;
     if (isTauri()) {
       const keyBase64 = encodeKeyToBase64(callKey);
-      await rustMediaAdapter.setE2eeKey(keyBase64);
-      safeCryptoLogger.info('LiveKitE2EE', 'Set call encryption key on Rust media bridge');
+      await rustMediaAdapter.setE2eeKey(keyBase64, resolvedSlot);
+      safeCryptoLogger.info(
+        'LiveKitE2EE',
+        `Set call encryption key on Rust media bridge (slot ${resolvedSlot})`
+      );
       return;
     }
     if (!this.keyProvider) {
       throw new Error('Key provider not initialized');
     }
-    await this.keyProvider.setKey(callKey);
-    safeCryptoLogger.info('LiveKitE2EE', 'Set call encryption key');
+    if (this.keyProvider instanceof IndexedE2EEKeyProvider) {
+      await this.keyProvider.setKeyAtIndex(callKey, resolvedSlot);
+    } else {
+      await this.keyProvider.setKey(callKey);
+    }
+    safeCryptoLogger.info('LiveKitE2EE', `Set call encryption key (slot ${resolvedSlot})`);
   }
 
   ratchetKey(participantIdentity?: string, keyIndex?: number): void {

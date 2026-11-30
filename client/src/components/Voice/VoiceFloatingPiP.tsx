@@ -13,10 +13,12 @@ import {
 } from 'lucide-react';
 import { ContextMenu } from '../ContextMenu';
 import { FullscreenVideoOverlay } from './FullscreenVideoOverlay';
+import { ParticipantVolumePopover } from './ParticipantVolumePopover';
 import { useVoiceStore } from '../../stores/voiceStore';
 import { useGuildStore } from '../../stores/guildStore';
 import { useAuthStore } from '../../stores/authStore';
 import { livekit } from '../../lib/livekit';
+import { renderI420StreamToCanvas, renderRawI420PreviewToCanvas } from '../../lib/rustMediaAdapter';
 import { formatAssetUrl } from '../../lib/api';
 import { User } from '../../types';
 
@@ -53,8 +55,17 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
   } = useVoiceStore();
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const localPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rustScreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fullscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [hasNativePreviewFrame, setHasNativePreviewFrame] = useState(false);
+  const [hasRustScreenFrame, setHasRustScreenFrame] = useState(false);
+  const [isAppFocused, setIsAppFocused] = useState(() =>
+    typeof document === 'undefined' ? true : document.hasFocus() && !document.hidden
+  );
 
   // Drag and Snap Corner state
   const [corner, setCorner] = useState<PiPCorner>(() => {
@@ -171,6 +182,21 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
   const hasScreenVideoTrack = !!screenPub?.track && !screenPub.isMuted;
   const isLocal = targetParticipant?.isLocal;
 
+  const nativePreview = streamParticipant?.isLocal ? livekit.getNativePreviewInfo() : null;
+  const rustScreenStream = streamParticipant
+    ? livekit.getRustVideoStreamInfo(streamParticipant.identity, 'screen_share')
+    : null;
+  const useLocalNativePreview = Boolean(nativePreview && streamParticipant?.isLocal && isWatchingStream);
+  const useRustScreenStream = Boolean(
+    rustScreenStream && streamParticipant && isWatchingStream && !useLocalNativePreview
+  );
+  const isLocalPreviewPaused = useLocalNativePreview && !isAppFocused;
+  const hasActiveVideo = useLocalNativePreview
+    ? hasNativePreviewFrame
+    : useRustScreenStream
+    ? hasRustScreenFrame
+    : hasScreenVideoTrack;
+
   const {
     targetUser,
     displayName,
@@ -195,6 +221,90 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
   const parentGuild =
     (voiceChannel && guilds.find((g) => g.id === voiceChannel.guild_id)) || activeGuild;
 
+  // Keep local screen preview active only while ZeroVC has OS window focus (instant abort on blur)
+  useEffect(() => {
+    if (!useLocalNativePreview) return;
+    const syncFocus = () => {
+      const focused = document.hasFocus() && !document.hidden;
+      if (!focused && previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+      setIsAppFocused(focused);
+    };
+    const forcePause = () => {
+      if (previewAbortRef.current) {
+        previewAbortRef.current.abort();
+        previewAbortRef.current = null;
+      }
+      setIsAppFocused(false);
+    };
+    syncFocus();
+    window.addEventListener('focus', syncFocus);
+    window.addEventListener('blur', forcePause);
+    document.addEventListener('visibilitychange', syncFocus);
+    return () => {
+      window.removeEventListener('focus', syncFocus);
+      window.removeEventListener('blur', forcePause);
+      document.removeEventListener('visibilitychange', syncFocus);
+    };
+  }, [useLocalNativePreview]);
+
+  // Local OBS-style raw I420 preview directly from native sidecar
+  useEffect(() => {
+    if (!useLocalNativePreview || !nativePreview || isLocalPreviewPaused) {
+      setHasNativePreviewFrame(false);
+      return;
+    }
+
+    const { port, token, width, height } = nativePreview;
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    void renderRawI420PreviewToCanvas(
+      `http://127.0.0.1:${port}/preview/${token}`,
+      width,
+      height,
+      () => fullscreenCanvasRef.current || localPreviewCanvasRef.current,
+      controller.signal,
+      () => setHasNativePreviewFrame(true)
+    );
+
+    return () => {
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      controller.abort();
+    };
+  }, [
+    useLocalNativePreview,
+    nativePreview?.port,
+    nativePreview?.token,
+    nativePreview?.width,
+    nativePreview?.height,
+    isLocalPreviewPaused,
+  ]);
+
+  // Rust Media Bridge I420 Screen Share stream
+  useEffect(() => {
+    if (!useRustScreenStream || !rustScreenStream?.url) {
+      setHasRustScreenFrame(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    void renderI420StreamToCanvas(
+      rustScreenStream.url,
+      () => fullscreenCanvasRef.current || rustScreenCanvasRef.current,
+      controller.signal,
+      () => setHasRustScreenFrame(true)
+    );
+
+    return () => {
+      controller.abort();
+    };
+  }, [useRustScreenStream, rustScreenStream?.url]);
+
   // Attach and subscribe video stream & stream audio ONLY when watching
   useEffect(() => {
     if (!isWatchingStream || !streamParticipant) {
@@ -205,21 +315,23 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
     }
 
     const el = videoRef.current;
-    if (hasScreenVideoTrack && screenPub?.track && el) {
-      try {
-        screenPub.track.attach(el);
-        el.play().catch(() => {});
-      } catch (err) {
-        console.warn('[VoiceFloatingPiP] Error attaching video track:', err);
+    if (!useLocalNativePreview && !useRustScreenStream) {
+      if (hasScreenVideoTrack && screenPub?.track && el) {
+        try {
+          screenPub.track.attach(el);
+          el.play().catch(() => {});
+        } catch (err) {
+          console.warn('[VoiceFloatingPiP] Error attaching video track:', err);
+        }
       }
-    }
 
-    if (screenPub instanceof RemoteTrackPublication) {
-      try {
-        if (!screenPub.isSubscribed) screenPub.setSubscribed(true);
-        screenPub.setEnabled(true);
-      } catch (err) {
-        console.warn('[VoiceFloatingPiP] Error enabling screenPub:', err);
+      if (screenPub instanceof RemoteTrackPublication) {
+        try {
+          if (!screenPub.isSubscribed) screenPub.setSubscribed(true);
+          screenPub.setEnabled(true);
+        } catch (err) {
+          console.warn('[VoiceFloatingPiP] Error enabling screenPub:', err);
+        }
       }
     }
 
@@ -234,7 +346,15 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
         } catch {}
       }
     };
-  }, [isWatchingStream, screenPub?.track, hasScreenVideoTrack, streamParticipant, screenPub]);
+  }, [
+    isWatchingStream,
+    screenPub?.track,
+    hasScreenVideoTrack,
+    streamParticipant,
+    screenPub,
+    useLocalNativePreview,
+    useRustScreenStream,
+  ]);
 
   // Drag Handlers
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
@@ -465,27 +585,49 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
             }}
             className="relative aspect-video bg-black overflow-hidden flex items-center justify-center select-none"
           >
-            <video
-              ref={(el) => {
-                videoRef.current = el;
-                if (el && screenPub?.track && !screenPub.isMuted) {
-                  try {
-                    screenPub.track.attach(el);
-                    el.play().catch(() => {});
-                  } catch {}
-                }
-              }}
-              autoPlay
-              playsInline
-              className={`w-full h-full object-contain bg-black pointer-events-none transition-opacity duration-200 ${
-                hasScreenVideoTrack ? 'opacity-100' : 'opacity-0 absolute inset-0'
-              }`}
-            />
+            {useLocalNativePreview ? (
+              <canvas
+                ref={localPreviewCanvasRef}
+                className={`w-full h-full object-contain bg-black pointer-events-none transition-opacity duration-200 ${
+                  hasActiveVideo ? 'opacity-100' : 'opacity-0 absolute inset-0'
+                }`}
+              />
+            ) : useRustScreenStream ? (
+              <canvas
+                ref={rustScreenCanvasRef}
+                className={`w-full h-full object-contain bg-black pointer-events-none transition-opacity duration-200 ${
+                  hasActiveVideo ? 'opacity-100' : 'opacity-0 absolute inset-0'
+                }`}
+              />
+            ) : (
+              <video
+                ref={(el) => {
+                  videoRef.current = el;
+                  if (el && screenPub?.track && !screenPub.isMuted) {
+                    try {
+                      screenPub.track.attach(el);
+                      el.play().catch(() => {});
+                    } catch {}
+                  }
+                }}
+                autoPlay
+                playsInline
+                className={`w-full h-full object-contain bg-black pointer-events-none transition-opacity duration-200 ${
+                  hasScreenVideoTrack ? 'opacity-100' : 'opacity-0 absolute inset-0'
+                }`}
+              />
+            )}
 
-            {!hasScreenVideoTrack && (
+            {!hasActiveVideo && (
               <div className="flex flex-col items-center justify-center gap-2 p-3 text-center pointer-events-none">
-                <div className="w-6 h-6 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />
-                <span className="text-[11px] font-medium text-gray-300">Carregando...</span>
+                {isLocalPreviewPaused ? (
+                  <span className="text-[11px] font-medium text-gray-400">Preview pausado em segundo plano</span>
+                ) : (
+                  <>
+                    <div className="w-6 h-6 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />
+                    <span className="text-[11px] font-medium text-gray-300">Carregando...</span>
+                  </>
+                )}
               </div>
             )}
 
@@ -502,8 +644,20 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
               </button>
             </div>
 
-            {/* Top Right Controls: Fullscreen and Stop Watching */}
+            {/* Top Right Controls: Volume, Fullscreen and Stop Watching */}
             <div className="absolute top-2.5 right-2.5 flex items-center gap-1 z-30">
+              {!isLocal && streamParticipant && (
+                <div
+                  data-no-drag="true"
+                  className="rounded-lg bg-black/60 backdrop-blur-md flex items-center"
+                >
+                  <ParticipantVolumePopover
+                    userId={streamParticipant.identity}
+                    showStreamSlider
+                    size="sm"
+                  />
+                </div>
+              )}
               <button
                 type="button"
                 onClick={(e) => {
@@ -682,7 +836,9 @@ export const VoiceFloatingPiP: React.FC<VoiceFloatingPiPProps> = ({
             unwatchParticipant(streamParticipant.identity);
           }
         }}
-        showStreamVolumeSlider={hasScreenVideoTrack}
+        showStreamVolumeSlider={isWatchingStream && !isLocal}
+        useCanvas={useLocalNativePreview || useRustScreenStream}
+        canvasRef={fullscreenCanvasRef}
         videoTrack={screenPub?.track}
         videoMuted={false}
         onContextMenu={handleContextMenu}

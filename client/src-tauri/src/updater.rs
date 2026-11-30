@@ -155,31 +155,49 @@ fn verify_minisign_file(pkg_path: &Path, sig_path: &Path, pubkey_b64: &str) -> R
 
 #[cfg(target_os = "linux")]
 async fn download_file_to(url: &str, dest_path: &Path) -> Result<(), String> {
+    use futures_util::StreamExt;
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
 
-    let dest_str = dest_path.to_string_lossy().to_string();
-    let status = if command_exists("curl") {
-        tokio::process::Command::new("curl")
-            .args(["-fSL", "--retry", "2", "-o", &dest_str, url])
-            .status()
-            .await
-            .map_err(|e| format!("Falha ao executar curl: {e}"))?
-    } else if command_exists("wget") {
-        tokio::process::Command::new("wget")
-            .args(["-q", "-O", &dest_str, url])
-            .status()
-            .await
-            .map_err(|e| format!("Falha ao executar wget: {e}"))?
-    } else {
-        return Err("linux-package-manual-update".to_string());
-    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|e| format!("Falha ao inicializar cliente HTTP: {e}"))?;
 
-    if !status.success() {
-        return Err(format!("Falha ao baixar {url}"));
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match client.get(url).send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let mut file = tokio::fs::File::create(dest_path)
+                    .await
+                    .map_err(|e| format!("Falha ao criar arquivo de destino: {e}"))?;
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let data = chunk.map_err(|e| format!("Erro durante download de {url}: {e}"))?;
+                    file.write_all(&data)
+                        .await
+                        .map_err(|e| format!("Falha ao gravar arquivo baixado: {e}"))?;
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| format!("Falha ao finalizar arquivo baixado: {e}"))?;
+                std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
+                return Ok(());
+            }
+            Ok(resp) => {
+                last_err = format!("HTTP {} ao baixar {url}", resp.status());
+            }
+            Err(e) => {
+                last_err = format!("Falha de rede ao baixar {url}: {e}");
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(500 * (attempt as u64 + 1))).await;
+        }
     }
-    std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
-    Ok(())
+
+    Err(last_err)
 }
 
 #[cfg(target_os = "linux")]
@@ -191,7 +209,7 @@ async fn download_and_install_linux_package(app: &AppHandle, version: &str) -> R
         return Err("linux-package-manual-update".to_string());
     };
 
-    if !command_exists("pkexec") || (!command_exists("curl") && !command_exists("wget")) {
+    if !command_exists("pkexec") {
         let _ = open_url_with_os(&format!("{REMOTE_SERVER_URL}/download"));
         return Err("linux-package-manual-update".to_string());
     }

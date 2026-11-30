@@ -504,8 +504,11 @@ class RustMediaAdapter {
     return tauriInvoke<BridgeDeviceInfo[]>('media_list_devices', {});
   }
 
-  async setE2eeKey(keyBase64: string): Promise<void> {
-    await tauriInvoke<void>('media_set_e2ee_key', { keyBase64 });
+  async setE2eeKey(keyBase64: string, keyIndex?: number | null): Promise<void> {
+    await tauriInvoke<void>('media_set_e2ee_key', {
+      keyBase64,
+      keyIndex: keyIndex ?? null,
+    });
   }
 
   async ratchetE2eeKey(identity?: string | null, keyIndex?: number | null): Promise<void> {
@@ -937,5 +940,64 @@ export async function renderI420StreamToCanvas(
     if (!signal.aborted) {
       await sleepAbortable(250, signal);
     }
+  }
+}
+
+/**
+ * Consume raw fixed-dimension I420 frames (no per-frame header) from the local
+ * native screenshare PreviewHub and render them onto a canvas.
+ */
+export async function renderRawI420PreviewToCanvas(
+  url: string,
+  width: number,
+  height: number,
+  canvasGetter: () => HTMLCanvasElement | null,
+  signal: AbortSignal,
+  onFirstFrame?: () => void
+): Promise<void> {
+  const frameSize = (width * height * 3) >>> 1;
+  if (frameSize <= 0) return;
+  const frameBuf = new Uint8Array(frameSize);
+  let firstFrameNotified = false;
+
+  try {
+    const res = await fetch(url, { signal, cache: 'no-store' });
+    if (!res.ok || !res.body) return;
+
+    const reader = res.body.getReader();
+    let offset = 0;
+
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+
+        let srcOff = 0;
+        while (srcOff < value.length) {
+          const copyLen = Math.min(frameSize - offset, value.length - srcOff);
+          frameBuf.set(value.subarray(srcOff, srcOff + copyLen), offset);
+          offset += copyLen;
+          srcOff += copyLen;
+
+          if (offset === frameSize) {
+            offset = 0;
+            const canvas = canvasGetter();
+            if (canvas) {
+              const drawn = drawI420Frame(canvas, frameBuf, width, height);
+              if (drawn && !firstFrameNotified) {
+                firstFrameNotified = true;
+                onFirstFrame?.();
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {}
+    }
+  } catch {
+    // Aborted on pause/stop/unmount
   }
 }

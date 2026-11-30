@@ -1,5 +1,5 @@
-use crate::preview::PreviewHub;
-use crate::Args;
+use crate::media_video_hub::VideoFrameHub;
+use crate::screenshare::bgra_scale_to_i420;
 use livekit::webrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,9 +69,8 @@ impl GraphicsCaptureApiHandler for WgcHandler {
         let mut buf = frame.buffer()?;
         let bgra = buf.as_nopadding_buffer()?.to_vec();
 
-        // Non-blocking handoff: if conversion worker is busy, drop this frame instead of stalling WGC
+        // Non-blocking handoff: drop frame if conversion worker is busy instead of stalling WGC
         let _ = self.flags.frame_tx.try_send(RawFrameMsg { bgra, src_w, src_h });
-
         Ok(())
     }
 
@@ -82,17 +81,21 @@ impl GraphicsCaptureApiHandler for WgcHandler {
 }
 
 pub async fn run_video_capture(
-    args: Args,
+    source_id: String,
+    width: u32,
+    height: u32,
+    fps: u32,
     source: NativeVideoSource,
-    preview: PreviewHub,
+    video_hub: Arc<VideoFrameHub>,
+    preview_key: String,
     stop: Arc<AtomicBool>,
     ready: tokio::sync::oneshot::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<RawFrameMsg>(1);
-        let target_w = args.width as usize;
-        let target_h = args.height as usize;
-        let w_stop = stop.clone();
+        let target_w = width as usize;
+        let target_h = height as usize;
+        let w_stop = Arc::clone(&stop);
 
         let worker = std::thread::spawn(move || {
             let start_ts = Instant::now();
@@ -118,7 +121,7 @@ pub async fn run_video_capture(
                     &sx_map,
                 );
 
-                if preview.should_publish() {
+                if video_hub.has_viewers(&preview_key) {
                     let (y_plane, u_plane, v_plane) = i420.data();
                     let y_size = target_w * target_h;
                     let uv_size = (target_w / 2) * (target_h / 2);
@@ -126,7 +129,7 @@ pub async fn run_video_capture(
                     raw.extend_from_slice(&y_plane[..y_size]);
                     raw.extend_from_slice(&u_plane[..uv_size]);
                     raw.extend_from_slice(&v_plane[..uv_size]);
-                    preview.publish_vec(raw);
+                    video_hub.publish_i420_with_max_fps(&preview_key, width, height, raw, 30);
                 }
 
                 source.capture_frame(&VideoFrame {
@@ -140,19 +143,19 @@ pub async fn run_video_capture(
 
         let flags = CaptureFlags {
             frame_tx,
-            stop: stop.clone(),
+            stop: Arc::clone(&stop),
             // Allow 1.5ms DWM jitter tolerance so 60Hz WGC callbacks don't drop to 30fps
-            frame_interval: Duration::from_micros(1_000_000 / args.fps.max(1) as u64)
+            frame_interval: Duration::from_micros(1_000_000 / fps.max(1) as u64)
                 .saturating_sub(Duration::from_micros(1500)),
             ready: Some(ready),
         };
 
-        let res = if args.source_id.starts_with("window:") {
-            let parts: Vec<&str> = args.source_id.split(':').collect();
+        let res = if source_id.starts_with("window:") {
+            let parts: Vec<&str> = source_id.split(':').collect();
             let hwnd_val: isize = parts
                 .get(1)
                 .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("Invalid window HWND in source_id: {}", args.source_id))?;
+                .ok_or_else(|| format!("Invalid window HWND in source_id: {source_id}"))?;
             let window = Window::from_raw_hwnd(hwnd_val as *mut std::ffi::c_void);
             let settings = Settings::new(
                 window,
@@ -164,10 +167,10 @@ pub async fn run_video_capture(
                 ColorFormat::Bgra8,
                 flags,
             );
-            WgcHandler::start(settings).map_err(|e| format!("WGC window capture error: {}", e))
+            WgcHandler::start(settings).map_err(|e| format!("WGC window capture error: {e}"))
         } else {
             let monitor = Monitor::primary()
-                .map_err(|e| format!("Failed to get primary monitor: {}", e))?;
+                .map_err(|e| format!("Failed to get primary monitor: {e}"))?;
             let settings = Settings::new(
                 monitor,
                 CursorCaptureSettings::Default,
@@ -178,7 +181,7 @@ pub async fn run_video_capture(
                 ColorFormat::Bgra8,
                 flags,
             );
-            WgcHandler::start(settings).map_err(|e| format!("WGC monitor capture error: {}", e))
+            WgcHandler::start(settings).map_err(|e| format!("WGC monitor capture error: {e}"))
         };
 
         stop.store(true, Ordering::Relaxed);
@@ -186,51 +189,5 @@ pub async fn run_video_capture(
         res
     })
     .await
-    .map_err(|e| format!("WGC task panicked: {}", e))?
-}
-
-/// Fast nearest-neighbor BGRA -> I420 (BT.709 limited range) conversion into `dst`.
-fn bgra_scale_to_i420(
-    src: &[u8],
-    src_w: usize,
-    src_h: usize,
-    dst: &mut I420Buffer,
-    dst_w: usize,
-    dst_h: usize,
-    sx_map: &[usize],
-) {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || sx_map.len() < dst_w {
-        return;
-    }
-    let (y_plane, u_plane, v_plane) = dst.data_mut();
-    let uv_w = dst_w / 2;
-
-    for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
-        let row_src = sy * src_w * 4;
-        let row_y = dy * dst_w;
-        let write_uv = (dy & 1) == 0;
-        let row_uv = (dy / 2) * uv_w;
-
-        for (dx, &sx) in sx_map.iter().enumerate().take(dst_w) {
-            let idx = row_src + sx * 4;
-            if idx + 2 >= src.len() {
-                continue;
-            }
-            let b = src[idx] as i32;
-            let g = src[idx + 1] as i32;
-            let r = src[idx + 2] as i32;
-
-            let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            y_plane[row_y + dx] = y.clamp(0, 255) as u8;
-
-            if write_uv && (dx & 1) == 0 {
-                let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = row_uv + (dx / 2);
-                u_plane[uv_idx] = u.clamp(0, 255) as u8;
-                v_plane[uv_idx] = v.clamp(0, 255) as u8;
-            }
-        }
-    }
+    .map_err(|e| format!("WGC task panicked: {e}"))?
 }

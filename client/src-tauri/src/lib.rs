@@ -7,6 +7,14 @@ pub mod media_audio_in;
 pub mod media_audio_out;
 pub mod media_bridge;
 pub mod media_camera;
+#[cfg(target_os = "linux")]
+pub mod media_screen_audio_linux;
+#[cfg(target_os = "windows")]
+pub mod media_screen_audio_win;
+#[cfg(target_os = "linux")]
+pub mod media_screen_video_linux;
+#[cfg(target_os = "windows")]
+pub mod media_screen_video_win;
 pub mod media_video_hub;
 pub mod oauth;
 pub mod platform;
@@ -21,7 +29,6 @@ use commands::{extract_valid_deep_link_path, open_url_with_os, SplashColors};
 use config::{is_allowed_origin, REMOTE_SERVER_URL};
 pub use platform::set_webview_memory_low;
 use process_monitor::ProcessMonitorState;
-use screenshare::ScreenShareState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -55,7 +62,6 @@ impl Default for DesktopSettings {
 
 pub struct AppState {
     pub auth_vault: AuthVault,
-    pub screenshare_state: Arc<Mutex<ScreenShareState>>,
     pub media_bridge: Arc<media_bridge::MediaBridge>,
     pub process_monitor: Arc<ProcessMonitorState>,
     pub tray_state: Arc<TrayState>,
@@ -216,14 +222,10 @@ pub fn run() {
         })
         .build();
 
-    let screenshare_state = Arc::new(Mutex::new(ScreenShareState::default()));
-    let media_bridge = Arc::new(media_bridge::MediaBridge::new(Arc::clone(
-        &screenshare_state,
-    )));
+    let media_bridge = Arc::new(media_bridge::MediaBridge::new());
 
     let app_state = AppState {
         auth_vault: AuthVault::new(),
-        screenshare_state,
         media_bridge,
         process_monitor: Arc::new(ProcessMonitorState::default()),
         tray_state: Arc::new(TrayState::default()),
@@ -411,10 +413,6 @@ pub fn run() {
                 if let Some(state) = app_handle.try_state::<AppState>() {
                     state.is_quitting.store(true, Ordering::SeqCst);
                     tauri::async_runtime::block_on(async {
-                        {
-                            let mut ss = state.screenshare_state.lock().await;
-                            ss.stop_immediate().await;
-                        }
                         state.media_bridge.disconnect().await;
                     });
                 }

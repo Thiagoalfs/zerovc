@@ -1,0 +1,379 @@
+use crate::media_video_hub::VideoFrameHub;
+use crate::screenshare::bgra_scale_to_i420;
+use livekit::webrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use pipewire as pw;
+use pw::spa::param::video::VideoInfoRaw;
+use pw::spa::pod::Pod;
+use pw::spa::utils::Direction;
+use std::cell::RefCell;
+use std::os::fd::OwnedFd;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub async fn run_video_capture(
+    width: u32,
+    height: u32,
+    fps: u32,
+    source: NativeVideoSource,
+    video_hub: Arc<VideoFrameHub>,
+    preview_key: String,
+    stop: Arc<AtomicBool>,
+    ready: tokio::sync::oneshot::Sender<Result<(), String>>,
+) -> Result<(), String> {
+    let is_wayland = std::env::var("WAYLAND_DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+
+    let mut ready_opt = Some(ready);
+
+    if is_wayland {
+        match run_wayland_pipewire_capture(
+            width,
+            height,
+            fps,
+            source.clone(),
+            Arc::clone(&video_hub),
+            preview_key.clone(),
+            Arc::clone(&stop),
+            &mut ready_opt,
+        )
+        .await
+        {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if err.contains("cancelled")
+                    || err.contains("Cancelled")
+                    || std::env::var("DISPLAY").is_err()
+                {
+                    if let Some(tx) = ready_opt.take() {
+                        let _ = tx.send(Err(err.clone()));
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    let res = run_x11_shm_capture(
+        width,
+        height,
+        fps,
+        source,
+        video_hub,
+        preview_key,
+        stop,
+        &mut ready_opt,
+    )
+    .await;
+    if let Err(ref err) = res {
+        if let Some(tx) = ready_opt.take() {
+            let _ = tx.send(Err(err.clone()));
+        }
+    }
+    res
+}
+
+async fn run_wayland_pipewire_capture(
+    width: u32,
+    height: u32,
+    fps: u32,
+    source: NativeVideoSource,
+    video_hub: Arc<VideoFrameHub>,
+    preview_key: String,
+    stop: Arc<AtomicBool>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+    use ashpd::desktop::PersistMode;
+
+    let proxy = Screencast::new()
+        .await
+        .map_err(|e| format!("XDG ScreenCast portal unavailable: {e}"))?;
+    let session = proxy
+        .create_session()
+        .await
+        .map_err(|e| format!("Failed to create portal session: {e}"))?;
+
+    proxy
+        .select_sources(
+            &session,
+            CursorMode::Embedded,
+            SourceType::Monitor | SourceType::Window,
+            false,
+            None,
+            PersistMode::Application,
+        )
+        .await
+        .map_err(|e| format!("Failed to select portal sources: {e}"))?;
+
+    let response = proxy
+        .start(&session, &ashpd::WindowIdentifier::default())
+        .await
+        .map_err(|e| format!("Portal start failed: {e}"))?
+        .response()
+        .map_err(|e| format!("Portal cancelled or rejected: {e}"))?;
+
+    let stream = response
+        .streams()
+        .first()
+        .ok_or_else(|| "Portal returned no PipeWire video streams".to_string())?;
+    let node_id = stream.pipe_wire_node_id();
+    let pw_fd: OwnedFd = proxy
+        .open_pipe_wire_remote(&session)
+        .await
+        .map_err(|e| format!("Failed to open PipeWire remote fd: {e}"))?;
+
+    if let Some(tx) = ready.take() {
+        let _ = tx.send(Ok(()));
+    }
+
+    let res = tokio::task::spawn_blocking(move || {
+        run_pipewire_video_loop(pw_fd, node_id, width, height, fps, source, video_hub, preview_key, stop)
+    })
+    .await
+    .map_err(|e| format!("PipeWire video thread panicked: {e}"))?;
+
+    let _ = session.close().await;
+    res
+}
+
+fn run_pipewire_video_loop(
+    pw_fd: OwnedFd,
+    node_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    source: NativeVideoSource,
+    video_hub: Arc<VideoFrameHub>,
+    preview_key: String,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    pw::init();
+
+    let mainloop = pw::main_loop::MainLoop::new(None)
+        .map_err(|e| format!("PipeWire MainLoop failed: {e}"))?;
+    let context = pw::context::Context::new(&mainloop)
+        .map_err(|e| format!("PipeWire Context failed: {e}"))?;
+    let core = context
+        .connect_fd(pw_fd, None)
+        .map_err(|e| format!("PipeWire connect_fd failed: {e}"))?;
+
+    let props = pw::properties::properties! {
+        *pw::keys::MEDIA_TYPE => "Video",
+        *pw::keys::MEDIA_CATEGORY => "Capture",
+        *pw::keys::MEDIA_ROLE => "Screen",
+    };
+    let stream = pw::stream::Stream::new(&core, "zerovc-screen-video", props)
+        .map_err(|e| format!("PipeWire video Stream::new failed: {e}"))?;
+
+    let target_w = width as usize;
+    let target_h = height as usize;
+    let frame_interval = Duration::from_micros(1_000_000 / fps.max(1) as u64);
+    let negotiated_size = Rc::new(RefCell::new((width as usize, height as usize)));
+    let negotiated_cb = Rc::clone(&negotiated_size);
+    let start_ts = Instant::now();
+    let last_frame = Rc::new(RefCell::new(Instant::now() - Duration::from_secs(1)));
+    let sx_cache = Rc::new(RefCell::new((0usize, Vec::<usize>::new())));
+
+    let _listener = stream
+        .add_local_listener_with_user_data(())
+        .param_changed(move |_, _, id, param| {
+            if id != pw::spa::param::ParamType::Format.as_raw() {
+                return;
+            }
+            if let Some(pod) = param {
+                let mut info = VideoInfoRaw::new();
+                if info.parse(pod).is_ok() {
+                    let size = info.size();
+                    if size.width > 0 && size.height > 0 {
+                        *negotiated_cb.borrow_mut() = (size.width as usize, size.height as usize);
+                    }
+                }
+            }
+        })
+        .process(move |stream, _| {
+            let Some(mut buffer) = stream.dequeue_buffer() else {
+                return;
+            };
+            let now = Instant::now();
+            if now.duration_since(*last_frame.borrow()) < frame_interval {
+                return;
+            }
+            *last_frame.borrow_mut() = now;
+
+            let datas = buffer.datas_mut();
+            if datas.is_empty() {
+                return;
+            }
+            let (src_w, src_h) = *negotiated_size.borrow();
+            let Some(slice) = datas[0].data() else {
+                return;
+            };
+            if src_w == 0 || src_h == 0 || slice.len() < src_w * src_h * 4 {
+                return;
+            }
+
+            let mut cache = sx_cache.borrow_mut();
+            if cache.0 != src_w {
+                cache.0 = src_w;
+                cache.1 = (0..target_w).map(|dx| (dx * src_w) / target_w).collect();
+            }
+
+            let mut i420 = I420Buffer::new(width, height);
+            bgra_scale_to_i420(slice, src_w, src_h, &mut i420, target_w, target_h, &cache.1);
+            publish_and_capture(&source, &video_hub, &preview_key, width, height, i420, start_ts);
+        })
+        .register()
+        .map_err(|e| format!("PipeWire video listener failed: {e}"))?;
+
+    // shortcut: request BGRx/BGRA raw frames from portal; add DMA-BUF GPU import later if 4K60 CPU copy becomes hot.
+    let mut pod_buf = Vec::new();
+    let obj = pw::spa::pod::object!(
+        pw::spa::utils::SpaTypes::ObjectParamFormat,
+        pw::spa::param::ParamType::EnumFormat,
+        pw::spa::param::format::FormatProperties::MediaType => pw::spa::param::format::MediaType::Video,
+        pw::spa::param::format::FormatProperties::MediaSubtype => pw::spa::param::format::MediaSubtype::Raw,
+        pw::spa::param::format::FormatProperties::VideoFormat => pw::spa::pod::Value::Choice(
+            pw::spa::pod::ChoiceValue::Id(pw::spa::utils::Choice(
+                pw::spa::utils::ChoiceFlags::empty(),
+                pw::spa::utils::ChoiceEnum::Enum {
+                    default: pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRx.as_raw()),
+                    alternatives: vec![
+                        pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRx.as_raw()),
+                        pw::spa::utils::Id(pw::spa::param::video::VideoFormat::BGRA.as_raw()),
+                    ],
+                },
+            ))
+        ),
+    );
+    let _ = pw::spa::pod::serialize::PodSerializer::serialize(
+        std::io::Cursor::new(&mut pod_buf),
+        &pw::spa::pod::Value::Object(obj),
+    )
+    .map_err(|e| format!("Failed to serialize PipeWire video format pod: {e}"))?;
+    let mut params = [Pod::from_bytes(&pod_buf).ok_or("Invalid PipeWire video pod")?];
+
+    stream
+        .connect(
+            Direction::Input,
+            Some(node_id),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )
+        .map_err(|e| format!("PipeWire video stream connect failed: {e}"))?;
+
+    let stop_timer = Arc::clone(&stop);
+    let ml_quit = mainloop.downgrade();
+    let _timer = mainloop.loop_().add_timer(move |_| {
+        if stop_timer.load(Ordering::Relaxed) {
+            if let Some(ml) = ml_quit.upgrade() {
+                ml.quit();
+            }
+        }
+    });
+    let _ = _timer.update_timer(
+        Some(Duration::from_millis(50)),
+        Some(Duration::from_millis(50)),
+    );
+
+    mainloop.run();
+    Ok(())
+}
+
+async fn run_x11_shm_capture(
+    width: u32,
+    height: u32,
+    fps: u32,
+    source: NativeVideoSource,
+    video_hub: Arc<VideoFrameHub>,
+    preview_key: String,
+    stop: Arc<AtomicBool>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+    let (conn, screen_num) = x11rb::connect(None)
+        .map_err(|e| format!("Failed to connect to X11 display: {e}"))?;
+    let screen = &conn.setup().roots[screen_num];
+    let root = screen.root;
+    let src_w = screen.width_in_pixels as usize;
+    let src_h = screen.height_in_pixels as usize;
+    if src_w == 0 || src_h == 0 {
+        return Err("X11 screen reported zero dimensions".to_string());
+    }
+
+    if let Some(tx) = ready.take() {
+        let _ = tx.send(Ok(()));
+    }
+
+    // shortcut: uses X11 GetImage (ZPixmap) which works everywhere without SysV SHM cleanup; upgrade to MIT-SHM if high-res X11 CPU usage matters.
+    tokio::task::spawn_blocking(move || {
+        let target_w = width as usize;
+        let target_h = height as usize;
+        let sx_map: Vec<usize> = (0..target_w).map(|dx| (dx * src_w) / target_w).collect();
+        let frame_interval = Duration::from_micros(1_000_000 / fps.max(1) as u64);
+        let start_ts = Instant::now();
+
+        while !stop.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            match conn
+                .get_image(
+                    ImageFormat::Z_PIXMAP,
+                    root,
+                    0,
+                    0,
+                    src_w as u16,
+                    src_h as u16,
+                    !0,
+                )
+                .and_then(|c| c.reply())
+            {
+                Ok(img) if img.data.len() >= src_w * src_h * 4 => {
+                    let mut i420 = I420Buffer::new(width, height);
+                    bgra_scale_to_i420(&img.data, src_w, src_h, &mut i420, target_w, target_h, &sx_map);
+                    publish_and_capture(&source, &video_hub, &preview_key, width, height, i420, start_ts);
+                }
+                Ok(_) => {}
+                Err(err) => return Err(format!("X11 get_image failed: {err}")),
+            }
+            if let Some(rem) = frame_interval.checked_sub(tick.elapsed()) {
+                std::thread::sleep(rem);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("X11 capture task panicked: {e}"))?
+}
+
+fn publish_and_capture(
+    source: &NativeVideoSource,
+    video_hub: &VideoFrameHub,
+    preview_key: &str,
+    width: u32,
+    height: u32,
+    i420: I420Buffer,
+    start_ts: Instant,
+) {
+    if video_hub.has_viewers(preview_key) {
+        let (y_plane, u_plane, v_plane) = i420.data();
+        let y_size = (width * height) as usize;
+        let uv_size = ((width / 2) * (height / 2)) as usize;
+        let mut raw = Vec::with_capacity(y_size + uv_size * 2);
+        raw.extend_from_slice(&y_plane[..y_size]);
+        raw.extend_from_slice(&u_plane[..uv_size]);
+        raw.extend_from_slice(&v_plane[..uv_size]);
+        video_hub.publish_i420_with_max_fps(preview_key, width, height, raw, 30);
+    }
+
+    source.capture_frame(&VideoFrame {
+        rotation: VideoRotation::VideoRotation0,
+        timestamp_us: start_ts.elapsed().as_micros() as i64,
+        buffer: i420,
+        frame_metadata: None,
+    });
+}

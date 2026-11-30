@@ -2,7 +2,6 @@
 resolver = "2"
 members = [
   "src-tauri",
-  "native/native-screenshare",
 ]
 
 [profile.release]

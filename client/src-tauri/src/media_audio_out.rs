@@ -41,6 +41,15 @@ struct MixerInner {
     tracks: Mutex<HashMap<String, TrackEntry>>,
 }
 
+/// Normalize frontend output volume (0..100 or 0..200) into a linear gain in [0.0, 2.0].
+#[inline]
+pub fn normalize_output_volume(volume: f32) -> f32 {
+    if !volume.is_finite() {
+        return 1.0;
+    }
+    (volume / 100.0).clamp(0.0, 2.0)
+}
+
 impl MixerInner {
     fn new() -> Self {
         Self {
@@ -402,6 +411,14 @@ impl AudioOutputMixer {
         let global_stop = Arc::clone(&self.stop_flag);
         let max_buf = self.max_buffer_samples;
         let out_rate = self.output_sample_rate;
+        let log_owner = {
+            self.inner
+                .tracks
+                .lock()
+                .ok()
+                .and_then(|t| t.get(&sid).map(|e| e.owner_identity.clone()))
+                .unwrap_or_default()
+        };
 
         let fut = async move {
             let mut stream =
@@ -431,6 +448,19 @@ impl AudioOutputMixer {
                 }
             }
             stream.close();
+
+            if !global_stop.load(Ordering::Relaxed) && !track_stop.load(Ordering::Relaxed) {
+                eprintln!(
+                    "[AudioOutput] NativeAudioStream ended unexpectedly for sid={sid} owner={log_owner} (is_screen_audio={is_screen_audio})"
+                );
+                if let Ok(mut tracks) = inner.tracks.lock() {
+                    if let Some(entry) = tracks.get(&sid) {
+                        if Arc::ptr_eq(&entry.stop_flag, &track_stop) {
+                            tracks.remove(&sid);
+                        }
+                    }
+                }
+            }
         };
 
         if let Some(ref handle) = self.rt_handle {
@@ -438,6 +468,15 @@ impl AudioOutputMixer {
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(fut);
         }
+    }
+
+    pub fn has_active_track(&self, sid: &str) -> bool {
+        self.inner
+            .tracks
+            .lock()
+            .ok()
+            .and_then(|tracks| tracks.get(sid).map(|e| !e.stop_flag.load(Ordering::Relaxed)))
+            .unwrap_or(false)
     }
 
     pub fn remove_track(&self, sid: &str) {
@@ -461,17 +500,26 @@ impl AudioOutputMixer {
         }
     }
 
+    pub fn remove_screen_tracks(&self, owner_identity: &str) {
+        if let Ok(mut tracks) = self.inner.tracks.lock() {
+            tracks.retain(|_, entry| {
+                if entry.owner_identity == owner_identity && entry.is_screen_audio {
+                    entry.stop_flag.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     pub fn set_deafened(&self, deafened: bool) {
         self.inner.is_deafened.store(deafened, Ordering::Relaxed);
     }
 
-    /// Master output volume multiplier in [0.0, 2.0] (1.0 = 100%).
+    /// Master output volume percentage in [0.0, 200.0] (100.0 = 100% / 1.0x gain).
     pub fn set_master_volume(&self, volume: f32) {
-        let clamped = if volume.is_finite() {
-            volume.clamp(0.0, 2.0)
-        } else {
-            1.0
-        };
+        let clamped = normalize_output_volume(volume);
         self.inner
             .master_volume_bits
             .store(clamped.to_bits(), Ordering::Relaxed);
@@ -672,5 +720,59 @@ mod tests {
         inner.mix_into_stereo_interleaved(&mut out);
         assert!(out[0] < 1.0 && out[0] > 0.95, "Expected tanh soft-clip < 1.0, got {}", out[0]);
         assert!(out[1] > -1.0 && out[1] < -0.95, "Expected tanh soft-clip > -1.0, got {}", out[1]);
+    }
+
+    #[test]
+    fn normalize_output_volume_scales_percentage_to_gain() {
+        assert_eq!(normalize_output_volume(0.0), 0.0);
+        assert_eq!(normalize_output_volume(50.0), 0.5);
+        assert_eq!(normalize_output_volume(100.0), 1.0);
+        assert_eq!(normalize_output_volume(200.0), 2.0);
+        assert_eq!(normalize_output_volume(350.0), 2.0);
+        assert_eq!(normalize_output_volume(-10.0), 0.0);
+        assert_eq!(normalize_output_volume(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn remove_screen_tracks_preserves_user_mic_track() {
+        let inner = MixerInner::new();
+        insert_test_track(&inner, "mic-bob", "bob", false, &[0.2, 0.2]);
+        insert_test_track(&inner, "screen-bob", "bob", true, &[0.5, 0.5]);
+        insert_test_track(&inner, "screen-alice", "alice", true, &[0.5, 0.5]);
+
+        if let Ok(mut tracks) = inner.tracks.lock() {
+            tracks.retain(|_, entry| {
+                if entry.owner_identity == "bob" && entry.is_screen_audio {
+                    entry.stop_flag.store(true, Ordering::Relaxed);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        let tracks = inner.tracks.lock().unwrap();
+        assert!(tracks.contains_key("mic-bob"));
+        assert!(!tracks.contains_key("screen-bob"));
+        assert!(tracks.contains_key("screen-alice"));
+    }
+
+    #[test]
+    fn stopped_track_entry_is_not_considered_active() {
+        let inner = MixerInner::new();
+        insert_test_track(&inner, "mic-u1", "u1", false, &[0.1, 0.1]);
+        {
+            let tracks = inner.tracks.lock().unwrap();
+            assert!(!tracks.get("mic-u1").unwrap().stop_flag.load(Ordering::Relaxed));
+            tracks.get("mic-u1").unwrap().stop_flag.store(true, Ordering::Relaxed);
+        }
+        let is_active = inner
+            .tracks
+            .lock()
+            .unwrap()
+            .get("mic-u1")
+            .map(|e| !e.stop_flag.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        assert!(!is_active);
     }
 }

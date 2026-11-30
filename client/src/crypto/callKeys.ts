@@ -525,15 +525,18 @@ export class CallKeyManager {
   private async applyKeyToProvider(key: Uint8Array): Promise<void> {
     try {
       const rawBuffer = key.buffer.slice(key.byteOffset, key.byteOffset + key.byteLength) as ArrayBuffer;
+      const keySlot = ((this.keyIndex % 16) + 16) % 16;
       if (this.customSetKey) {
         await this.customSetKey(rawBuffer);
         return;
       }
 
-      const provider = livekitE2EEManager.getKeyProvider();
-      if (provider) {
-        await provider.setKey(rawBuffer);
-        safeCryptoLogger.info('CallKeyManager', 'Synchronized key with ExternalE2EEKeyProvider');
+      if (livekitE2EEManager.getKeyProvider()) {
+        await livekitE2EEManager.setCallKey(rawBuffer, keySlot);
+        safeCryptoLogger.info(
+          'CallKeyManager',
+          `Synchronized key with ExternalE2EEKeyProvider (slot ${keySlot})`
+        );
       }
     } catch (err) {
       safeCryptoLogger.warn('CallKeyManager', 'Failed to set key on LiveKit key provider:', err);

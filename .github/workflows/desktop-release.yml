@@ -44,20 +44,6 @@ jobs:
           workspaces: client
           cache-on-failure: true
 
-      - name: Build Native Rust ScreenShare Sidecar (Windows)
-        working-directory: client
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          cargo build --release -p zerovc-screenshare
-          New-Item -ItemType Directory -Force -Path native\bin | Out-Null
-          Copy-Item -Force target\release\zerovc-screenshare.exe native\bin\zerovc-screenshare.exe
-
-      - name: Build Native Audio Capture Sidecar (Windows)
-        run: |
-          New-Item -ItemType Directory -Force -Path client\native\bin | Out-Null
-          cl.exe /nologo /EHsc /O2 /std:c++17 /Fe:client\native\bin\zerovc-audio-capture.exe client\native\process_audio_capture.cpp /link ole32.lib mmdevapi.lib runtimeobject.lib user32.lib uuid.lib
-
       - name: Build Frontend
         working-directory: client
         run: npm run build
@@ -128,7 +114,9 @@ jobs:
             libglib2.0-dev \
             libva-dev \
             libasound2-dev \
-            libv4l-dev
+            libv4l-dev \
+            libpipewire-0.3-dev \
+            libclang-dev
           wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 21
 
       - name: Setup Rust toolchain
@@ -139,18 +127,6 @@ jobs:
         with:
           workspaces: client
           cache-on-failure: true
-
-      - name: Build Native Rust ScreenShare Sidecar (Linux)
-        working-directory: client
-        env:
-          CC: clang-21
-          CXX: clang++-21
-          CARGO_INCREMENTAL: "0"
-        run: |
-          cargo build --release -p zerovc-screenshare
-          mkdir -p native/bin
-          cp -f target/release/zerovc-screenshare native/bin/zerovc-screenshare
-          chmod +x native/bin/zerovc-screenshare
 
       - name: Build Frontend
         working-directory: client

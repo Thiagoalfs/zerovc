@@ -578,6 +578,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       const shouldMute = shouldDeafen || isPTT || get().isMuted;
 
       try {
+        const tJoinStart = performance.now();
         // Parallelize token fetch with cleanup of previous connection to eliminate sequential waiting
         const [res] = await Promise.all([
           api.channels.joinVoice(channelId, {
@@ -586,10 +587,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           }),
           cleanupPreviousConnection(prev),
         ]);
+        const apiMs = Math.round(performance.now() - tJoinStart);
 
         // Check if superseded by a newer join attempt
         if (currentEpoch !== activeConnectionEpoch) return;
 
+        const tLivekitStart = performance.now();
         await connectLiveKitRoom(
           res.livekit_url,
           res.token,
@@ -599,6 +602,12 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           channelId,
           currentEpoch,
           res.screenshare_token
+        );
+        const livekitMs = Math.round(performance.now() - tLivekitStart);
+        console.log(
+          `[Voice][Timing] joinVoice channel=${channelId}: api+cleanup=${apiMs}ms, livekit=${livekitMs}ms, total=${Math.round(
+            performance.now() - tJoinStart
+          )}ms`
         );
 
         if (currentEpoch !== activeConnectionEpoch) return;

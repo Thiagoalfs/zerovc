@@ -1,7 +1,5 @@
 {
   "bundle": {
-    "resources": [
-      "../native/bin/zerovc-screenshare"
-    ]
+    "resources": []
   }
 }

@@ -5,8 +5,7 @@ use crate::process_monitor::{
     StreamerSoftwareStatus,
 };
 use crate::screenshare::{
-    get_screen_sources as ss_get_sources, start_native_screenshare as ss_start,
-    stop_native_screenshare as ss_stop, NativeScreenShareOptions, NativeScreenShareResult,
+    get_screen_sources as ss_get_sources, NativeScreenShareOptions, NativeScreenShareResult,
     ScreenSource, ScreenSourcesOptions,
 };
 use crate::tray::{set_tray_voice_state as tray_set_voice, TrayVoiceState};
@@ -308,18 +307,15 @@ pub async fn start_native_screenshare(
     state: State<'_, AppState>,
     options: NativeScreenShareOptions,
 ) -> Result<NativeScreenShareResult, String> {
-    let res = ss_start(&app, state.screenshare_state.clone(), options).await;
-    if res.success {
-        state.media_bridge.sync_e2ee_key_to_screenshare().await;
-    }
-    Ok(res)
+    Ok(state.media_bridge.start_screen_share(&app, options).await)
 }
 
 #[tauri::command]
 pub async fn stop_native_screenshare(
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<NativeScreenShareResult, String> {
-    Ok(ss_stop(state.screenshare_state.clone()).await)
+    Ok(state.media_bridge.stop_screen_share(Some(&app)).await)
 }
 
 #[tauri::command]
@@ -660,8 +656,12 @@ pub fn media_list_devices() -> Vec<crate::media_audio_out::AudioDeviceInfo> {
 pub async fn media_set_e2ee_key(
     state: State<'_, AppState>,
     key_base64: String,
+    key_index: Option<i32>,
 ) -> Result<(), String> {
-    state.media_bridge.set_e2ee_key(key_base64).await
+    state
+        .media_bridge
+        .set_e2ee_key(key_base64, key_index)
+        .await
 }
 
 #[tauri::command]

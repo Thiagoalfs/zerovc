@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use livekit::e2ee::key_provider::{KeyProvider, KeyProviderOptions};
 use livekit::e2ee::{E2eeOptions, EncryptionType};
-use livekit::options::TrackPublishOptions;
+use livekit::options::{TrackPublishOptions, VideoCodec, VideoEncoderBackend, VideoEncoding};
 use livekit::prelude::*;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use livekit::webrtc::audio_source::AudioSourceOptions;
@@ -23,7 +25,7 @@ use crate::media_audio_in::{
 use crate::media_audio_out::{list_output_devices, AudioDeviceInfo, AudioOutputMixer};
 use crate::media_camera::{list_video_devices, CameraController};
 use crate::media_video_hub::VideoFrameHub;
-use crate::screenshare::{send_e2ee_key as ss_send_e2ee_key, send_ratchet_e2ee_key as ss_send_ratchet, ScreenShareState};
+use crate::screenshare::{NativeScreenShareOptions, NativeScreenShareResult};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,12 +80,18 @@ struct ActiveSession {
     is_e2ee: bool,
     key_provider: Option<KeyProvider>,
     last_e2ee_key: Option<Vec<u8>>,
+    last_e2ee_key_index: i32,
     audio_in: Option<AudioInputController>,
     audio_out: Option<AudioOutputMixer>,
     audio_source: Option<NativeAudioSource>,
     mic_pub_sid: Option<TrackSid>,
     camera: Option<CameraController>,
     camera_pub_sid: Option<TrackSid>,
+    screen_stop: Option<Arc<AtomicBool>>,
+    screen_video_task: Option<tokio::task::JoinHandle<()>>,
+    screen_audio_task: Option<tokio::task::JoinHandle<()>>,
+    screen_video_pub_sid: Option<TrackSid>,
+    screen_audio_pub_sid: Option<TrackSid>,
     video_hub: Arc<VideoFrameHub>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     audio_config: AudioInputConfig,
@@ -103,14 +111,12 @@ struct ActiveSession {
 
 pub struct MediaBridge {
     inner: Arc<Mutex<Option<ActiveSession>>>,
-    screenshare_state: Arc<Mutex<ScreenShareState>>,
 }
 
 impl MediaBridge {
-    pub fn new(screenshare_state: Arc<Mutex<ScreenShareState>>) -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(None)),
-            screenshare_state,
         }
     }
 
@@ -129,92 +135,93 @@ impl MediaBridge {
         input_device_id: Option<String>,
         output_device_id: Option<String>,
     ) -> Result<BridgeConnectResult, String> {
-        self.disconnect().await;
+        let t_total = Instant::now();
 
-        let mut room_options = RoomOptions::default();
-        room_options.auto_subscribe = true;
+        // Detach any previous session immediately and tear it down in background so channel switches never block.
+        if let Some(prev) = self.inner.lock().await.take() {
+            tokio::spawn(teardown_session(prev));
+        }
 
         let key_provider = if is_e2ee {
-            let kp = KeyProvider::new(build_key_provider_options());
-            room_options.encryption = Some(E2eeOptions {
-                encryption_type: EncryptionType::Gcm,
-                key_provider: kp.clone(),
-            });
-            Some(kp)
+            Some(KeyProvider::new(build_key_provider_options()))
         } else {
             None
         };
 
-        let (room, mut events) = Room::connect(&url, &token, room_options)
-            .await
-            .map_err(|e| format!("LiveKit connect failed: {e}"))?;
+        let out_dev_for_mixer = output_device_id.clone();
+        let url_for_room = url.clone();
+        let token_for_room = token.clone();
+        let kp_for_room = key_provider.clone();
+
+        // Run Room::connect, VideoFrameHub::start, and AudioOutputMixer::start concurrently
+        let (room_res, video_hub_res, audio_out_res) = tokio::join!(
+            async move {
+                let t_room = Instant::now();
+                let mut last_err = String::new();
+                for attempt in 0..2 {
+                    let mut room_options = RoomOptions::default();
+                    room_options.auto_subscribe = true;
+                    if let Some(ref kp) = kp_for_room {
+                        room_options.encryption = Some(E2eeOptions {
+                            encryption_type: EncryptionType::Gcm,
+                            key_provider: kp.clone(),
+                        });
+                    }
+                    match Room::connect(&url_for_room, &token_for_room, room_options).await {
+                        Ok(res) => return Ok((res, t_room.elapsed().as_millis())),
+                        Err(e) => {
+                            last_err = format!("LiveKit connect failed: {e}");
+                            let lower = last_err.to_lowercase();
+                            let is_transient = lower.contains("timed out")
+                                || lower.contains("timeout")
+                                || lower.contains("signal");
+                            if attempt == 0 && is_transient {
+                                eprintln!(
+                                    "[MediaBridge] Transient connect failure ({last_err}); retrying once..."
+                                );
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                continue;
+                            }
+                            return Err(last_err);
+                        }
+                    }
+                }
+                Err(last_err)
+            },
+            async move {
+                let t_hub = Instant::now();
+                VideoFrameHub::start()
+                    .await
+                    .map(|hub| (hub, t_hub.elapsed().as_millis()))
+            },
+            tokio::task::spawn_blocking(move || {
+                let t_out = Instant::now();
+                let res = AudioOutputMixer::start(out_dev_for_mixer);
+                (res, t_out.elapsed().as_millis())
+            })
+        );
+
+        let ((room, mut events), room_ms) = room_res?;
+        let (video_hub_raw, hub_ms) = video_hub_res?;
+        let (audio_out, out_ms) = match audio_out_res {
+            Ok((Ok(mixer), ms)) => (Some(mixer), ms),
+            Ok((Err(e), ms)) => {
+                eprintln!("[MediaBridge] AudioOutputMixer failed to start: {e}");
+                (None, ms)
+            }
+            Err(e) => {
+                eprintln!("[MediaBridge] AudioOutputMixer task panicked: {e}");
+                (None, 0)
+            }
+        };
 
         let room = Arc::new(room);
         let room_name = room.name();
         let local_identity = room.local_participant().identity().to_string();
 
-        let video_hub = Arc::new(VideoFrameHub::start().await?);
+        let video_hub = Arc::new(video_hub_raw);
         let video_hub_port = video_hub.port();
         let video_hub_token = video_hub.token().to_string();
-
-        let audio_out = match AudioOutputMixer::start(output_device_id.clone()) {
-            Ok(mixer) => Some(mixer),
-            Err(e) => {
-                eprintln!("[MediaBridge] AudioOutputMixer failed to start: {e}");
-                None
-            }
-        };
-
-        let mut audio_in: Option<AudioInputController> = None;
-        let mut audio_source: Option<NativeAudioSource> = None;
-        let mut mic_pub_sid: Option<TrackSid> = None;
-
-        if auto_enable_mic {
-            let src = NativeAudioSource::new(
-                AudioSourceOptions {
-                    echo_cancellation: audio_config.echo_cancellation,
-                    noise_suppression: audio_config.mode == "webrtc" && audio_config.noise_suppression,
-                    auto_gain_control: audio_config.auto_gain_control,
-                },
-                TARGET_SAMPLE_RATE,
-                1,
-                200,
-            );
-            let vad_app = app.clone();
-            match AudioInputController::start(
-                src.clone(),
-                input_device_id.clone(),
-                audio_config.clone(),
-                move |vad| {
-                    let _ = vad_app.emit("media-bridge:vad-state", vad);
-                },
-            ) {
-                Ok(ctrl) => {
-                    let track = LocalAudioTrack::create_audio_track(
-                        "microphone",
-                        RtcAudioSource::Native(src.clone()),
-                    );
-                    let mut pub_opts = TrackPublishOptions::default();
-                    pub_opts.source = TrackSource::Microphone;
-                    match room
-                        .local_participant()
-                        .publish_track(LocalTrack::Audio(track), pub_opts)
-                        .await
-                    {
-                        Ok(publication) => {
-                            mic_pub_sid = Some(publication.sid());
-                            audio_in = Some(ctrl);
-                            audio_source = Some(src);
-                        }
-                        Err(e) => {
-                            ctrl.stop();
-                            eprintln!("[MediaBridge] Failed to publish microphone track: {e}");
-                        }
-                    }
-                }
-                Err(e) => eprintln!("[MediaBridge] AudioInputController start failed: {e}"),
-            }
-        }
 
         let session = ActiveSession {
             room: Arc::clone(&room),
@@ -223,22 +230,28 @@ impl MediaBridge {
             is_e2ee,
             key_provider,
             last_e2ee_key: None,
-            audio_in,
+            last_e2ee_key_index: 0,
+            audio_in: None,
             audio_out,
-            audio_source,
-            mic_pub_sid,
+            audio_source: None,
+            mic_pub_sid: None,
             camera: None,
             camera_pub_sid: None,
+            screen_stop: None,
+            screen_video_task: None,
+            screen_audio_task: None,
+            screen_video_pub_sid: None,
+            screen_audio_pub_sid: None,
             video_hub: Arc::clone(&video_hub),
             event_task: None,
-            audio_config,
-            input_device_id,
+            audio_config: audio_config.clone(),
+            input_device_id: input_device_id.clone(),
             output_device_id,
             video_device_id: None,
             is_muted: !auto_enable_mic,
             is_deafened: false,
-            master_volume: 1.0,
-            input_volume: 1.0,
+            master_volume: 100.0,
+            input_volume: 100.0,
             user_volumes: HashMap::new(),
             stream_volumes: HashMap::new(),
             watched_identities: HashSet::new(),
@@ -250,6 +263,114 @@ impl MediaBridge {
         let app_clone = app.clone();
         let room_clone = Arc::clone(&room);
         let local_id_clone = local_identity.clone();
+
+        // Start microphone capture + publish in background so UI enters the call immediately
+        if auto_enable_mic {
+            let mic_inner = Arc::clone(&self.inner);
+            let mic_room = Arc::clone(&room);
+            let mic_app = app.clone();
+            let mic_cfg = audio_config;
+            let mic_dev = input_device_id;
+            tokio::spawn(async move {
+                let t_mic = Instant::now();
+                let src = NativeAudioSource::new(
+                    AudioSourceOptions {
+                        echo_cancellation: mic_cfg.echo_cancellation,
+                        noise_suppression: mic_cfg.mode == "webrtc" && mic_cfg.noise_suppression,
+                        auto_gain_control: mic_cfg.auto_gain_control,
+                    },
+                    TARGET_SAMPLE_RATE,
+                    1,
+                    200,
+                );
+                let vad_app = mic_app.clone();
+                let src_for_in = src.clone();
+                let cfg_for_in = mic_cfg.clone();
+                let ctrl_res = tokio::task::spawn_blocking(move || {
+                    AudioInputController::start(src_for_in, mic_dev, cfg_for_in, move |vad| {
+                        let _ = vad_app.emit("media-bridge:vad-state", vad);
+                    })
+                })
+                .await;
+                let open_ms = t_mic.elapsed().as_millis();
+
+                let ctrl = match ctrl_res {
+                    Ok(Ok(c)) => c,
+                    Ok(Err(e)) => {
+                        eprintln!("[MediaBridge] AudioInputController start failed: {e}");
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("[MediaBridge] AudioInputController task panicked: {e}");
+                        return;
+                    }
+                };
+
+                // Verify session is still active and hasn't been replaced/muted before publishing
+                let still_same_and_unmuted = {
+                    let guard = mic_inner.lock().await;
+                    guard
+                        .as_ref()
+                        .map(|s| Arc::ptr_eq(&s.room, &mic_room) && !s.is_muted)
+                        .unwrap_or(false)
+                };
+                if !still_same_and_unmuted {
+                    ctrl.stop();
+                    return;
+                }
+
+                let t_pub = Instant::now();
+                let track = LocalAudioTrack::create_audio_track(
+                    "microphone",
+                    RtcAudioSource::Native(src.clone()),
+                );
+                let mut pub_opts = TrackPublishOptions::default();
+                pub_opts.source = TrackSource::Microphone;
+                match mic_room
+                    .local_participant()
+                    .publish_track(LocalTrack::Audio(track), pub_opts)
+                    .await
+                {
+                    Ok(publication) => {
+                        let pub_ms = t_pub.elapsed().as_millis();
+                        let mut guard = mic_inner.lock().await;
+                        if let Some(s) = guard.as_mut().filter(|s| Arc::ptr_eq(&s.room, &mic_room)) {
+                            ctrl.set_input_volume(s.input_volume);
+                            if s.is_muted {
+                                ctrl.set_muted(true);
+                                publication.mute();
+                            }
+                            s.mic_pub_sid = Some(publication.sid());
+                            s.audio_in = Some(ctrl);
+                            s.audio_source = Some(src);
+                        } else {
+                            ctrl.stop();
+                            return;
+                        }
+                        drop(guard);
+                        eprintln!(
+                            "[MediaBridge][Timing] mic_ready={}ms (open={}ms, publish={}ms)",
+                            t_mic.elapsed().as_millis(),
+                            open_ms,
+                            pub_ms
+                        );
+                        emit_participants_snapshot(&mic_app, &mic_inner).await;
+                    }
+                    Err(e) => {
+                        ctrl.stop();
+                        eprintln!("[MediaBridge] Failed to publish microphone track: {e}");
+                    }
+                }
+            });
+        }
+
+        eprintln!(
+            "[MediaBridge][Timing] connect total={}ms (room={}ms, video_hub={}ms, audio_out={}ms)",
+            t_total.elapsed().as_millis(),
+            room_ms,
+            hub_ms,
+            out_ms
+        );
 
         {
             let mut guard = self.inner.lock().await;
@@ -278,10 +399,14 @@ impl MediaBridge {
                             let deafened_changed = {
                                 let mut guard = inner_arc.lock().await;
                                 if let Some(s) = guard.as_mut() {
-                                    if let Some(ref out) = s.audio_out {
-                                        out.remove_participant(&pid);
-                                    }
                                     let owner = strip_screenshare_prefix(&pid);
+                                    if let Some(ref out) = s.audio_out {
+                                        if pid.starts_with("screenshare:") {
+                                            out.remove_screen_tracks(owner);
+                                        } else {
+                                            out.remove_participant(&pid);
+                                        }
+                                    }
                                     s.video_hub.remove_stream(&format!("{owner}:camera"));
                                     s.video_hub.remove_stream(&format!("{owner}:screen_share"));
                                     s.speaking_identities.remove(&pid);
@@ -423,13 +548,40 @@ impl MediaBridge {
                             let _ = app_clone.emit("media-bridge:track-updated", serde_json::json!({}));
                             emit_participants_snapshot(&app_clone, &inner_arc).await;
                         }
+                        RoomEvent::TrackUnmuted { .. } => {
+                            {
+                                let guard = inner_arc.lock().await;
+                                if let Some(s) = guard.as_ref() {
+                                    reattach_missing_remote_audio_tracks(s);
+                                }
+                            }
+                            let _ = app_clone.emit("media-bridge:track-updated", serde_json::json!({}));
+                            emit_participants_snapshot(&app_clone, &inner_arc).await;
+                        }
                         RoomEvent::TrackMuted { .. }
-                        | RoomEvent::TrackUnmuted { .. }
                         | RoomEvent::TrackUnpublished { .. }
                         | RoomEvent::LocalTrackPublished { .. }
                         | RoomEvent::LocalTrackUnpublished { .. } => {
                             let _ = app_clone.emit("media-bridge:track-updated", serde_json::json!({}));
                             emit_participants_snapshot(&app_clone, &inner_arc).await;
+                        }
+                        RoomEvent::Reconnected => {
+                            eprintln!("[MediaBridge] Room reconnected; verifying remote audio tracks");
+                            {
+                                let guard = inner_arc.lock().await;
+                                if let Some(s) = guard.as_ref() {
+                                    reattach_missing_remote_audio_tracks(s);
+                                }
+                            }
+                            let _ = app_clone.emit("media-bridge:track-updated", serde_json::json!({}));
+                            emit_participants_snapshot(&app_clone, &inner_arc).await;
+                        }
+                        RoomEvent::E2eeStateChanged { participant, state } => {
+                            eprintln!(
+                                "[MediaBridge][E2EE] State changed for participant {}: {:?}",
+                                participant.identity(),
+                                state
+                            );
                         }
                         RoomEvent::Disconnected { reason } => {
                             let _ = app_clone.emit(
@@ -511,24 +663,8 @@ impl MediaBridge {
             let mut guard = self.inner.lock().await;
             guard.take()
         };
-        if let Some(mut session) = prev {
-            if let Some(task) = session.event_task.take() {
-                task.abort();
-            }
-            if let Some(cam) = session.camera.take() {
-                cam.stop();
-            }
-            if let Some(ain) = session.audio_in.take() {
-                ain.stop();
-            }
-            if let Some(aout) = session.audio_out.take() {
-                aout.stop();
-            }
-            session.video_hub.stop();
-            if let Some(mut key) = session.last_e2ee_key.take() {
-                key.zeroize();
-            }
-            let _ = session.room.close().await;
+        if let Some(session) = prev {
+            teardown_session(session).await;
         }
     }
 
@@ -870,51 +1006,344 @@ impl MediaBridge {
         all
     }
 
-    pub async fn set_e2ee_key(&self, key_base64: String) -> Result<(), String> {
+    pub async fn start_screen_share(
+        &self,
+        app: &AppHandle,
+        options: NativeScreenShareOptions,
+    ) -> NativeScreenShareResult {
+        let _ = self.stop_screen_share(None).await;
+
+        let (room, video_hub, local_id) = {
+            let guard = self.inner.lock().await;
+            let Some(session) = guard.as_ref() else {
+                return NativeScreenShareResult {
+                    success: false,
+                    error: Some("media-bridge-not-connected".to_string()),
+                };
+            };
+            (
+                Arc::clone(&session.room),
+                Arc::clone(&session.video_hub),
+                session.local_identity.clone(),
+            )
+        };
+
+        let width = ((if options.width == 0 { 1280 } else { options.width }).max(320)) & !3;
+        let height = ((if options.height == 0 { 720 } else { options.height }).max(180)) & !1;
+        let fps = (if options.fps == 0 { 30 } else { options.fps }).clamp(5, 60);
+        let bitrate = if options.bitrate == 0 {
+            3_500_000
+        } else {
+            options.bitrate
+        };
+        let source_id = if options.source_id.is_empty() {
+            "screen:0:0".to_string()
+        } else {
+            options.source_id.clone()
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let video_source = NativeVideoSource::new(VideoResolution { width, height }, true);
+        let preview_key = format!("{local_id}:screen_share");
+
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let v_stop = Arc::clone(&stop_flag);
+        let v_source = video_source.clone();
+        let v_hub = Arc::clone(&video_hub);
+        let v_key = preview_key.clone();
+        let v_source_id = source_id.clone();
+        let inner_end = Arc::clone(&self.inner);
+        let app_end = app.clone();
+
+        let video_task = tokio::spawn(async move {
+            #[cfg(target_os = "windows")]
+            let res = crate::media_screen_video_win::run_video_capture(
+                v_source_id,
+                width,
+                height,
+                fps,
+                v_source,
+                v_hub,
+                v_key,
+                Arc::clone(&v_stop),
+                ready_tx,
+            )
+            .await;
+
+            #[cfg(target_os = "linux")]
+            let res = crate::media_screen_video_linux::run_video_capture(
+                width,
+                height,
+                fps,
+                v_source,
+                v_hub,
+                v_key,
+                Arc::clone(&v_stop),
+                ready_tx,
+            )
+            .await;
+
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let res: Result<(), String> = {
+                let _ = ready_tx.send(Err("native-screenshare-unsupported-os".to_string()));
+                Err("native-screenshare-unsupported-os".to_string())
+            };
+
+            let ended_naturally = !v_stop.swap(true, Ordering::Relaxed);
+            if let Err(err) = res {
+                if ended_naturally {
+                    eprintln!("[MediaBridge][ScreenShare] Video capture ended: {err}");
+                }
+            }
+            if ended_naturally {
+                // Capture source closed (e.g. window closed or Wayland portal stopped)
+                let (v_sid, a_sid, room_opt, hub_opt, lid_opt) = {
+                    let mut guard = inner_end.lock().await;
+                    if let Some(s) = guard.as_mut() {
+                        if let Some(at) = s.screen_audio_task.take() {
+                            at.abort();
+                        }
+                        s.screen_stop = None;
+                        s.screen_video_task = None;
+                        (
+                            s.screen_video_pub_sid.take(),
+                            s.screen_audio_pub_sid.take(),
+                            Some(Arc::clone(&s.room)),
+                            Some(Arc::clone(&s.video_hub)),
+                            Some(s.local_identity.clone()),
+                        )
+                    } else {
+                        (None, None, None, None, None)
+                    }
+                };
+                if let (Some(hub), Some(lid)) = (hub_opt, lid_opt) {
+                    hub.remove_stream(&format!("{lid}:screen_share"));
+                }
+                if let Some(r) = room_opt {
+                    if let Some(sid) = v_sid {
+                        let _ = r.local_participant().unpublish_track(&sid).await;
+                    }
+                    if let Some(sid) = a_sid {
+                        let _ = r.local_participant().unpublish_track(&sid).await;
+                    }
+                }
+                let _ = app_end.emit(
+                    "native-screenshare-event",
+                    serde_json::json!({ "event": "stopped" }),
+                );
+                emit_participants_snapshot(&app_end, &inner_end).await;
+            }
+        });
+
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                video_task.abort();
+                return NativeScreenShareResult {
+                    success: false,
+                    error: Some(err),
+                };
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                video_task.abort();
+                return NativeScreenShareResult {
+                    success: false,
+                    error: Some("Video capture aborted before starting".to_string()),
+                };
+            }
+        }
+
+        let video_track =
+            LocalVideoTrack::create_video_track("screen_share", RtcVideoSource::Native(video_source));
+        let video_pub_opts = TrackPublishOptions {
+            source: TrackSource::Screenshare,
+            simulcast: false,
+            video_codec: VideoCodec::H264,
+            video_encoder: VideoEncoderBackend::Hardware,
+            video_encoding: Some(VideoEncoding {
+                max_bitrate: bitrate,
+                max_framerate: fps as f64,
+            }),
+            ..Default::default()
+        };
+
+        let video_pub = match room
+            .local_participant()
+            .publish_track(LocalTrack::Video(video_track), video_pub_opts)
+            .await
+        {
+            Ok(pub_t) => pub_t,
+            Err(err) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                video_task.abort();
+                video_hub.remove_stream(&preview_key);
+                return NativeScreenShareResult {
+                    success: false,
+                    error: Some(format!("Failed to publish screen video: {err}")),
+                };
+            }
+        };
+
+        let mut audio_pub_sid: Option<TrackSid> = None;
+        let mut audio_task: Option<tokio::task::JoinHandle<()>> = None;
+
+        if options.include_audio {
+            let audio_source = NativeAudioSource::new(
+                AudioSourceOptions {
+                    echo_cancellation: false,
+                    noise_suppression: false,
+                    auto_gain_control: false,
+                },
+                48_000,
+                2,
+                100,
+            );
+            let audio_track = LocalAudioTrack::create_audio_track(
+                "screen_share_audio",
+                RtcAudioSource::Native(audio_source.clone()),
+            );
+            let audio_pub_opts = TrackPublishOptions {
+                source: TrackSource::ScreenshareAudio,
+                dtx: false,
+                red: false,
+                ..Default::default()
+            };
+            match room
+                .local_participant()
+                .publish_track(LocalTrack::Audio(audio_track), audio_pub_opts)
+                .await
+            {
+                Ok(pub_t) => {
+                    audio_pub_sid = Some(pub_t.sid());
+                    let a_stop = Arc::clone(&stop_flag);
+                    let a_source_id = source_id.clone();
+                    audio_task = Some(tokio::spawn(async move {
+                        #[cfg(target_os = "windows")]
+                        let res = crate::media_screen_audio_win::run_audio_capture(
+                            a_source_id,
+                            audio_source,
+                            a_stop,
+                        )
+                        .await;
+                        #[cfg(target_os = "linux")]
+                        let res = {
+                            let _ = a_source_id;
+                            crate::media_screen_audio_linux::run_audio_capture(audio_source, a_stop)
+                                .await
+                        };
+                        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                        let res: Result<(), String> = Ok(());
+
+                        if let Err(err) = res {
+                            eprintln!("[MediaBridge][ScreenShare] Audio capture warning: {err}");
+                        }
+                    }));
+                }
+                Err(err) => {
+                    eprintln!("[MediaBridge][ScreenShare] Failed to publish screen audio: {err}");
+                }
+            }
+        }
+
+        {
+            let mut guard = self.inner.lock().await;
+            if let Some(session) = guard.as_mut() {
+                session.screen_stop = Some(stop_flag);
+                session.screen_video_task = Some(video_task);
+                session.screen_audio_task = audio_task;
+                session.screen_video_pub_sid = Some(video_pub.sid());
+                session.screen_audio_pub_sid = audio_pub_sid;
+            }
+        }
+
+        emit_participants_snapshot(app, &self.inner).await;
+        NativeScreenShareResult {
+            success: true,
+            error: None,
+        }
+    }
+
+    pub async fn stop_screen_share(&self, app: Option<&AppHandle>) -> NativeScreenShareResult {
+        let (v_sid, a_sid, room_opt, hub_opt, lid_opt, v_task, a_task) = {
+            let mut guard = self.inner.lock().await;
+            let Some(session) = guard.as_mut() else {
+                return NativeScreenShareResult {
+                    success: true,
+                    error: None,
+                };
+            };
+            if let Some(stop) = session.screen_stop.take() {
+                stop.store(true, Ordering::Relaxed);
+            }
+            (
+                session.screen_video_pub_sid.take(),
+                session.screen_audio_pub_sid.take(),
+                Some(Arc::clone(&session.room)),
+                Some(Arc::clone(&session.video_hub)),
+                Some(session.local_identity.clone()),
+                session.screen_video_task.take(),
+                session.screen_audio_task.take(),
+            )
+        };
+
+        if let Some(t) = v_task {
+            if tokio::time::timeout(std::time::Duration::from_millis(800), t)
+                .await
+                .is_err()
+            {
+                // capture thread exits on stop_flag
+            }
+        }
+        if let Some(t) = a_task {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), t).await;
+        }
+        if let (Some(hub), Some(lid)) = (hub_opt, lid_opt) {
+            hub.remove_stream(&format!("{lid}:screen_share"));
+        }
+        if let Some(room) = room_opt {
+            if let Some(sid) = v_sid {
+                let _ = room.local_participant().unpublish_track(&sid).await;
+            }
+            if let Some(sid) = a_sid {
+                let _ = room.local_participant().unpublish_track(&sid).await;
+            }
+        }
+        if let Some(app_handle) = app {
+            emit_participants_snapshot(app_handle, &self.inner).await;
+        }
+        NativeScreenShareResult {
+            success: true,
+            error: None,
+        }
+    }
+
+    pub async fn set_e2ee_key(
+        &self,
+        key_base64: String,
+        key_index: Option<i32>,
+    ) -> Result<(), String> {
         let key_bytes = base64::engine::general_purpose::STANDARD
             .decode(key_base64.trim())
             .map_err(|e| format!("Invalid base64 E2EE key: {e}"))?;
         if key_bytes.len() != 32 {
             return Err(format!("Expected 32-byte E2EE key, got {} bytes", key_bytes.len()));
         }
+        let slot = key_index.unwrap_or(0).rem_euclid(16);
 
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some(session) = guard.as_mut() {
-                if let Some(ref kp) = session.key_provider {
-                    kp.set_shared_key(key_bytes.clone(), 0);
-                    session.room.e2ee_manager().set_enabled(true);
-                }
-                if let Some(mut old) = session.last_e2ee_key.replace(key_bytes) {
-                    old.zeroize();
-                }
+        let mut guard = self.inner.lock().await;
+        if let Some(session) = guard.as_mut() {
+            if let Some(ref kp) = session.key_provider {
+                kp.set_shared_key(key_bytes.clone(), slot);
+                session.room.e2ee_manager().set_enabled(true);
             }
-        }
-
-        // Also forward key to native screenshare sidecar if running
-        if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, key_base64.trim()).await {
-            if e != "screenshare-stdin-not-available" {
-                eprintln!("[MediaBridge] Failed to forward E2EE key to screenshare: {e}");
+            if let Some(mut old) = session.last_e2ee_key.replace(key_bytes) {
+                old.zeroize();
             }
+            session.last_e2ee_key_index = slot;
         }
         Ok(())
-    }
-
-    pub async fn sync_e2ee_key_to_screenshare(&self) {
-        let b64_opt = {
-            let guard = self.inner.lock().await;
-            guard.as_ref().and_then(|s| {
-                s.last_e2ee_key
-                    .as_ref()
-                    .map(|k| base64::engine::general_purpose::STANDARD.encode(k))
-            })
-        };
-        if let Some(mut b64) = b64_opt {
-            if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, &b64).await {
-                eprintln!("[MediaBridge] Failed to sync E2EE key to screenshare: {e}");
-            }
-            b64.zeroize();
-        }
     }
 
     pub async fn ratchet_e2ee_key(
@@ -922,31 +1351,16 @@ impl MediaBridge {
         _identity: Option<String>,
         key_index: Option<i32>,
     ) -> Result<(), String> {
-        let idx = key_index.unwrap_or(0);
-        let mut new_b64: Option<String> = None;
-        {
-            let mut guard = self.inner.lock().await;
-            if let Some(session) = guard.as_mut() {
-                if let Some(ref kp) = session.key_provider {
-                    if let Some(new_key) = kp.ratchet_shared_key(idx) {
-                        new_b64 = Some(base64::engine::general_purpose::STANDARD.encode(&new_key));
-                        if let Some(mut old) = session.last_e2ee_key.replace(new_key) {
-                            old.zeroize();
-                        }
+        let idx = key_index.unwrap_or(0).rem_euclid(16);
+        let mut guard = self.inner.lock().await;
+        if let Some(session) = guard.as_mut() {
+            if let Some(ref kp) = session.key_provider {
+                if let Some(new_key) = kp.ratchet_shared_key(idx) {
+                    if let Some(mut old) = session.last_e2ee_key.replace(new_key) {
+                        old.zeroize();
                     }
+                    session.last_e2ee_key_index = idx;
                 }
-            }
-        }
-        if let Some(mut b64) = new_b64 {
-            if let Err(e) = ss_send_e2ee_key(&self.screenshare_state, &b64).await {
-                if e != "screenshare-stdin-not-available" {
-                    eprintln!("[MediaBridge] Failed to forward ratcheted E2EE key to screenshare: {e}");
-                }
-            }
-            b64.zeroize();
-        } else if let Err(e) = ss_send_ratchet(&self.screenshare_state).await {
-            if e != "screenshare-stdin-not-available" {
-                eprintln!("[MediaBridge] Failed to ratchet screenshare E2EE key: {e}");
             }
         }
         Ok(())
@@ -992,6 +1406,68 @@ impl MediaBridge {
             audio_bitrate_kbps: 0.0,
             video_bitrate_kbps: 0.0,
             codec: codec.to_string(),
+        }
+    }
+}
+
+async fn teardown_session(mut session: ActiveSession) {
+    if let Some(stop) = session.screen_stop.take() {
+        stop.store(true, Ordering::Relaxed);
+    }
+    if let Some(task) = session.screen_video_task.take() {
+        task.abort();
+    }
+    if let Some(task) = session.screen_audio_task.take() {
+        task.abort();
+    }
+    if let Some(task) = session.event_task.take() {
+        task.abort();
+    }
+    if let Some(cam) = session.camera.take() {
+        cam.stop();
+    }
+    if let Some(ain) = session.audio_in.take() {
+        ain.stop();
+    }
+    if let Some(aout) = session.audio_out.take() {
+        aout.stop();
+    }
+    session.video_hub.stop();
+    if let Some(mut key) = session.last_e2ee_key.take() {
+        key.zeroize();
+    }
+    let _ = session.room.close().await;
+}
+
+fn reattach_missing_remote_audio_tracks(session: &ActiveSession) {
+    let Some(ref out) = session.audio_out else {
+        return;
+    };
+    for (_, remote) in session.room.remote_participants() {
+        let raw_id = remote.identity().to_string();
+        if is_self_screenshare(&raw_id, &session.local_identity) {
+            continue;
+        }
+        let owner = strip_screenshare_prefix(&raw_id).to_string();
+        for (sid, pub_track) in remote.track_publications() {
+            if let Some(RemoteTrack::Audio(audio_track)) = pub_track.track() {
+                let is_screen_audio = pub_track.source() == TrackSource::ScreenshareAudio;
+                if is_screen_audio && owner == session.local_identity {
+                    continue;
+                }
+                let sid_str = sid.to_string();
+                if !out.has_active_track(&sid_str) {
+                    eprintln!(
+                        "[MediaBridge] Reattaching missing remote audio track sid={sid_str} owner={owner} (is_screen_audio={is_screen_audio})"
+                    );
+                    out.add_track(
+                        sid_str,
+                        owner.clone(),
+                        is_screen_audio,
+                        audio_track.rtc_track(),
+                    );
+                }
+            }
         }
     }
 }
@@ -1098,6 +1574,17 @@ async fn emit_participants_snapshot(app: &AppHandle, inner: &Arc<Mutex<Option<Ac
                 .values()
                 .any(|p| p.source() == TrackSource::Camera && !p.is_muted());
 
+        let local_screen = session.screen_video_pub_sid.is_some()
+            || lp
+                .track_publications()
+                .values()
+                .any(|p| p.source() == TrackSource::Screenshare && !p.is_muted());
+        let local_screen_audio = session.screen_audio_pub_sid.is_some()
+            || lp
+                .track_publications()
+                .values()
+                .any(|p| p.source() == TrackSource::ScreenshareAudio && !p.is_muted());
+
         out.push(BridgeParticipant {
             identity: local_id.clone(),
             name: lp.name(),
@@ -1106,8 +1593,8 @@ async fn emit_participants_snapshot(app: &AppHandle, inner: &Arc<Mutex<Option<Ac
             is_speaking: session.speaking_identities.contains(&local_id),
             is_microphone_enabled: local_mic,
             is_camera_enabled: local_cam,
-            is_screen_share_enabled: false,
-            has_screen_share_audio: false,
+            is_screen_share_enabled: local_screen,
+            has_screen_share_audio: local_screen_audio,
         });
 
         for (_, rp) in session.room.remote_participants() {

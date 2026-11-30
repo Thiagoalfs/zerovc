@@ -1,6 +1,4 @@
 use serde::Serialize;
-use std::path::PathBuf;
-use tauri::{AppHandle, Manager};
 #[cfg(target_os = "linux")]
 use tokio::process::Command;
 
@@ -11,29 +9,6 @@ pub struct AudioSinkInfo {
     pub name: String,
     pub driver: String,
     pub state: String,
-}
-
-pub fn resolve_audio_capture_binary(app: &AppHandle) -> Option<PathBuf> {
-    let binary_name = "zerovc-audio-capture.exe";
-    let mut candidates = Vec::new();
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("_up_").join("native").join("bin").join(binary_name));
-        candidates.push(res_dir.join("native").join("bin").join(binary_name));
-        candidates.push(res_dir.join("bin").join(binary_name));
-        candidates.push(res_dir.join(binary_name));
-    }
-    if let Ok(exe_dir) = std::env::current_exe().map(|p| p.parent().map(|d| d.to_path_buf())) {
-        if let Some(dir) = exe_dir {
-            candidates.push(dir.join("_up_").join("native").join("bin").join(binary_name));
-            candidates.push(dir.join("native").join("bin").join(binary_name));
-            candidates.push(dir.join("bin").join(binary_name));
-            candidates.push(dir.join(binary_name));
-        }
-    }
-    candidates.push(PathBuf::from("native/bin").join(binary_name));
-    candidates.push(PathBuf::from("../native/bin").join(binary_name));
-
-    candidates.into_iter().find(|p| p.exists())
 }
 
 pub fn parse_pactl_sinks(stdout: &str) -> Vec<AudioSinkInfo> {
