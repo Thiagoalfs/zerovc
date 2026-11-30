@@ -40,8 +40,8 @@ jobs:
           cd backend
           go build -v ./...
 
-  native-screenshare-check:
-    name: Native ScreenShare (Rust) Test
+  desktop-rust-check:
+    name: Desktop Native (Rust) Test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -52,19 +52,31 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             clang \
+            libclang-dev \
             pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
             libssl-dev \
             libglib2.0-dev \
             libva-dev \
             libasound2-dev \
-            libv4l-dev
+            libv4l-dev \
+            libpipewire-0.3-dev
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+
       - name: Run Cargo Tests
-        working-directory: client/native/native-screenshare
-        run: cargo test
+        working-directory: client
+        run: |
+          mkdir -p dist
+          cargo test -p zerovc
 
   frontend-check:
     name: Frontend (React & TypeScript) Build
