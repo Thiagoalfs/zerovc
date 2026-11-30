@@ -95,16 +95,16 @@ fn run_pipewire_audio_loop(
 ) -> Result<(), String> {
     pw::init();
 
-    let mainloop = pw::main_loop::MainLoop::new(None)
-        .map_err(|e| format!("PipeWire MainLoop init failed: {e}"))?;
-    let context = pw::context::Context::new(&mainloop)
-        .map_err(|e| format!("PipeWire Context init failed: {e}"))?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| format!("PipeWire MainLoopRc init failed: {e}"))?;
+    let context = pw::context::ContextRc::new(mainloop.loop_(), None)
+        .map_err(|e| format!("PipeWire ContextRc init failed: {e}"))?;
     let core = context
-        .connect(None)
-        .map_err(|e| format!("PipeWire Core connect failed: {e}"))?;
+        .connect_rc(None)
+        .map_err(|e| format!("PipeWire Core connect_rc failed: {e}"))?;
     let registry = core
-        .get_registry()
-        .map_err(|e| format!("PipeWire get_registry failed: {e}"))?;
+        .get_registry_rc()
+        .map_err(|e| format!("PipeWire get_registry_rc failed: {e}"))?;
 
     let node_name = format!("zerovc-screenshare-audio-{self_pid}");
     let props = pw::properties::properties! {
@@ -116,8 +116,8 @@ fn run_pipewire_audio_loop(
         "stream.capture.sink" => "false",
     };
 
-    let stream = pw::stream::Stream::new(&core, "zerovc-screen-audio", props)
-        .map_err(|e| format!("PipeWire Stream::new failed: {e}"))?;
+    let stream = pw::stream::StreamBox::new(&core, "zerovc-screen-audio", props)
+        .map_err(|e| format!("PipeWire StreamBox::new failed: {e}"))?;
 
     let accum = Rc::new(RefCell::new(Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4)));
     let accum_cb = Rc::clone(&accum);

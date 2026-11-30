@@ -153,21 +153,21 @@ fn run_pipewire_video_loop(
 ) -> Result<(), String> {
     pw::init();
 
-    let mainloop = pw::main_loop::MainLoop::new(None)
-        .map_err(|e| format!("PipeWire MainLoop failed: {e}"))?;
-    let context = pw::context::Context::new(&mainloop)
-        .map_err(|e| format!("PipeWire Context failed: {e}"))?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None)
+        .map_err(|e| format!("PipeWire MainLoopRc failed: {e}"))?;
+    let context = pw::context::ContextRc::new(mainloop.loop_(), None)
+        .map_err(|e| format!("PipeWire ContextRc failed: {e}"))?;
     let core = context
-        .connect_fd(pw_fd, None)
-        .map_err(|e| format!("PipeWire connect_fd failed: {e}"))?;
+        .connect_fd_rc(pw_fd, None)
+        .map_err(|e| format!("PipeWire connect_fd_rc failed: {e}"))?;
 
     let props = pw::properties::properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Capture",
         *pw::keys::MEDIA_ROLE => "Screen",
     };
-    let stream = pw::stream::Stream::new(&core, "zerovc-screen-video", props)
-        .map_err(|e| format!("PipeWire video Stream::new failed: {e}"))?;
+    let stream = pw::stream::StreamBox::new(&core, "zerovc-screen-video", props)
+        .map_err(|e| format!("PipeWire video StreamBox::new failed: {e}"))?;
 
     let target_w = width as usize;
     let target_h = height as usize;
