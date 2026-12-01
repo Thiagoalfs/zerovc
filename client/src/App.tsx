@@ -57,7 +57,6 @@ import { initAudioRouting } from './lib/audioRouting';
 import {
   isIgnoredActivityName,
   isNonGameAppName,
-  pickVerifiedGameMatch,
   resolveActivityIconOverride,
 } from './utils/userActivity';
 import {
@@ -908,10 +907,9 @@ export const App: React.FC = () => {
               let currentIconUrl = resolveActivityIconOverride(currentAct.name, currentAct.icon_url);
               if (!currentIconUrl && !isNonGameAppName(currentAct.name)) {
                 try {
-                  const gameMatches = await api.games.search(currentAct.name);
-                  const bestMatch = pickVerifiedGameMatch(currentAct.name, gameMatches);
-                  if (bestMatch) {
-                    currentIconUrl = bestMatch.icon_url || bestMatch.background_image;
+                  const iconRes = await api.games.resolveIcon(currentAct.name);
+                  if (iconRes?.icon_url) {
+                    currentIconUrl = iconRes.icon_url;
                   }
                 } catch {}
               }
@@ -964,10 +962,9 @@ export const App: React.FC = () => {
               resolvedActivity = { ...detectedActivity, icon_url: iconUrl };
             } else if (!iconUrl && !isNonGameAppName(detectedActivity.name)) {
               try {
-                const gameMatches = await api.games.search(detectedActivity.name);
-                const bestMatch = pickVerifiedGameMatch(detectedActivity.name, gameMatches);
-                if (bestMatch) {
-                  iconUrl = bestMatch.icon_url || bestMatch.background_image;
+                const iconRes = await api.games.resolveIcon(detectedActivity.name);
+                if (iconRes?.icon_url) {
+                  iconUrl = iconRes.icon_url;
                   resolvedActivity = { ...detectedActivity, icon_url: iconUrl };
                 }
               } catch {}

@@ -1,9 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,6 +19,7 @@ import (
 
 	"github.com/zerovc/zerovc/backend/internal/cache"
 	"github.com/zerovc/zerovc/backend/internal/config"
+	"github.com/zerovc/zerovc/backend/internal/database"
 )
 
 type GameSearchResult struct {
@@ -26,6 +32,13 @@ type GameSearchResult struct {
 	Platforms       []string `json:"platforms,omitempty"`
 	Released        string   `json:"released,omitempty"`
 	Rating          float64  `json:"rating,omitempty"`
+}
+
+type ActivityIconResult struct {
+	Name     string `json:"name"`
+	IconURL  string `json:"icon_url,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Verified bool   `json:"verified"`
 }
 
 type rawgSearchResponse struct {
@@ -48,19 +61,34 @@ type rawgSearchResponse struct {
 	} `json:"results"`
 }
 
-type GameHandler struct {
-	apiKey string
-	client *http.Client
-	cache  *cache.TTLCache[string, []GameSearchResult]
+type itunesSearchItem struct {
+	TrackName     string `json:"trackName"`
+	ArtworkUrl512 string `json:"artworkUrl512"`
+	ArtworkUrl100 string `json:"artworkUrl100"`
 }
 
-func NewGameHandler(apiKey string) *GameHandler {
+type itunesSearchResponse struct {
+	ResultCount int                `json:"resultCount"`
+	Results     []itunesSearchItem `json:"results"`
+}
+
+type GameHandler struct {
+	db        *database.DB
+	apiKey    string
+	client    *http.Client
+	cache     *cache.TTLCache[string, []GameSearchResult]
+	iconCache *cache.TTLCache[string, ActivityIconResult]
+}
+
+func NewGameHandler(db *database.DB, apiKey string) *GameHandler {
 	return &GameHandler{
+		db:     db,
 		apiKey: strings.TrimSpace(apiKey),
 		client: &http.Client{
 			Timeout: 6 * time.Second,
 		},
-		cache: cache.NewTTLCache[string, []GameSearchResult](1000, 0),
+		cache:     cache.NewTTLCache[string, []GameSearchResult](1000, 0),
+		iconCache: cache.NewTTLCache[string, ActivityIconResult](2000, 0),
 	}
 }
 
@@ -101,6 +129,254 @@ func findSteamIcon(name string, steamMatches map[string]string) string {
 	return ""
 }
 
+func upgradeITunesArtwork(item itunesSearchItem) string {
+	if u := strings.TrimSpace(item.ArtworkUrl512); u != "" {
+		return u
+	}
+	u := strings.TrimSpace(item.ArtworkUrl100)
+	if u == "" {
+		return ""
+	}
+	return strings.Replace(u, "100x100bb", "512x512bb", 1)
+}
+
+func pickBestITunesIcon(query string, items []itunesSearchItem) (string, string) {
+	normQuery := normalizeGameTitle(query)
+	if normQuery == "" || len(items) == 0 {
+		return "", ""
+	}
+
+	// 1. Exact normalized title match
+	for _, item := range items {
+		art := upgradeITunesArtwork(item)
+		if art == "" {
+			continue
+		}
+		if normalizeGameTitle(item.TrackName) == normQuery {
+			return item.TrackName, art
+		}
+	}
+
+	// 2. Strict token overlap (all query tokens present, Jaccard >= 0.75)
+	queryTokens := strings.Fields(normQuery)
+	if len(queryTokens) == 0 {
+		return "", ""
+	}
+	querySet := make(map[string]struct{}, len(queryTokens))
+	for _, t := range queryTokens {
+		querySet[t] = struct{}{}
+	}
+
+	bestScore := 0.0
+	bestName := ""
+	bestArt := ""
+
+	for _, item := range items {
+		art := upgradeITunesArtwork(item)
+		if art == "" {
+			continue
+		}
+		normCand := normalizeGameTitle(item.TrackName)
+		if normCand == "" {
+			continue
+		}
+		candTokens := strings.Fields(normCand)
+		candSet := make(map[string]struct{}, len(candTokens))
+		for _, t := range candTokens {
+			candSet[t] = struct{}{}
+		}
+
+		allPresent := true
+		for t := range querySet {
+			if _, ok := candSet[t]; !ok {
+				allPresent = false
+				break
+			}
+		}
+		if !allPresent {
+			continue
+		}
+
+		jaccard := float64(len(querySet)) / float64(len(candSet))
+		if jaccard >= 0.75 && jaccard > bestScore {
+			bestScore = jaccard
+			bestName = item.TrackName
+			bestArt = art
+		}
+	}
+
+	return bestName, bestArt
+}
+
+func validateSquareImageBytes(data []byte) bool {
+	if len(data) < 16 {
+		return false
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width < 32 || cfg.Height < 32 {
+		return false
+	}
+	ratio := float64(cfg.Width) / float64(cfg.Height)
+	return ratio >= 0.80 && ratio <= 1.25
+}
+
+func (h *GameHandler) isSquareLogoImage(ctx context.Context, imageURL string) bool {
+	if imageURL == "" {
+		return false
+	}
+	if strings.HasPrefix(imageURL, "/assets/") {
+		return true
+	}
+	if !strings.HasPrefix(imageURL, "https://") && !strings.HasPrefix(imageURL, "http://") {
+		return false
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, imageURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL()))
+	req.Header.Set("Range", "bytes=0-65535")
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		return false
+	}
+	headBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if err != nil {
+		return false
+	}
+	return validateSquareImageBytes(headBytes)
+}
+
+func (h *GameHandler) fetchSteamApps(ctx context.Context, query string) (map[string]string, []GameSearchResult) {
+	steamMatches := make(map[string]string)
+	steamResults := make([]GameSearchResult, 0)
+
+	userAgent := fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL())
+	steamReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://steamcommunity.com/actions/SearchApps/"+url.PathEscape(query), nil)
+	if err != nil {
+		return steamMatches, steamResults
+	}
+	steamReq.Header.Set("User-Agent", userAgent)
+	sResp, sErr := h.client.Do(steamReq)
+	if sErr != nil {
+		return steamMatches, steamResults
+	}
+	defer sResp.Body.Close()
+
+	if sResp.StatusCode != http.StatusOK {
+		return steamMatches, steamResults
+	}
+
+	var sItems []steamSearchItem
+	body, rErr := io.ReadAll(io.LimitReader(sResp.Body, 256*1024))
+	if rErr != nil || json.Unmarshal(body, &sItems) != nil {
+		return steamMatches, steamResults
+	}
+
+	for idx, item := range sItems {
+		if item.Name != "" && item.Icon != "" {
+			normName := normalizeGameTitle(item.Name)
+			if normName != "" {
+				if _, exists := steamMatches[normName]; !exists {
+					steamMatches[normName] = item.Icon
+				}
+			}
+			if idx < 10 {
+				steamResults = append(steamResults, GameSearchResult{
+					ID:              1000000 + idx,
+					Name:            item.Name,
+					Slug:            strings.ReplaceAll(normName, " ", "-"),
+					BackgroundImage: item.Logo,
+					IconURL:         item.Icon,
+				})
+			}
+		}
+	}
+
+	return steamMatches, steamResults
+}
+
+func (h *GameHandler) searchITunesIcon(ctx context.Context, query string) (string, string) {
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+
+	endpoint := fmt.Sprintf(
+		"https://itunes.apple.com/search?term=%s&entity=software&limit=8",
+		url.QueryEscape(query),
+	)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", ""
+	}
+	req.Header.Set("User-Agent", fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL()))
+
+	resp, err := h.client.Do(req)
+	if err != nil {
+		return "", ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", ""
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return "", ""
+	}
+
+	var parsed itunesSearchResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", ""
+	}
+
+	return pickBestITunesIcon(query, parsed.Results)
+}
+
+func (h *GameHandler) dbLookupActivityIcon(ctx context.Context, normName string) (ActivityIconResult, bool) {
+	if h.db == nil || h.db.Pool == nil || normName == "" {
+		return ActivityIconResult{}, false
+	}
+	var res ActivityIconResult
+	err := h.db.Pool.QueryRow(
+		ctx,
+		`SELECT display_name, icon_url, source, verified FROM activity_icons WHERE normalized_name = $1`,
+		normName,
+	).Scan(&res.Name, &res.IconURL, &res.Source, &res.Verified)
+	if err != nil || res.IconURL == "" {
+		return ActivityIconResult{}, false
+	}
+	return res, true
+}
+
+func (h *GameHandler) dbSaveActivityIcon(ctx context.Context, normName string, res ActivityIconResult) {
+	if h.db == nil || h.db.Pool == nil || normName == "" || res.IconURL == "" {
+		return
+	}
+	_, _ = h.db.Pool.Exec(
+		ctx,
+		`INSERT INTO activity_icons (normalized_name, display_name, icon_url, source, verified, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+		 ON CONFLICT (normalized_name) DO UPDATE
+		 SET display_name = EXCLUDED.display_name,
+		     icon_url = EXCLUDED.icon_url,
+		     source = EXCLUDED.source,
+		     updated_at = CURRENT_TIMESTAMP
+		 WHERE activity_icons.verified = FALSE`,
+		normName, res.Name, res.IconURL, res.Source, res.Verified,
+	)
+}
+
 func rankGameResults(query string, results []GameSearchResult) {
 	normQuery := normalizeGameTitle(query)
 	if normQuery == "" || len(results) <= 1 {
@@ -122,6 +398,87 @@ func rankGameResults(query string, results []GameSearchResult) {
 	sort.SliceStable(results, func(i, j int) bool {
 		return score(results[i].Name) > score(results[j].Name)
 	})
+}
+
+// ResolveGameIcon handles GET /api/games/icon?name=<game>
+// Resolution order: RAM cache -> PostgreSQL activity_icons -> local override -> Steam (1:1) -> iTunes Search API (1:1).
+func (h *GameHandler) ResolveGameIcon(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		name = strings.TrimSpace(r.URL.Query().Get("q"))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+
+	normName := normalizeGameTitle(name)
+	if normName == "" {
+		_ = json.NewEncoder(w).Encode(ActivityIconResult{Name: name})
+		return
+	}
+
+	// 1. In-memory cache
+	if cached, found := h.iconCache.Get(normName); found {
+		_ = json.NewEncoder(w).Encode(cached)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+
+	// 2. PostgreSQL persistent catalog (checked before any external API)
+	if dbRes, found := h.dbLookupActivityIcon(ctx, normName); found {
+		h.iconCache.Set(normName, dbRes, 6*time.Hour)
+		_ = json.NewEncoder(w).Encode(dbRes)
+		return
+	}
+
+	// 3. Curated local asset overrides
+	if normName == "minecraft" {
+		res := ActivityIconResult{
+			Name:     "Minecraft",
+			IconURL:  "/assets/minecraft.webp",
+			Source:   "manual",
+			Verified: true,
+		}
+		h.dbSaveActivityIcon(ctx, normName, res)
+		h.iconCache.Set(normName, res, 6*time.Hour)
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	// 4. Steam exact normalized title match + square logo check
+	steamMatches, _ := h.fetchSteamApps(ctx, name)
+	if steamIcon := findSteamIcon(name, steamMatches); steamIcon != "" && h.isSquareLogoImage(ctx, steamIcon) {
+		res := ActivityIconResult{
+			Name:     name,
+			IconURL:  steamIcon,
+			Source:   "steam",
+			Verified: false,
+		}
+		h.dbSaveActivityIcon(ctx, normName, res)
+		h.iconCache.Set(normName, res, 6*time.Hour)
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	// 5. iTunes Search API (official 512x512 square logos, free, no API key) + square logo check
+	if _, itunesIcon := h.searchITunesIcon(ctx, name); itunesIcon != "" && h.isSquareLogoImage(ctx, itunesIcon) {
+		res := ActivityIconResult{
+			Name:     name,
+			IconURL:  itunesIcon,
+			Source:   "itunes",
+			Verified: false,
+		}
+		h.dbSaveActivityIcon(ctx, normName, res)
+		h.iconCache.Set(normName, res, 6*time.Hour)
+		_ = json.NewEncoder(w).Encode(res)
+		return
+	}
+
+	// Negative cache for 15 minutes so unknown apps don't hammer external APIs
+	miss := ActivityIconResult{Name: name}
+	h.iconCache.Set(normName, miss, 15*time.Minute)
+	_ = json.NewEncoder(w).Encode(miss)
 }
 
 func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
@@ -149,43 +506,8 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	// 2. Query Steam Search dynamically for real-time game icons
-	steamMatches := make(map[string]string)
-	steamResults := make([]GameSearchResult, 0)
-
+	steamMatches, steamResults := h.fetchSteamApps(ctx, query)
 	userAgent := fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL())
-	steamReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://steamcommunity.com/actions/SearchApps/"+url.PathEscape(query), nil)
-	if err == nil {
-		steamReq.Header.Set("User-Agent", userAgent)
-		if sResp, sErr := h.client.Do(steamReq); sErr == nil {
-			defer sResp.Body.Close()
-			if sResp.StatusCode == http.StatusOK {
-				var sItems []steamSearchItem
-				if body, rErr := io.ReadAll(io.LimitReader(sResp.Body, 256*1024)); rErr == nil {
-					if err := json.Unmarshal(body, &sItems); err == nil {
-						for idx, item := range sItems {
-							if item.Name != "" && item.Icon != "" {
-								normName := normalizeGameTitle(item.Name)
-								if normName != "" {
-									if _, exists := steamMatches[normName]; !exists {
-										steamMatches[normName] = item.Icon
-									}
-								}
-								if idx < 10 {
-									steamResults = append(steamResults, GameSearchResult{
-										ID:              1000000 + idx,
-										Name:            item.Name,
-										Slug:            strings.ReplaceAll(normName, " ", "-"),
-										BackgroundImage: item.Logo,
-										IconURL:         item.Icon,
-									})
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
 
 	results := make([]GameSearchResult, 0)
 
@@ -237,8 +559,14 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 									}
 								}
 
-								// Resolve square icon dynamically from Steam match if available, fallback to RAWG background
-								resolvedIcon := findSteamIcon(item.Name, steamMatches)
+								// Prefer persistent DB logo -> exact Steam icon -> RAWG background
+								resolvedIcon := ""
+								if dbIcon, ok := h.dbLookupActivityIcon(ctx, normalizeGameTitle(item.Name)); ok {
+									resolvedIcon = dbIcon.IconURL
+								}
+								if resolvedIcon == "" {
+									resolvedIcon = findSteamIcon(item.Name, steamMatches)
+								}
 								if resolvedIcon == "" {
 									resolvedIcon = item.BackgroundImage
 								}

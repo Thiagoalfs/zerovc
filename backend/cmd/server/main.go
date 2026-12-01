@@ -131,7 +131,7 @@ func main() {
 	go tempCleaner.Start(context.Background())
 
 	rawgAPIKey := getEnv("RAWG_API_KEY", "")
-	gameHandler := handlers.NewGameHandler(rawgAPIKey)
+	gameHandler := handlers.NewGameHandler(db, rawgAPIKey)
 	klipyAPIKey := getEnv("KLIPY_API_KEY", getEnv("VITE_KLIPY_API_KEY", ""))
 	gifHandler := handlers.NewGIFHandler(klipyAPIKey)
 	e2eeHandler := handlers.NewE2EEHandler(db, hub)
@@ -320,6 +320,7 @@ func main() {
 
 		// Games Database Search (RAWG)
 		r.With(searchLimiter.Middleware).Get("/api/games/search", gameHandler.SearchGames)
+		r.With(searchLimiter.Middleware).Get("/api/games/icon", gameHandler.ResolveGameIcon)
 
 		// GIF Database Search & Trending (Klipy API Proxy)
 		gifSearchLimiter := ratelimit.NewUserRateLimiter(45, 45.0/60.0, "Você está buscando GIFs muito rápido. Aguarde um instante.")

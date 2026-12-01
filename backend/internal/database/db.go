@@ -303,6 +303,19 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_conv ON e2ee_room_keys (conversation_id)")
 	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_e2ee_room_keys_session ON e2ee_room_keys (session_id)")
 
+	// Ensure persistent activity/game icon cache table exists
+	db.execMigration(ctx, `
+		CREATE TABLE IF NOT EXISTS activity_icons (
+			normalized_name TEXT PRIMARY KEY,
+			display_name TEXT NOT NULL,
+			icon_url TEXT NOT NULL,
+			source VARCHAR(32) NOT NULL DEFAULT 'itunes',
+			verified BOOLEAN NOT NULL DEFAULT FALSE,
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+		)
+	`)
+
 	log.Println("Database schema migration executed successfully")
 	return nil
 }

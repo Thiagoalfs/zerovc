@@ -1,6 +1,21 @@
 package handlers
 
-import "testing"
+import (
+	"bytes"
+	"image"
+	"image/png"
+	"testing"
+)
+
+func makePNGBytes(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("failed to encode test png: %v", err)
+	}
+	return buf.Bytes()
+}
 
 func TestGameTitleNormalizationAndSteamMatch(t *testing.T) {
 	if got := normalizeGameTitle("Counter-Strike 2™"); got != "counter strike 2" {
@@ -37,5 +52,39 @@ func TestGameRankResultsPrioritizesExactMatch(t *testing.T) {
 	}
 	if results[1].Name != "Elden Ring: Shadow of the Erdtree" {
 		t.Fatalf("expected prefix match second, got %q", results[1].Name)
+	}
+}
+
+func TestGameITunesStrictMatch(t *testing.T) {
+	items := []itunesSearchItem{
+		{TrackName: "Guide for Roblox Skins", ArtworkUrl512: "https://itunes/guide.jpg"},
+		{TrackName: "Roblox", ArtworkUrl100: "https://itunes/100x100bb.jpg"},
+	}
+
+	name, icon := pickBestITunesIcon("Roblox", items)
+	if name != "Roblox" || icon != "https://itunes/512x512bb.jpg" {
+		t.Fatalf("expected upgraded Roblox icon, got name=%q icon=%q", name, icon)
+	}
+
+	// Ensure unrelated apps are rejected
+	if _, bad := pickBestITunesIcon("Visual Studio Code", items); bad != "" {
+		t.Fatalf("expected no match for Visual Studio Code, got %q", bad)
+	}
+}
+
+func TestGameValidateSquareImageBytes(t *testing.T) {
+	square := makePNGBytes(t, 512, 512)
+	if !validateSquareImageBytes(square) {
+		t.Fatalf("expected 512x512 PNG to pass square logo validation")
+	}
+
+	wide := makePNGBytes(t, 1280, 720)
+	if validateSquareImageBytes(wide) {
+		t.Fatalf("expected 1280x720 16:9 screenshot to be rejected")
+	}
+
+	tiny := makePNGBytes(t, 16, 16)
+	if validateSquareImageBytes(tiny) {
+		t.Fatalf("expected 16x16 tiny image to be rejected")
 	}
 }

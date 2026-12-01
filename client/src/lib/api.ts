@@ -956,6 +956,10 @@ export const api = {
       const q = new URLSearchParams({ q: query });
       return request<GameSearchResult[]>(`/games/search?${q.toString()}`);
     },
+    resolveIcon: (name: string) => {
+      const q = new URLSearchParams({ name });
+      return request<{ name: string; icon_url?: string; source?: string; verified: boolean }>(`/games/icon?${q.toString()}`);
+    },
   },
   gifs: {
     trending: (perPage = 24, page = 1) => {
