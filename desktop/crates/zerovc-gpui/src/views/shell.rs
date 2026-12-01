@@ -1,21 +1,37 @@
 use gpui::{
-    div, px, rgb, rgba, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, rgb, rgba, AnyElement, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, Styled,
+    Subscription, Window,
 };
-use zerovc_core::types::ChannelType;
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
+use crate::modals::recovery_key::RecoveryKeyModal;
+use crate::modals::screenshare::ScreenShareModal;
+use crate::modals::server_settings::{
+    CreateChannelModal, CreateServerModal, InviteModal, ServerSettingsModal,
+};
+use crate::modals::settings::SettingsModal;
+use crate::modals::user_profile::UserProfileModal;
 use crate::theme::{
-    avatar_circle, handle_text_input_key, pill_badge, status_label, BG_ACTIVE, BG_DARK,
-    BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED,
-    SPEAKING_GREEN, STREAMER_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    pill_badge, BG_DARKER, BG_DARKEST, BORDER_SUBTLE, STREAMER_PURPLE, TEXT_PRIMARY,
 };
 use crate::views::auth::AuthView;
 use crate::views::chat::ConversationView;
 use crate::views::friends::FriendsView;
 use crate::views::sidebar::{ChannelList, DMChannelList, MemberList, ServerList, UserBar};
 use crate::views::titlebar::TitleBar;
+use crate::views::voice::{IncomingCallOverlay, VoiceFloatingPiP, VoiceStageView};
+
+enum CachedModalEntity {
+    ScreenShare(Entity<ScreenShareModal>),
+    Settings(Entity<SettingsModal>),
+    ServerSettings(Entity<ServerSettingsModal>),
+    UserProfile(Entity<UserProfileModal>),
+    RecoveryKey(Entity<RecoveryKeyModal>),
+    CreateServer(Entity<CreateServerModal>),
+    CreateChannel(Entity<CreateChannelModal>),
+    Invite(Entity<InviteModal>),
+}
 
 pub struct MainShell {
     bridge: Entity<AppBridge>,
@@ -28,9 +44,12 @@ pub struct MainShell {
     user_bar: Entity<UserBar>,
     friends_view: Entity<FriendsView>,
     conversation_view: Entity<ConversationView>,
-    modal_input: String,
-    modal_channel_type: ChannelType,
-    modal_focus: FocusHandle,
+    voice_stage_view: Entity<VoiceStageView>,
+    voice_floating_pip: Entity<VoiceFloatingPiP>,
+    incoming_call_overlay: Entity<IncomingCallOverlay>,
+    cached_modal_key: Option<ActiveModal>,
+    cached_modal: Option<CachedModalEntity>,
+    backdrop_focus: FocusHandle,
     _sub: Subscription,
 }
 
@@ -45,11 +64,12 @@ impl MainShell {
         let user_bar = cx.new(|cx| UserBar::new(bridge.clone(), cx));
         let friends_view = cx.new(|cx| FriendsView::new(bridge.clone(), cx));
         let conversation_view = cx.new(|cx| ConversationView::new(bridge.clone(), cx));
+        let voice_stage_view = cx.new(|cx| VoiceStageView::new(bridge.clone(), cx));
+        let voice_floating_pip = cx.new(|cx| VoiceFloatingPiP::new(bridge.clone(), cx));
+        let incoming_call_overlay = cx.new(|cx| IncomingCallOverlay::new(bridge.clone(), cx));
 
-        let sub = cx.observe(&bridge, |this, b, cx| {
-            if b.read(cx).active_modal.is_none() {
-                this.modal_input.clear();
-            }
+        let sub = cx.observe(&bridge, |this, _, cx| {
+            this.sync_active_modal(cx);
             cx.notify();
         });
 
@@ -64,11 +84,75 @@ impl MainShell {
             user_bar,
             friends_view,
             conversation_view,
-            modal_input: String::new(),
-            modal_channel_type: ChannelType::Text,
-            modal_focus: cx.focus_handle(),
+            voice_stage_view,
+            voice_floating_pip,
+            incoming_call_overlay,
+            cached_modal_key: None,
+            cached_modal: None,
+            backdrop_focus: cx.focus_handle(),
             _sub: sub,
         }
+    }
+
+    fn sync_active_modal(&mut self, cx: &mut Context<Self>) {
+        let (active_modal, active_guild_id) = {
+            let b = self.bridge.read(cx);
+            (
+                b.active_modal.clone(),
+                b.active_guild().map(|g| g.id.clone()).unwrap_or_default(),
+            )
+        };
+
+        if self.cached_modal_key == active_modal {
+            return;
+        }
+
+        self.cached_modal_key = active_modal.clone();
+        self.cached_modal = active_modal.map(|modal| match modal {
+            ActiveModal::ScreenShare => {
+                CachedModalEntity::ScreenShare(cx.new(|cx| {
+                    ScreenShareModal::new(self.bridge.clone(), cx)
+                }))
+            }
+            ActiveModal::Settings => {
+                CachedModalEntity::Settings(cx.new(|cx| {
+                    SettingsModal::new(self.bridge.clone(), cx)
+                }))
+            }
+            ActiveModal::ServerSettings => {
+                let gid = active_guild_id.clone();
+                CachedModalEntity::ServerSettings(cx.new(|cx| {
+                    ServerSettingsModal::new(self.bridge.clone(), gid, cx)
+                }))
+            }
+            ActiveModal::UserProfile(user) => {
+                CachedModalEntity::UserProfile(cx.new(|cx| {
+                    UserProfileModal::new(self.bridge.clone(), user, cx)
+                }))
+            }
+            ActiveModal::RecoveryKey => {
+                CachedModalEntity::RecoveryKey(cx.new(|cx| {
+                    RecoveryKeyModal::new(self.bridge.clone(), cx)
+                }))
+            }
+            ActiveModal::CreateServer => {
+                CachedModalEntity::CreateServer(cx.new(|cx| {
+                    CreateServerModal::new(self.bridge.clone(), cx)
+                }))
+            }
+            ActiveModal::CreateChannel => {
+                let gid = active_guild_id.clone();
+                CachedModalEntity::CreateChannel(cx.new(|cx| {
+                    CreateChannelModal::new(self.bridge.clone(), gid, cx)
+                }))
+            }
+            ActiveModal::Invite => {
+                let gid = active_guild_id.clone();
+                CachedModalEntity::Invite(cx.new(|cx| {
+                    InviteModal::new(self.bridge.clone(), gid, cx)
+                }))
+            }
+        });
     }
 
     fn render_streamer_banner(apps: &[String]) -> Div {
@@ -101,500 +185,12 @@ impl MainShell {
             )
     }
 
-    fn render_modal_overlay(
-        &mut self,
-        modal: ActiveModal,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (modal_err, invite_code, active_guild, current_user) = {
-            let b = self.bridge.read(cx);
-            (
-                b.modal_error.clone(),
-                b.invite_code_preview.clone(),
-                b.active_guild().cloned(),
-                b.snapshot.current_user.clone(),
-            )
-        };
-
+    fn wrap_card_backdrop(&self, card: AnyElement, _cx: &mut Context<Self>) -> AnyElement {
         let bridge_close = self.bridge.clone();
-        let bridge_close_x = self.bridge.clone();
-
-        let (title, body): (&str, Div) = match modal {
-            ActiveModal::CreateServer => {
-                let focus = self.modal_focus.clone();
-                let focused = focus.is_focused(window);
-                let placeholder = if self.modal_input.is_empty() {
-                    "Nome do servidor".to_string()
-                } else {
-                    self.modal_input.clone()
-                };
-                let is_empty = self.modal_input.is_empty();
-
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_MUTED))
-                            .text_xs()
-                            .child("Dê um nome ao seu novo servidor ZeroVC."),
-                    )
-                    .child(
-                        div()
-                            .id("modal-create-server-input")
-                            .track_focus(&focus)
-                            .h(px(40.0))
-                            .px(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
-                            .border_1()
-                            .border_color(if focused {
-                                rgb(BRAND)
-                            } else {
-                                rgba(BORDER_SUBTLE)
-                            })
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .text_color(if is_empty {
-                                rgb(TEXT_MUTED)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                                window.focus(&focus);
-                            })
-                            .on_key_down(cx.listener(|this, ev, _, cx| {
-                                if handle_text_input_key(&mut this.modal_input, ev) {
-                                    let name = this.modal_input.clone();
-                                    this.bridge.update(cx, |b, cx| b.create_guild(name, cx));
-                                } else {
-                                    cx.notify();
-                                }
-                            }))
-                            .child(placeholder),
-                    )
-                    .child(
-                        div()
-                            .id("modal-create-server-submit")
-                            .h(px(38.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let name = this.modal_input.clone();
-                                this.bridge.update(cx, |b, cx| b.create_guild(name, cx));
-                            }))
-                            .child("Criar Servidor"),
-                    );
-                ("Criar Servidor", body)
-            }
-            ActiveModal::CreateChannel => {
-                let focus = self.modal_focus.clone();
-                let focused = focus.is_focused(window);
-                let placeholder = if self.modal_input.is_empty() {
-                    "novo-canal".to_string()
-                } else {
-                    self.modal_input.clone()
-                };
-                let is_empty = self.modal_input.is_empty();
-                let guild_id = active_guild.map(|g| g.id).unwrap_or_default();
-                let is_voice = self.modal_channel_type == ChannelType::Voice;
-
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("modal-ch-type-text")
-                                    .flex_1()
-                                    .h(px(36.0))
-                                    .rounded(px(6.0))
-                                    .bg(if !is_voice { rgb(BG_ACTIVE) } else { rgb(BG_DARKER) })
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.modal_channel_type = ChannelType::Text;
-                                        cx.notify();
-                                    }))
-                                    .child("# Texto"),
-                            )
-                            .child(
-                                div()
-                                    .id("modal-ch-type-voice")
-                                    .flex_1()
-                                    .h(px(36.0))
-                                    .rounded(px(6.0))
-                                    .bg(if is_voice { rgb(BG_ACTIVE) } else { rgb(BG_DARKER) })
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.modal_channel_type = ChannelType::Voice;
-                                        cx.notify();
-                                    }))
-                                    .child("🔊 Voz"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("modal-create-channel-input")
-                            .track_focus(&focus)
-                            .h(px(40.0))
-                            .px(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
-                            .border_1()
-                            .border_color(if focused {
-                                rgb(BRAND)
-                            } else {
-                                rgba(BORDER_SUBTLE)
-                            })
-                            .flex()
-                            .items_center()
-                            .text_sm()
-                            .text_color(if is_empty {
-                                rgb(TEXT_MUTED)
-                            } else {
-                                rgb(TEXT_PRIMARY)
-                            })
-                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
-                                window.focus(&focus);
-                            })
-                            .on_key_down(cx.listener({
-                                let gid = guild_id.clone();
-                                move |this, ev, _, cx| {
-                                    if handle_text_input_key(&mut this.modal_input, ev) {
-                                        let name = this.modal_input.clone();
-                                        let ctype = this.modal_channel_type;
-                                        let gid = gid.clone();
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.create_channel(gid, name, ctype, cx);
-                                        });
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }
-                            }))
-                            .child(placeholder),
-                    )
-                    .child(
-                        div()
-                            .id("modal-create-channel-submit")
-                            .h(px(38.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let name = this.modal_input.clone();
-                                let ctype = this.modal_channel_type;
-                                let gid = guild_id.clone();
-                                this.bridge.update(cx, |b, cx| {
-                                    b.create_channel(gid, name, ctype, cx);
-                                });
-                            }))
-                            .child("Criar Canal"),
-                    );
-                ("Criar Canal", body)
-            }
-            ActiveModal::Invite => {
-                let gid = active_guild.map(|g| g.id).unwrap_or_default();
-                let bridge_gen = self.bridge.clone();
-                let mut body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_MUTED))
-                            .text_xs()
-                            .child("Gere um código de convite para compartilhar com seus amigos."),
-                    );
-                if let Some(code) = invite_code {
-                    body = body.child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
-                            .border_1()
-                            .border_color(rgb(SPEAKING_GREEN))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("Código: {code}")),
-                    );
-                }
-                body = body.child(
-                    div()
-                        .id("modal-gen-invite")
-                        .h(px(38.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(BRAND))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                        .on_click(move |_, _, cx| {
-                            let id = gid.clone();
-                            bridge_gen.update(cx, |b, cx| {
-                                b.generate_invite(id, cx);
-                            });
-                        })
-                        .child("Gerar Convite"),
-                );
-                ("Convidar Pessoas", body)
-            }
-            ActiveModal::UserProfile(user) => {
-                let name = user
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&user.username)
-                    .to_string();
-                let bio = user
-                    .bio
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "Sem biografia.".to_string());
-                let bridge_dm = self.bridge.clone();
-                let is_me = current_user
-                    .as_ref()
-                    .map(|me| me.id == user.id)
-                    .unwrap_or(false);
-                let uid = user.id.clone();
-
-                let mut body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(avatar_circle(
-                                &name,
-                                user.avatar_url.as_deref(),
-                                56.0,
-                                false,
-                                Some(user.status),
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .text_base()
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .text_xs()
-                                            .child(format!(
-                                                "@{} • {}",
-                                                user.username,
-                                                status_label(user.status)
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .text_xs()
-                            .child(bio),
-                    );
-
-                if !is_me {
-                    body = body.child(
-                        div()
-                            .id("modal-profile-dm")
-                            .h(px(36.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                            .on_click(move |_, _, cx| {
-                                let id = uid.clone();
-                                bridge_dm.update(cx, |b, cx| {
-                                    b.open_dm_with_user(id, cx);
-                                });
-                            })
-                            .child("Enviar Mensagem Direta"),
-                    );
-                }
-                ("Perfil do Usuário", body)
-            }
-            ActiveModal::Settings => {
-                let bridge_logout = self.bridge.clone();
-                let user_label = current_user
-                    .map(|u| format!("Conectado como @{}", u.username))
-                    .unwrap_or_else(|| "Configurações".to_string());
-                let body = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .text_xs()
-                            .child(user_label),
-                    )
-                    .child(
-                        div()
-                            .id("modal-settings-logout")
-                            .h(px(38.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(DND_RED))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(move |_, _, cx| {
-                                bridge_logout.update(cx, |b, cx| b.logout(cx));
-                            })
-                            .child("Sair da conta"),
-                    );
-                ("Configurações", body)
-            }
-            ActiveModal::ServerSettings => {
-                let name = active_guild
-                    .map(|g| g.name)
-                    .unwrap_or_else(|| "Servidor".to_string());
-                (
-                    "Configurações do Servidor",
-                    div()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .text_sm()
-                        .child(format!("Servidor ativo: {name}")),
-                )
-            }
-            ActiveModal::ScreenShare => (
-                "Compartilhar Tela",
-                div()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .text_sm()
-                    .child("Selecione uma fonte de vídeo nas configurações de mídia para iniciar o compartilhamento nativo."),
-            ),
-            ActiveModal::RecoveryKey => (
-                "Chave de Recuperação E2EE",
-                div()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .text_sm()
-                    .child("Gerencie o backup criptografado de suas chaves de conversa."),
-            ),
-        };
-
-        let mut card = div()
-            .id("modal-card")
-            .w(px(420.0))
-            .p(px(20.0))
-            .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
-            .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .id("modal-close-x")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(move |_, _, cx| {
-                                bridge_close_x.update(cx, |b, cx| b.close_modal(cx));
-                            })
-                            .child("✕"),
-                    ),
-            )
-            .child(body);
-
-        if let Some(err) = modal_err {
-            card = card.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(rgba(0xda373c22))
-                    .text_color(rgb(DND_RED))
-                    .text_xs()
-                    .child(err),
-            );
-        }
-
+        let bridge_esc = self.bridge.clone();
         div()
             .id("modal-backdrop")
+            .track_focus(&self.backdrop_focus)
             .absolute()
             .inset_0()
             .bg(rgba(0x00000099))
@@ -604,18 +200,54 @@ impl MainShell {
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 bridge_close.update(cx, |b, cx| b.close_modal(cx));
             })
+            .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    bridge_esc.update(cx, |b, cx| b.close_modal(cx));
+                }
+            })
             .child(card)
+            .into_any_element()
+    }
+
+    fn render_active_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.sync_active_modal(cx);
+        let modal = self.cached_modal.as_ref()?;
+        Some(match modal {
+            CachedModalEntity::ScreenShare(entity) => {
+                self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
+            }
+            CachedModalEntity::Settings(entity) => {
+                self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
+            }
+            CachedModalEntity::UserProfile(entity) => {
+                self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
+            }
+            CachedModalEntity::RecoveryKey(entity) => {
+                self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
+            }
+            CachedModalEntity::ServerSettings(entity) => entity.clone().into_any_element(),
+            CachedModalEntity::CreateServer(entity) => entity.clone().into_any_element(),
+            CachedModalEntity::CreateChannel(entity) => entity.clone().into_any_element(),
+            CachedModalEntity::Invite(entity) => entity.clone().into_any_element(),
+        })
     }
 }
 
 impl Render for MainShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_authenticated, active_view, active_modal, streamer_apps, channel_width, member_width) = {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (
+            is_authenticated,
+            active_view,
+            in_voice,
+            streamer_apps,
+            channel_width,
+            member_width,
+        ) = {
             let b = self.bridge.read(cx);
             (
                 b.snapshot.current_user.is_some(),
                 b.active_view.clone(),
-                b.active_modal.clone(),
+                b.snapshot.active_voice_channel_id.is_some(),
                 b.streamer_apps.clone(),
                 (b.snapshot.settings.channel_list_width as f32).clamp(200.0, 340.0),
                 (b.snapshot.settings.member_list_width as f32).clamp(200.0, 320.0),
@@ -634,6 +266,7 @@ impl Render for MainShell {
         }
 
         let is_guild_view = matches!(active_view, ActiveView::GuildChannel { .. });
+        let is_voice_stage = matches!(active_view, ActiveView::VoiceStage);
 
         let center_pane: Div = match active_view {
             ActiveView::Home => div()
@@ -644,13 +277,8 @@ impl Render for MainShell {
             ActiveView::VoiceStage => div()
                 .flex_1()
                 .h_full()
-                .bg(rgb(BG_ELEVATED))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(TEXT_MUTED))
-                .text_sm()
-                .child("Palco de Voz"),
+                .overflow_hidden()
+                .child(self.voice_stage_view.clone()),
             ActiveView::GuildChannel { .. }
             | ActiveView::Dm { .. }
             | ActiveView::DmGroup { .. } => div()
@@ -723,8 +351,26 @@ impl Render for MainShell {
 
         root = root.child(workspace_row);
 
-        if let Some(modal) = active_modal {
-            root = root.child(self.render_modal_overlay(modal, window, cx));
+        if in_voice && !is_voice_stage {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(16.0))
+                    .right(px(16.0))
+                    .child(self.voice_floating_pip.clone()),
+            );
+        }
+
+        root = root.child(
+            div()
+                .absolute()
+                .top(px(48.0))
+                .right(px(16.0))
+                .child(self.incoming_call_overlay.clone()),
+        );
+
+        if let Some(modal_el) = self.render_active_modal(cx) {
+            root = root.child(modal_el);
         }
 
         root

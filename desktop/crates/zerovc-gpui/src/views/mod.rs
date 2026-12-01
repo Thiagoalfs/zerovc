@@ -4,3 +4,4 @@ pub mod friends;
 pub mod shell;
 pub mod sidebar;
 pub mod titlebar;
+pub mod voice;

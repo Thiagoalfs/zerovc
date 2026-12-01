@@ -1,0 +1,844 @@
+use std::sync::Arc;
+
+use gpui::{
+    div, px, rgb, rgba, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window,
+};
+use serde_json::Value;
+use zerovc_core::api::E2eeBackupPayload;
+use zerovc_core::crypto::backup::{
+    decrypt_backup_with_recovery_key, encrypt_backup_with_recovery_key, merge_backup_sessions,
+    BackupSessionItem,
+};
+use zerovc_core::crypto::recovery::{
+    generate_recovery_key, parse_recovery_key, RecoveryKeyData, DEFAULT_BACKUP_SALT,
+};
+
+use crate::bridge::AppBridge;
+use crate::theme::{
+    handle_text_input_key, pill_badge, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED,
+    BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryMode {
+    Generate,
+    Restore,
+}
+
+#[derive(Debug, Clone, Default)]
+struct CloudBackupStatus {
+    checked: bool,
+    exists: bool,
+    key_count: usize,
+}
+
+pub struct RecoveryKeyModal {
+    bridge: Entity<AppBridge>,
+    mode: RecoveryMode,
+    generated_key: Option<RecoveryKeyData>,
+    confirmed_safekeeping: bool,
+    copied: bool,
+    restore_input: String,
+    restore_focus: FocusHandle,
+    is_busy: bool,
+    error_message: Option<String>,
+    success_message: Option<String>,
+    backup_status: CloudBackupStatus,
+    _sub: Subscription,
+}
+
+impl Focusable for RecoveryKeyModal {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.restore_focus.clone()
+    }
+}
+
+impl RecoveryKeyModal {
+    pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
+        let (generated_key, init_err) = match generate_recovery_key() {
+            Ok(data) => (Some(data), None),
+            Err(err) => (None, Some(format!("Falha ao gerar chave: {err}"))),
+        };
+
+        let (core, rt) = {
+            let b = bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+
+        let status_task = rt.spawn(async move { core.api().e2ee_get_backup().await });
+        cx.spawn(async move |this, cx| {
+            let res = status_task.await;
+            let _ = this.update(cx, |modal, cx| {
+                let mut status = CloudBackupStatus {
+                    checked: true,
+                    exists: false,
+                    key_count: 0,
+                };
+                if let Ok(Ok(val)) = res {
+                    if let Some((ct, iv, _, count)) = Self::extract_backup_envelope(&val) {
+                        if !ct.is_empty() && !iv.is_empty() {
+                            status.exists = true;
+                            status.key_count = count;
+                        }
+                    }
+                }
+                modal.backup_status = status;
+                cx.notify();
+            });
+        })
+        .detach();
+
+        let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
+
+        Self {
+            bridge,
+            mode: RecoveryMode::Generate,
+            generated_key,
+            confirmed_safekeeping: false,
+            copied: false,
+            restore_input: String::new(),
+            restore_focus: cx.focus_handle(),
+            is_busy: false,
+            error_message: init_err,
+            success_message: None,
+            backup_status: CloudBackupStatus::default(),
+            _sub: sub,
+        }
+    }
+
+    fn extract_backup_envelope(val: &Value) -> Option<(String, String, String, usize)> {
+        let backup = val.get("backup").unwrap_or(val);
+        let ciphertext = backup
+            .get("ciphertext")
+            .or_else(|| backup.get("backup_ciphertext"))
+            .or_else(|| val.get("ciphertext"))
+            .or_else(|| val.get("backup_ciphertext"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let iv = backup
+            .get("iv")
+            .or_else(|| val.get("iv"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let salt = backup
+            .get("salt")
+            .or_else(|| val.get("salt"))
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_BACKUP_SALT)
+            .to_string();
+        let key_count = backup
+            .get("key_count")
+            .or_else(|| val.get("key_count"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        Some((ciphertext, iv, salt, key_count))
+    }
+
+    fn regenerate_key(&mut self, cx: &mut Context<Self>) {
+        self.error_message = None;
+        self.success_message = None;
+        self.copied = false;
+        self.confirmed_safekeeping = false;
+        match generate_recovery_key() {
+            Ok(data) => self.generated_key = Some(data),
+            Err(err) => self.error_message = Some(format!("Falha ao gerar chave: {err}")),
+        }
+        cx.notify();
+    }
+
+    fn copy_generated_key(&mut self, cx: &mut Context<Self>) {
+        let Some(ref key_data) = self.generated_key else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(key_data.recovery_key.clone()));
+        self.copied = true;
+        self.error_message = None;
+        cx.notify();
+    }
+
+    fn paste_restore_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                self.restore_input = trimmed.to_string();
+                self.error_message = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn create_cloud_backup(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        let Some(ref key_data) = self.generated_key else {
+            self.error_message = Some("Gere uma chave de recuperação primeiro.".to_string());
+            cx.notify();
+            return;
+        };
+        if !self.confirmed_safekeeping {
+            self.error_message = Some(
+                "Confirme que você salvou sua chave de recuperação em um local seguro."
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let recovery_key = key_data.recovery_key.clone();
+        self.is_busy = true;
+        self.error_message = None;
+        self.success_message = None;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+
+        let task = rt.spawn(async move {
+            // Collect local inbound Megolm keys and server-stored room keys
+            let mut sessions: Vec<BackupSessionItem> = Vec::new();
+            if let Ok(entries) = core.store().e2ee_list_entries("megolm_inbound") {
+                for (_key, raw) in entries {
+                    if let Ok(item) = serde_json::from_slice::<BackupSessionItem>(&raw) {
+                        sessions.push(item);
+                    }
+                }
+            }
+            if let Ok(server_keys) = core.api().e2ee_get_my_room_keys().await {
+                let converted: Vec<BackupSessionItem> = server_keys
+                    .into_iter()
+                    .map(|k| BackupSessionItem {
+                        conversation_id: k.conversation_id,
+                        session_id: k.session_id,
+                        session_key: k.session_key,
+                        sender_device_id: k.sender_device_id,
+                        epoch: Some(k.epoch as u64),
+                    })
+                    .collect();
+                sessions = merge_backup_sessions(sessions, converted);
+            }
+
+            // Merge with any existing cloud backup readable by the key
+            if let Ok(existing_val) = core.api().e2ee_get_backup().await {
+                if let Some((ct, iv, salt, _)) = Self::extract_backup_envelope(&existing_val) {
+                    if let Ok(remote) =
+                        decrypt_backup_with_recovery_key(&ct, &iv, &salt, &recovery_key)
+                    {
+                        sessions = merge_backup_sessions(sessions, remote);
+                    }
+                }
+            }
+
+            if sessions.is_empty() {
+                return Err(
+                    "Nenhuma sessão criptografada local encontrada para enviar ao backup."
+                        .to_string(),
+                );
+            }
+
+            let rk_for_encrypt = recovery_key.clone();
+            let encrypted = tokio::task::spawn_blocking(move || {
+                encrypt_backup_with_recovery_key(&sessions, &rk_for_encrypt, None)
+                    .map_err(|e| format!("Falha ao criptografar backup: {e}"))
+            })
+            .await
+            .map_err(|e| format!("Erro interno: {e}"))??;
+
+            let payload = E2eeBackupPayload {
+                ciphertext: Some(encrypted.ciphertext),
+                backup_ciphertext: Some(encrypted.backup_ciphertext),
+                iv: encrypted.iv,
+                salt: Some(encrypted.salt),
+                key_count: Some(encrypted.key_count as u32),
+                version: encrypted.version,
+                backup_public_key: None,
+                wrapped_private_key: None,
+            };
+
+            core.api()
+                .e2ee_upload_backup(&payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<usize, String>(encrypted.key_count)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_busy = false;
+                match res {
+                    Ok(Ok(count)) => {
+                        modal.backup_status = CloudBackupStatus {
+                            checked: true,
+                            exists: true,
+                            key_count: count,
+                        };
+                        modal.success_message = Some(format!(
+                            "Backup ativado com sucesso! {count} chave(s) de conversa protegidas na nuvem."
+                        ));
+                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => modal.error_message = Some(err),
+                    Err(err) => modal.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn restore_cloud_backup(&mut self, cx: &mut Context<Self>) {
+        if self.is_busy {
+            return;
+        }
+        let recovery_key = self.restore_input.trim().to_string();
+        if recovery_key.is_empty() {
+            self.error_message = Some("Informe a chave de recuperação (ZVC-...).".to_string());
+            cx.notify();
+            return;
+        }
+        if let Err(err) = parse_recovery_key(&recovery_key) {
+            self.error_message = Some(format!("Chave de recuperação inválida: {err}"));
+            cx.notify();
+            return;
+        }
+
+        self.is_busy = true;
+        self.error_message = None;
+        self.success_message = None;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+
+        let task = rt.spawn(async move {
+            let backup_val = core
+                .api()
+                .e2ee_get_backup()
+                .await
+                .map_err(|e| format!("Falha ao obter backup do servidor: {e}"))?;
+
+            let (ciphertext, iv, salt, _) = Self::extract_backup_envelope(&backup_val)
+                .filter(|(ct, iv, _, _)| !ct.is_empty() && !iv.is_empty())
+                .ok_or_else(|| "Nenhum backup de chaves encontrado na sua conta.".to_string())?;
+
+            let rk = recovery_key.clone();
+            let sessions = tokio::task::spawn_blocking(move || {
+                decrypt_backup_with_recovery_key(&ciphertext, &iv, &salt, &rk)
+                    .map_err(|_| "Chave de recuperação incorreta ou backup corrompido.".to_string())
+            })
+            .await
+            .map_err(|e| format!("Erro interno na descriptografia: {e}"))??;
+
+            let mut restored_count = 0usize;
+            for item in &sessions {
+                if !item.conversation_id.is_empty()
+                    && !item.session_id.is_empty()
+                    && !item.session_key.is_empty()
+                {
+                    if let Ok(bytes) = serde_json::to_vec(item) {
+                        if core
+                            .store()
+                            .e2ee_set("megolm_inbound", &item.session_id, &bytes)
+                            .is_ok()
+                        {
+                            restored_count += 1;
+                        }
+                    }
+                }
+            }
+
+            Ok::<usize, String>(restored_count)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_busy = false;
+                match res {
+                    Ok(Ok(count)) => {
+                        modal.success_message = Some(format!(
+                            "Backup restaurado! {count} sessão(ões) criptografada(s) importada(s) localmente."
+                        ));
+                    }
+                    Ok(Err(err)) => modal.error_message = Some(err),
+                    Err(err) => modal.error_message = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_mode_tabs(&self, cx: &mut Context<Self>) -> Div {
+        let is_gen = self.mode == RecoveryMode::Generate;
+        div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("recovery-tab-generate")
+                    .flex_1()
+                    .h(px(36.0))
+                    .rounded(px(8.0))
+                    .bg(if is_gen {
+                        rgb(BG_ACTIVE)
+                    } else {
+                        rgb(BG_DARKER)
+                    })
+                    .border_1()
+                    .border_color(if is_gen {
+                        rgb(BRAND)
+                    } else {
+                        rgba(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mode = RecoveryMode::Generate;
+                        this.error_message = None;
+                        this.success_message = None;
+                        cx.notify();
+                    }))
+                    .child("Gerar Chave"),
+            )
+            .child(
+                div()
+                    .id("recovery-tab-restore")
+                    .flex_1()
+                    .h(px(36.0))
+                    .rounded(px(8.0))
+                    .bg(if !is_gen {
+                        rgb(BG_ACTIVE)
+                    } else {
+                        rgb(BG_DARKER)
+                    })
+                    .border_1()
+                    .border_color(if !is_gen {
+                        rgb(BRAND)
+                    } else {
+                        rgba(BORDER_SUBTLE)
+                    })
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.mode = RecoveryMode::Restore;
+                        this.error_message = None;
+                        this.success_message = None;
+                        window.focus(&this.restore_focus);
+                        cx.notify();
+                    }))
+                    .child("Restaurar Backup"),
+            )
+    }
+
+    fn render_generate_mode(&self, cx: &mut Context<Self>) -> Div {
+        let key_str = self
+            .generated_key
+            .as_ref()
+            .map(|k| k.recovery_key.clone())
+            .unwrap_or_else(|| "Indisponível".to_string());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(rgba(0xf0b2321a))
+                    .border_1()
+                    .border_color(rgba(0xf0b23244))
+                    .text_color(rgb(IDLE_YELLOW))
+                    .text_xs()
+                    .child("Guarde esta chave em um gerenciador de senhas ou local seguro. Sem ela, mensagens criptografadas antigas não poderão ser recuperadas em novos dispositivos."),
+            )
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(BG_DARKEST))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("SUA CHAVE DE RECUPERAÇÃO"),
+                            )
+                            .child(
+                                div()
+                                    .id("recovery-regenerate-btn")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(BG_ELEVATED))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.regenerate_key(cx);
+                                    }))
+                                    .child("↻ Nova Chave"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKER))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .child(key_str),
+                    )
+                    .child(
+                        div()
+                            .id("recovery-copy-btn")
+                            .h(px(36.0))
+                            .rounded(px(8.0))
+                            .bg(if self.copied {
+                                rgb(SPEAKING_GREEN)
+                            } else {
+                                rgb(BG_ELEVATED)
+                            })
+                            .hover(|s| {
+                                if self.copied {
+                                    s.bg(rgb(SPEAKING_GREEN))
+                                } else {
+                                    s.bg(rgb(BG_HOVER))
+                                }
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_generated_key(cx);
+                            }))
+                            .child(if self.copied {
+                                "✓ Copiada para a Área de Transferência"
+                            } else {
+                                "Copiar Chave"
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("recovery-confirm-check")
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BG_DARKER))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirmed_safekeeping = !this.confirmed_safekeeping;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .rounded(px(4.0))
+                            .bg(if self.confirmed_safekeeping {
+                                rgb(SPEAKING_GREEN)
+                            } else {
+                                rgb(BG_DARKEST)
+                            })
+                            .border_1()
+                            .border_color(if self.confirmed_safekeeping {
+                                rgb(SPEAKING_GREEN)
+                            } else {
+                                rgba(BORDER_SUBTLE)
+                            })
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(if self.confirmed_safekeeping { "✓" } else { "" }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_xs()
+                            .child("Confirmo que salvei esta chave de recuperação em um local seguro."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("recovery-activate-backup")
+                    .h(px(38.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BRAND))
+                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.create_cloud_backup(cx);
+                    }))
+                    .child(if self.is_busy {
+                        "Criptografando e enviando..."
+                    } else {
+                        "Ativar Backup Criptografado na Nuvem"
+                    }),
+            )
+    }
+
+    fn render_restore_mode(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let focus = self.restore_focus.clone();
+        let focused = focus.is_focused(window);
+        let is_empty = self.restore_input.is_empty();
+        let display = if is_empty {
+            "ZVC-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX".to_string()
+        } else {
+            self.restore_input.clone()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_xs()
+                    .child("Informe sua chave de recuperação (formato ZVC-...) para descriptografar e restaurar suas chaves de conversa armazenadas na nuvem."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("recovery-restore-input")
+                            .track_focus(&focus)
+                            .flex_1()
+                            .h(px(40.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKEST))
+                            .border_1()
+                            .border_color(if focused {
+                                rgb(BRAND)
+                            } else {
+                                rgba(BORDER_SUBTLE)
+                            })
+                            .flex()
+                            .items_center()
+                            .text_xs()
+                            .text_color(if is_empty {
+                                rgb(TEXT_MUTED)
+                            } else {
+                                rgb(TEXT_PRIMARY)
+                            })
+                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                                window.focus(&focus);
+                            })
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.modifiers.control
+                                    && ev.keystroke.key.eq_ignore_ascii_case("v")
+                                {
+                                    this.paste_restore_key(cx);
+                                    return;
+                                }
+                                if handle_text_input_key(&mut this.restore_input, ev) {
+                                    this.restore_cloud_backup(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(display),
+                    )
+                    .child(
+                        div()
+                            .id("recovery-paste-btn")
+                            .h(px(40.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_ELEVATED))
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste_restore_key(cx);
+                            }))
+                            .child("Colar"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("recovery-restore-submit")
+                    .h(px(38.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BRAND))
+                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.restore_cloud_backup(cx);
+                    }))
+                    .child(if self.is_busy {
+                        "Restaurando backup..."
+                    } else {
+                        "Restaurar Backup E2EE"
+                    }),
+            )
+    }
+}
+
+impl Render for RecoveryKeyModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status_badge = if !self.backup_status.checked {
+            pill_badge("Verificando...", BG_ACTIVE, TEXT_MUTED)
+        } else if self.backup_status.exists {
+            pill_badge(
+                format!("Backup: {} chave(s)", self.backup_status.key_count),
+                SPEAKING_GREEN,
+                TEXT_PRIMARY,
+            )
+        } else {
+            pill_badge("Sem backup na nuvem", BG_ACTIVE, TEXT_SECONDARY)
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Chave de Recuperação E2EE"),
+                    )
+                    .child(status_badge),
+            )
+            .child(
+                div()
+                    .id("recovery-modal-close")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(TEXT_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                    }))
+                    .child("✕"),
+            );
+
+        let body = match self.mode {
+            RecoveryMode::Generate => self.render_generate_mode(cx),
+            RecoveryMode::Restore => self.render_restore_mode(window, cx),
+        };
+
+        let mut card = div()
+            .id("recovery-key-modal-card")
+            .w(px(480.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .bg(rgb(BG_DARK))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(self.render_mode_tabs(cx))
+            .child(body);
+
+        if let Some(err) = &self.error_message {
+            card = card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xda373c22))
+                    .text_color(rgb(DND_RED))
+                    .text_xs()
+                    .child(err.clone()),
+            );
+        }
+
+        if let Some(ok) = &self.success_message {
+            card = card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x23a55a22))
+                    .text_color(rgb(SPEAKING_GREEN))
+                    .text_xs()
+                    .child(ok.clone()),
+            );
+        }
+
+        card
+    }
+}
