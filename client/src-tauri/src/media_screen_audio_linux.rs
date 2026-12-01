@@ -176,9 +176,7 @@ fn run_pipewire_audio_loop(
         .connect(
             Direction::Input,
             None,
-            pw::stream::StreamFlags::AUTOCONNECT.complement()
-                | pw::stream::StreamFlags::MAP_BUFFERS
-                | pw::stream::StreamFlags::RT_PROCESS,
+            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
             &mut params,
         )
         .map_err(|e| format!("PipeWire stream connect failed: {e}"))?;

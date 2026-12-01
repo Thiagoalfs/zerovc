@@ -399,3 +399,19 @@ fn publish_and_capture(
         frame_metadata: None,
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pw_context_init() {
+        eprintln!("1. pw::init");
+        pw::init();
+        eprintln!("2. MainLoopRc::new");
+        let mainloop = pw::main_loop::MainLoopRc::new(None).expect("MainLoopRc");
+        eprintln!("3. ContextRc::new");
+        let _context = pw::context::ContextRc::new(&mainloop, None).expect("ContextRc");
+        eprintln!("4. OK");
+    }
+}

@@ -13,6 +13,8 @@ pub mod media_screen_audio_linux;
 pub mod media_screen_audio_win;
 #[cfg(target_os = "linux")]
 pub mod media_screen_video_linux;
+#[cfg(target_os = "linux")]
+mod pw_real_shims;
 #[cfg(target_os = "windows")]
 pub mod media_screen_video_win;
 pub mod media_video_hub;
