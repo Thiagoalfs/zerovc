@@ -540,7 +540,7 @@ pub struct RegisteredGame {
     pub enabled: bool,
     #[serde(default)]
     pub is_verified: bool,
-    #[serde(default)]
+    #[serde(default, alias = "icon_url")]
     pub icon_url: Option<String>,
 }
 

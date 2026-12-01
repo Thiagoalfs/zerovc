@@ -683,6 +683,139 @@ pub async fn media_get_diagnostic_stats(
     Ok(state.media_bridge.get_diagnostic_stats().await)
 }
 
+const MAX_MIGRATED_SETTINGS_BYTES: usize = 512 * 1024;
+
+const FORBIDDEN_MIGRATION_KEY_FRAGMENTS: &[&str] = &[
+    "token", "secret", "password", "draft", "key", "auth",
+];
+
+fn is_forbidden_migration_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    FORBIDDEN_MIGRATION_KEY_FRAGMENTS
+        .iter()
+        .any(|frag| lower.contains(frag))
+}
+
+fn strip_forbidden_keys(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_forbidden_migration_key(k) {
+                    continue;
+                }
+                out.insert(k.clone(), strip_forbidden_keys(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(strip_forbidden_keys).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn write_migrated_settings_to_dir(
+    dir: &std::path::Path,
+    settings: &serde_json::Value,
+) -> Result<(), String> {
+    use std::io::Write;
+
+    if !settings.is_object() {
+        return Err("Migrated settings payload must be a JSON object".to_string());
+    }
+    let sanitized = strip_forbidden_keys(settings);
+    let json_bytes = serde_json::to_vec(&sanitized)
+        .map_err(|e| format!("Failed to serialize migrated settings: {e}"))?;
+    if json_bytes.len() > MAX_MIGRATED_SETTINGS_BYTES {
+        return Err("Migrated settings payload exceeds 512 KB limit".to_string());
+    }
+
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("Failed to create app data directory: {e}"))?;
+    let dir_meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("Failed to inspect app data directory: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("Invalid app data directory (symlink or non-directory)".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("Failed to restrict app data directory permissions: {e}"))?;
+    }
+
+    let tmp_path = dir.join("migrated_settings.json.tmp");
+    let dest_path = dir.join("migrated_settings.json");
+
+    match std::fs::symlink_metadata(&tmp_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err("Invalid temporary settings path (symlink or directory)".to_string());
+            }
+            std::fs::remove_file(&tmp_path)
+                .map_err(|e| format!("Failed to remove stale temporary settings file: {e}"))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect temporary settings file: {e}")),
+    }
+
+    match std::fs::symlink_metadata(&dest_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                return Err("Invalid migrated settings destination (symlink or directory)".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to inspect migrated settings destination: {e}")),
+    }
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    {
+        let mut file = open_opts
+            .open(&tmp_path)
+            .map_err(|e| format!("Failed to create temporary settings file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("Failed to set permissions on temporary settings file: {e}"))?;
+        }
+        file.write_all(&json_bytes)
+            .map_err(|e| format!("Failed to write temporary settings file: {e}"))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to flush temporary settings file: {e}"))?;
+    }
+
+    std::fs::rename(&tmp_path, &dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to finalize migrated settings file: {e}")
+    })?;
+
+    Ok(())
+}
+
+/// Exports legacy v1.x frontend settings and registered games to
+/// `app_data_dir()/migrated_settings.json` for first-boot import by v2.
+#[tauri::command]
+pub fn export_migrated_settings(
+    app: AppHandle,
+    settings: serde_json::Value,
+) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("App data directory unavailable: {e}"))?;
+    write_migrated_settings_to_dir(&dir, &settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -757,5 +890,47 @@ mod tests {
         ] {
             assert!(perms.contains(&required), "missing capability: {required}");
         }
+    }
+
+    #[test]
+    fn test_write_migrated_settings_to_dir_writes_atomic_json_and_enforces_limits() {
+        let dir = std::env::temp_dir().join(format!("zerovc-migrate-cmd-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let payload = serde_json::json!({
+            "zerovc_theme": "oled",
+            "zerovc_token": "secret-jwt",
+            "zerovc_csrf_token": "csrf-123",
+            "zerovc_tauri_auth_draft": "draft-code",
+            "apiKey": "should-be-stripped",
+            "user_password": "nope",
+            "zerovc_registered_games": {
+                "state": { "games": [] },
+                "version": 0
+            }
+        });
+        write_migrated_settings_to_dir(&dir, &payload).expect("write succeeds");
+
+        let dest = dir.join("migrated_settings.json");
+        assert!(dest.is_file());
+        assert!(!dir.join("migrated_settings.json.tmp").exists());
+        let raw = std::fs::read_to_string(&dest).unwrap();
+        assert!(!raw.contains('\n'), "expected compact JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["zerovc_theme"], "oled");
+        assert!(parsed.get("zerovc_token").is_none());
+        assert!(parsed.get("zerovc_csrf_token").is_none());
+        assert!(parsed.get("zerovc_tauri_auth_draft").is_none());
+        assert!(parsed.get("apiKey").is_none());
+        assert!(parsed.get("user_password").is_none());
+
+        // Reject non-object payloads
+        assert!(write_migrated_settings_to_dir(&dir, &serde_json::json!(["bad"])).is_err());
+
+        // Reject payloads exceeding 512 KB
+        let big = "x".repeat(513 * 1024);
+        assert!(write_migrated_settings_to_dir(&dir, &serde_json::json!({ "blob": big })).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

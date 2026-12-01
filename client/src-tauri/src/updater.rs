@@ -341,16 +341,46 @@ async fn download_and_install_linux_package(app: &AppHandle, version: &str) -> R
     Ok(())
 }
 
+/// Returns `true` when `version` parses as semver (with optional leading `v`/`V`)
+/// and its major version is `>= 2`.
+pub fn is_mandatory_major_upgrade(version: &str) -> bool {
+    let trimmed = version.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let (Some(major_str), Some(minor_str), Some(patch_str)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    match (
+        major_str.parse::<u64>(),
+        minor_str.parse::<u64>(),
+        patch_str.parse::<u64>(),
+    ) {
+        (Ok(major), Ok(_), Ok(_)) => major >= 2,
+        _ => false,
+    }
+}
+
 #[tauri::command]
 pub async fn check_for_updates(app: AppHandle) {
     match app.updater() {
         Ok(updater) => match updater.check().await {
             Ok(Some(update)) => {
+                let mandatory = is_mandatory_major_upgrade(&update.version);
                 let _ = app.emit(
                     "update-available",
                     serde_json::json!({
                         "version": update.version,
                         "releaseNotes": update.body,
+                        "mandatory": mandatory,
                     }),
                 );
                 let _ = app.emit(
@@ -358,6 +388,7 @@ pub async fn check_for_updates(app: AppHandle) {
                     serde_json::json!({
                         "status": "available",
                         "version": update.version,
+                        "mandatory": mandatory,
                     }),
                 );
             }
@@ -589,5 +620,17 @@ mod tests {
         assert!(verify_minisign_file(&pkg, &sig, &prod_key).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_is_mandatory_major_upgrade() {
+        assert!(is_mandatory_major_upgrade("2.0.0"));
+        assert!(is_mandatory_major_upgrade("v2.1.0"));
+        assert!(is_mandatory_major_upgrade("v2.0.0-beta.1"));
+        assert!(is_mandatory_major_upgrade("3.4.5"));
+        assert!(!is_mandatory_major_upgrade("1.1.17"));
+        assert!(!is_mandatory_major_upgrade("v1.9.9"));
+        assert!(!is_mandatory_major_upgrade("invalid"));
+        assert!(!is_mandatory_major_upgrade(""));
     }
 }

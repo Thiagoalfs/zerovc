@@ -552,6 +552,12 @@ func main() {
 		http.StripPrefix("/downloads/", http.FileServer(http.Dir(downloadsDir))).ServeHTTP(w, r)
 	})
 
+	// SSR Desktop Auth & Download Pages (mounted before SPA fallback)
+	r.Get("/desktop-auth", authHandler.ServeDesktopAuthPage)
+	r.Get("/desktop-auth/", authHandler.ServeDesktopAuthPage)
+	r.Get("/download", authHandler.ServeDownloadPage)
+	r.Get("/download/", authHandler.ServeDownloadPage)
+
 	// 8. Serve Web Application (Single Page Application com SSR de Meta Tags para redes sociais e mensageiros)
 	if _, err := os.Stat(webDir); err == nil {
 		fileServer := http.FileServer(http.Dir(webDir))

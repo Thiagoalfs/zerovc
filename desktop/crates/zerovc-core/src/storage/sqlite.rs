@@ -292,9 +292,8 @@ impl LocalStore {
             }
         }
 
-        // Validate/normalize UserSettings via deserialize -> serialize
-        let normalized: UserSettings =
-            serde_json::from_value(merged_user_settings).unwrap_or_default();
+        // Validate/normalize UserSettings per-field defensively so one bad field never wipes others
+        let normalized = normalize_user_settings_defensively(&merged_user_settings)?;
         let user_settings_json = serde_json::to_string(&normalized)?;
         tx.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
@@ -377,7 +376,13 @@ fn apply_legacy_setting_key(target: &mut Value, key: &str, val: &Value) {
         "zerovc_hardware_acceleration" | "hardwareAcceleration" => Some("hardwareAcceleration"),
         "zerovc_sounds_enabled" => Some("soundsEnabled"),
         "zerovc_sound_volume" => Some("soundVolume"),
+        "zerovc_sound_channel_events" => Some("soundChannelEvents"),
+        "zerovc_sound_user_join_leave" => Some("soundUserJoinLeave"),
+        "zerovc_sound_stream_events" => Some("soundStreamEvents"),
+        "zerovc_sound_mute_events" => Some("soundMuteEvents"),
+        "zerovc_sound_message_events" => Some("soundMessageEvents"),
         "zerovc_notifications_desktop" => Some("notificationsDesktop"),
+        "zerovc_haptic_feedback" => Some("hapticFeedback"),
         "zerovc_audio_proc_mode" => Some("audioProcessingMode"),
         "zerovc_rnnoise_level" => Some("rnnoiseLevel"),
         "zerovc_vad_auto_sensitivity" => Some("vadAutoSensitivity"),
@@ -390,6 +395,7 @@ fn apply_legacy_setting_key(target: &mut Value, key: &str, val: &Value) {
         "zerovc_input_mode" => Some("inputMode"),
         "zerovc_input_volume" => Some("inputVolume"),
         "zerovc_output_volume" => Some("outputVolume"),
+        "zerovc_show_voice_users_bar" => Some("showVoiceUsersInBar"),
         "zerovc_audio_input_device" => Some("audioInputDeviceId"),
         "zerovc_audio_output_device" => Some("audioOutputDeviceId"),
         "splashColors" => Some("splashColors"),
@@ -399,6 +405,33 @@ fn apply_legacy_setting_key(target: &mut Value, key: &str, val: &Value) {
         let coerced = coerce_legacy_value(val, map.get(field));
         map.insert(field.to_string(), coerced);
     }
+}
+
+fn normalize_user_settings_defensively(merged: &Value) -> Result<UserSettings, StorageError> {
+    let default_val = serde_json::to_value(UserSettings::default())?;
+    let mut clean_map = default_val
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(src_map) = merged.as_object() {
+        for (k, v) in src_map {
+            if !clean_map.contains_key(k) {
+                continue;
+            }
+            let prev = clean_map.get(k).cloned();
+            let candidate = coerce_legacy_value(v, prev.as_ref());
+            clean_map.insert(k.clone(), candidate);
+            if serde_json::from_value::<UserSettings>(Value::Object(clean_map.clone())).is_err() {
+                tracing::warn!("Ignoring invalid migrated setting field '{k}'; keeping default");
+                if let Some(old_val) = prev {
+                    clean_map.insert(k.clone(), old_val);
+                }
+            }
+        }
+    }
+
+    Ok(serde_json::from_value(Value::Object(clean_map)).unwrap_or_default())
 }
 
 fn coerce_legacy_value(val: &Value, existing: Option<&Value>) -> Value {
@@ -525,6 +558,14 @@ mod tests {
             "zerovc_theme": "oled",
             "zerovc_minimize_to_tray": "false",
             "zerovc_sound_volume": "42",
+            "zerovc_ui_zoom": "not-a-float",
+            "zerovc_sound_channel_events": "false",
+            "zerovc_sound_user_join_leave": "false",
+            "zerovc_sound_stream_events": "false",
+            "zerovc_sound_mute_events": "false",
+            "zerovc_sound_message_events": "false",
+            "zerovc_haptic_feedback": "false",
+            "zerovc_show_voice_users_bar": "false",
             "hardwareAcceleration": false,
             "zerovc_device_id": "dev-abc-123",
             "zerovc_registered_games": {
@@ -536,7 +577,8 @@ mod tests {
                             "executable": "hollow_knight.exe",
                             "lastPlayed": 1700000500,
                             "enabled": true,
-                            "isVerified": true
+                            "isVerified": true,
+                            "icon_url": "https://cdn.example.com/hk.png"
                         }
                     ]
                 },
@@ -554,6 +596,15 @@ mod tests {
         assert_eq!(settings.theme, "oled");
         assert!(!settings.minimize_to_tray);
         assert_eq!(settings.sound_volume, 42);
+        // Invalid field falls back to its own default without wiping other migrated fields
+        assert_eq!(settings.ui_zoom, 100.0);
+        assert!(!settings.sound_channel_events);
+        assert!(!settings.sound_user_join_leave);
+        assert!(!settings.sound_stream_events);
+        assert!(!settings.sound_mute_events);
+        assert!(!settings.sound_message_events);
+        assert!(!settings.haptic_feedback);
+        assert!(!settings.show_voice_users_in_bar);
         assert!(!settings.hardware_acceleration);
 
         assert_eq!(
@@ -564,6 +615,10 @@ mod tests {
         let games = store.list_games().unwrap();
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].name, "Hollow Knight");
+        assert_eq!(
+            games[0].icon_url.as_deref(),
+            Some("https://cdn.example.com/hk.png")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
