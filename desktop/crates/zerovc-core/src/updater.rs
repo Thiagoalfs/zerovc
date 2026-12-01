@@ -76,16 +76,37 @@ impl PartialOrd for SemVer {
     }
 }
 
+fn is_valid_semver_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && !tag.split('.').any(str::is_empty)
+}
+
 fn parse_semver(version: &str) -> Result<SemVer, String> {
     let trimmed = version.trim();
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    let without_build = stripped.split('+').next().unwrap_or("");
+    let (without_build, build) = match stripped.split_once('+') {
+        Some((core_pre, b)) => (core_pre, Some(b)),
+        None => (stripped, None),
+    };
+    if let Some(b) = build {
+        if !is_valid_semver_tag(b) {
+            return Err(format!("Metadados de build semver inválidos em '{version}'"));
+        }
+    }
     let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
-        Some((_, _)) => return Err(format!("Versão semver inválida: '{version}'")),
+        Some((c, p)) => {
+            if !is_valid_semver_tag(p) {
+                return Err(format!("Tag prerelease semver inválida em '{version}'"));
+            }
+            (c, Some(p.to_string()))
+        }
         None => (without_build, None),
     };
 
@@ -190,11 +211,14 @@ pub async fn check_for_update_from_url(
     endpoint: &str,
     current_version: &str,
 ) -> Result<Option<AvailableUpdate>, String> {
+    validate_https_url(endpoint)?;
+
     let Some(platform_key) = current_platform_key() else {
         return Ok(None);
     };
 
     let client = reqwest::Client::builder()
+        .https_only(true)
         .timeout(std::time::Duration::from_secs(30))
         .user_agent(format!("ZeroVC/{current_version}"))
         .build()
@@ -338,6 +362,65 @@ fn prepare_clean_dest_file(dest_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+async fn stream_response_to_file<F>(
+    resp: reqwest::Response,
+    url: &str,
+    dest_path: &Path,
+    progress_cb: &mut F,
+) -> Result<u64, String>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    let total = resp.content_length().unwrap_or(0);
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest_path)
+        .await
+        .map_err(|e| format!("Falha ao criar arquivo de destino: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
+    }
+
+    let mut transferred: u64 = 0;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let data = chunk.map_err(|e| format!("Erro durante download de {url}: {e}"))?;
+        file.write_all(&data)
+            .await
+            .map_err(|e| format!("Falha ao gravar arquivo baixado: {e}"))?;
+        transferred += data.len() as u64;
+        let percent = if total > 0 {
+            ((transferred as f64 / total as f64) * 100.0).min(100.0)
+        } else {
+            0.0
+        };
+        progress_cb(UpdateProgress {
+            percent,
+            transferred,
+            total,
+            installing: false,
+        });
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Falha ao finalizar arquivo baixado: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
+    }
+
+    Ok(transferred)
+}
+
 async fn download_file_to<F>(
     url: &str,
     dest_path: &Path,
@@ -349,6 +432,7 @@ where
     validate_https_url(url)?;
 
     let client = reqwest::Client::builder()
+        .https_only(true)
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| format!("Falha ao inicializar cliente HTTP: {e}"))?;
@@ -359,55 +443,13 @@ where
 
         match client.get(url).send().await {
             Ok(resp) if resp.status().is_success() => {
-                let total = resp.content_length().unwrap_or(0);
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(dest_path)
-                    .await
-                    .map_err(|e| format!("Falha ao criar arquivo de destino: {e}"))?;
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
+                match stream_response_to_file(resp, url, dest_path, &mut progress_cb).await {
+                    Ok(transferred) => return Ok(transferred),
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(dest_path).await;
+                        last_err = e;
+                    }
                 }
-
-                let mut transferred: u64 = 0;
-                let mut stream = resp.bytes_stream();
-                while let Some(chunk) = stream.next().await {
-                    let data =
-                        chunk.map_err(|e| format!("Erro durante download de {url}: {e}"))?;
-                    file.write_all(&data)
-                        .await
-                        .map_err(|e| format!("Falha ao gravar arquivo baixado: {e}"))?;
-                    transferred += data.len() as u64;
-                    let percent = if total > 0 {
-                        ((transferred as f64 / total as f64) * 100.0).min(100.0)
-                    } else {
-                        0.0
-                    };
-                    progress_cb(UpdateProgress {
-                        percent,
-                        transferred,
-                        total,
-                        installing: false,
-                    });
-                }
-
-                file.flush()
-                    .await
-                    .map_err(|e| format!("Falha ao finalizar arquivo baixado: {e}"))?;
-
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(dest_path, std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| format!("Falha ao proteger arquivo baixado: {e}"))?;
-                }
-
-                return Ok(transferred);
             }
             Ok(resp) => {
                 last_err = format!("HTTP {} ao baixar {url}", resp.status());
@@ -617,7 +659,7 @@ where
 
 #[cfg(target_os = "linux")]
 fn replace_appimage(downloaded_path: &Path, target_path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     if let Ok(meta) = std::fs::symlink_metadata(target_path) {
         if meta.file_type().is_symlink() {
@@ -637,10 +679,29 @@ fn replace_appimage(downloaded_path: &Path, target_path: &Path) -> Result<(), St
         .ok_or_else(|| "Caminho APPIMAGE sem diretório pai".to_string())?;
     let staged = parent.join(format!(".zerovc-update-{}.AppImage", std::process::id()));
     prepare_clean_dest_file(&staged)?;
-    std::fs::copy(downloaded_path, &staged)
-        .map_err(|e| format!("Falha ao copiar AppImage atualizado: {e}"))?;
-    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("Falha ao definir permissões do AppImage: {e}"))?;
+    let mut src = std::fs::File::open(downloaded_path)
+        .map_err(|e| format!("Falha ao abrir AppImage baixado: {e}"))?;
+    let mut dst = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&staged)
+        .map_err(|e| format!("Falha ao criar AppImage temporário: {e}"))?;
+    if let Err(e) = std::io::copy(&mut src, &mut dst) {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Falha ao copiar AppImage atualizado: {e}"));
+    }
+    if let Err(e) = dst.sync_all() {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(format!("Falha ao sincronizar AppImage atualizado: {e}"));
+    }
+    drop(dst);
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        format!("Falha ao definir permissões do AppImage: {e}")
+    })?;
     let _ = std::fs::remove_file(downloaded_path);
     std::fs::rename(&staged, target_path).map_err(|e| {
         let _ = std::fs::remove_file(&staged);
@@ -837,6 +898,111 @@ mod tests {
         // Wrong pubkey from production must also fail
         std::fs::write(&pkg, b"test").unwrap();
         assert!(verify_minisign_file(&pkg, sig_text, UPDATER_PUBKEY).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_https_url_rejects_http_and_invalid() {
+        assert!(validate_https_url(UPDATER_ENDPOINT).is_ok());
+        assert!(validate_https_url("https://example.com/release.exe").is_ok());
+
+        assert!(validate_https_url("http://example.com/latest.json").is_err());
+        assert!(validate_https_url("http://github.com/Thiagoalfs/zerovc/latest.json").is_err());
+        assert!(validate_https_url("ftp://example.com/file").is_err());
+        assert!(validate_https_url("file:///tmp/latest.json").is_err());
+        assert!(validate_https_url("https://").is_err());
+        assert!(validate_https_url("").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_check_for_update_from_url_rejects_http() {
+        let res = check_for_update_from_url("http://example.com/latest.json", "2.0.0").await;
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_prerelease_path_injection_rejected() {
+        // Valid prereleases still parse
+        assert!(parse_semver("2.0.1-beta.1").is_ok());
+        assert!(parse_semver("v2.0.1-rc-1").is_ok());
+        assert!(parse_semver("2.0.1-alpha.1+build.42").is_ok());
+
+        // Path traversal / query / fragment / whitespace injection must fail
+        for malicious in [
+            "2.0.1-beta/../../evil",
+            "2.0.1-..",
+            "2.0.1-a..b",
+            "2.0.1-.beta",
+            "2.0.1-beta.",
+            "2.0.1-beta?x=1",
+            "2.0.1-beta#frag",
+            "2.0.1-beta 1",
+            "2.0.1-beta\\evil",
+            "2.0.1+../../evil",
+            "2.0.1+build?x=1",
+        ] {
+            assert!(
+                parse_semver(malicious).is_err(),
+                "expected '{malicious}' to be rejected"
+            );
+            let manifest = UpdateManifest {
+                version: malicious.to_string(),
+                notes: None,
+                pub_date: None,
+                platforms: HashMap::new(),
+            };
+            assert!(
+                check_manifest_for_platform(&manifest, "2.0.0", "linux-x86_64").is_err(),
+                "expected manifest version '{malicious}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_symlink_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "zerovc-core-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let real_file = dir.join("real.bin");
+        std::fs::write(&real_file, b"hello").unwrap();
+
+        let link_file = dir.join("link.bin");
+        let link_dir = dir.join("link_dir");
+
+        #[cfg(unix)]
+        let file_link_res = std::os::unix::fs::symlink(&real_file, &link_file);
+        #[cfg(windows)]
+        let file_link_res = std::os::windows::fs::symlink_file(&real_file, &link_file);
+
+        #[cfg(unix)]
+        let dir_link_res = std::os::unix::fs::symlink(&dir, &link_dir);
+        #[cfg(windows)]
+        let dir_link_res = std::os::windows::fs::symlink_dir(&dir, &link_dir);
+
+        if file_link_res.is_ok() {
+            assert!(prepare_clean_dest_file(&link_file).is_err());
+            assert!(verify_minisign_file(&link_file, "sig", UPDATER_PUBKEY).is_err());
+        } else {
+            // Even without symlink privileges on Windows, non-regular file (directory) must be rejected
+            let subdir = dir.join("subdir");
+            std::fs::create_dir_all(&subdir).unwrap();
+            assert!(prepare_clean_dest_file(&subdir).is_err());
+            assert!(verify_minisign_file(&subdir, "sig", UPDATER_PUBKEY).is_err());
+        }
+
+        if dir_link_res.is_ok() {
+            assert!(ensure_secure_updates_dir(&link_dir).is_err());
+            assert!(ensure_secure_updates_dir(&link_dir.join("child")).is_err());
+        } else {
+            // Regular file where updates directory should be must be rejected
+            assert!(ensure_secure_updates_dir(&real_file).is_err());
+            assert!(ensure_secure_updates_dir(&real_file.join("child")).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

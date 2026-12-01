@@ -70,6 +70,37 @@ pub fn avatar_accent(name: &str) -> u32 {
     AVATAR_PALETTE[hash % AVATAR_PALETTE.len()]
 }
 
+/// Resolves relative media URLs (`/assets/...`, `/uploads/...`) against `base_url`
+/// (falling back to `DEFAULT_SERVER_URL`), leaving absolute URLs untouched.
+pub fn resolve_media_url(base_url: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+        || trimmed.starts_with("file://")
+    {
+        return trimmed.to_string();
+    }
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        zerovc_core::api::DEFAULT_SERVER_URL
+    } else {
+        base
+    };
+    if trimmed.starts_with("//") {
+        let scheme = base.split("://").next().unwrap_or("https");
+        return format!("{scheme}:{trimmed}");
+    }
+    if trimmed.starts_with('/') {
+        format!("{base}{trimmed}")
+    } else {
+        format!("{base}/{trimmed}")
+    }
+}
+
 /// Builds a circular avatar with optional 2px `#23a55a` speaking ring and optional status indicator dot.
 pub fn avatar_circle(
     name: &str,
@@ -100,8 +131,9 @@ pub fn avatar_circle(
         );
 
     if let Some(url) = avatar_url.map(str::trim).filter(|u| !u.is_empty()) {
+        let resolved = resolve_media_url(zerovc_core::api::DEFAULT_SERVER_URL, url);
         inner = inner.child(
-            img(url.to_string())
+            img(resolved)
                 .absolute()
                 .inset_0()
                 .size_full()

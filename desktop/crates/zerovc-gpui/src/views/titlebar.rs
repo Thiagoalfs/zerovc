@@ -65,11 +65,14 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_streamer, update_available, subtitle) = {
+        let (is_streamer, update_available, is_updating, update_progress, update_error, subtitle) = {
             let b = self.bridge.read(cx);
             (
                 b.is_streamer_mode(),
                 b.update_available.clone(),
+                b.is_updating,
+                b.update_progress,
+                b.update_error.clone(),
                 Self::context_subtitle(b),
             )
         };
@@ -118,23 +121,47 @@ impl Render for TitleBar {
             right = right.child(pill_badge("Modo Streamer", STREAMER_PURPLE, TEXT_PRIMARY));
         }
 
-        if let Some(ver) = update_available {
-            right = right.child(
-                div()
-                    .id("titlebar-update-btn")
+        if let Some(update) = update_available {
+            let (label, badge_bg) = if is_updating {
+                let text = match update_progress {
+                    Some(p) if p.installing => "Instalando atualização...".to_string(),
+                    Some(p) if p.percent > 0.0 => format!("Atualizando {:.0}%...", p.percent),
+                    _ => "Baixando atualização...".to_string(),
+                };
+                (text, BRAND)
+            } else if let Some(ref err) = update_error {
+                let short_err: String = err.chars().take(36).collect();
+                (
+                    format!("Erro ao atualizar ({short_err}) • Tentar"),
+                    DND_RED,
+                )
+            } else {
+                (
+                    format!("Atualização disponível v{}", update.version),
+                    SPEAKING_GREEN,
+                )
+            };
+
+            let mut btn = div()
+                .id("titlebar-update-btn")
+                .child(pill_badge(label, badge_bg, TEXT_PRIMARY));
+            if !is_updating {
+                btn = btn
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         bridge_for_update.update(cx, |b, cx| {
-                            b.update_available = None;
-                            cx.notify();
+                            b.apply_available_update(cx);
                         });
-                    })
-                    .child(pill_badge(
-                        format!("Atualização disponível {ver}"),
-                        SPEAKING_GREEN,
-                        TEXT_PRIMARY,
-                    )),
-            );
+                    });
+            }
+            right = right.child(btn);
+        } else if let Some(err) = update_error {
+            let short_err: String = err.chars().take(40).collect();
+            right = right.child(pill_badge(
+                format!("Erro atualização: {short_err}"),
+                DND_RED,
+                TEXT_PRIMARY,
+            ));
         }
 
         let win_controls = div()

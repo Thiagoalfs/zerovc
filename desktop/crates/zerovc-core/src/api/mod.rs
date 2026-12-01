@@ -246,6 +246,13 @@ pub struct StoredRoomKey {
     pub epoch: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct RawHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
@@ -287,6 +294,62 @@ impl ApiClient {
     pub async fn set_csrf_token(&self, token: Option<String>) {
         let mut guard = self.csrf_token.write().await;
         *guard = token.filter(|t| !t.trim().is_empty());
+    }
+
+    pub fn resolve_asset_url(&self, raw: &str) -> String {
+        let base = self
+            .base_url
+            .try_read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| DEFAULT_SERVER_URL.to_string());
+        resolve_asset_url_with_base(&base, raw)
+    }
+
+    pub async fn fetch_asset_bytes(&self, url: &str) -> Result<RawHttpResponse, String> {
+        let base = self.base_url.read().await.clone();
+        let resolved = resolve_asset_url_with_base(&base, url);
+        let parsed = url::Url::parse(&resolved)
+            .map_err(|e| format!("URL de asset inválida '{resolved}': {e}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("Esquema de URL não suportado: {}", parsed.scheme()));
+        }
+
+        let mut req = self.http.get(parsed.as_str());
+        if let Ok(base_parsed) = url::Url::parse(&base) {
+            if parsed.origin() == base_parsed.origin() {
+                if let Some(token) = self.vault.get_token().await {
+                    if let Ok(val) = HeaderValue::from_str(&format!("Bearer {token}")) {
+                        req = req.header(AUTHORIZATION, val);
+                    }
+                }
+            }
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Falha ao buscar asset '{resolved}': {e}"))?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|s| (k.as_str().to_string(), s.to_string()))
+            })
+            .collect();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Falha ao ler corpo do asset '{resolved}': {e}"))?
+            .to_vec();
+
+        Ok(RawHttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
     async fn build_headers(
@@ -1729,6 +1792,25 @@ impl ApiClient {
             &format!("/e2ee/conversations/{cid}/keys"),
         )
         .await
+    }
+}
+
+fn resolve_asset_url_with_base(base: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with("//") {
+        format!("https:{trimmed}")
+    } else {
+        let base = base.trim_end_matches('/');
+        if trimmed.starts_with('/') {
+            format!("{base}{trimmed}")
+        } else {
+            format!("{base}/{trimmed}")
+        }
     }
 }
 

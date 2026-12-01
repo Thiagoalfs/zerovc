@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -59,8 +58,12 @@ pub enum VoiceNoteRecorderEvent {
 
 pub struct VoiceNoteRecorderState {
     bridge: Entity<AppBridge>,
+    rt: tokio::runtime::Handle,
     recorder: Option<VoiceNoteRecorder>,
+    is_starting: bool,
+    is_stopping: bool,
     is_recording: bool,
+    start_generation: u64,
     peak_level: f32,
     elapsed_ms: u64,
     error: Option<String>,
@@ -70,11 +73,16 @@ pub struct VoiceNoteRecorderState {
 impl EventEmitter<VoiceNoteRecorderEvent> for VoiceNoteRecorderState {}
 
 impl VoiceNoteRecorderState {
-    pub fn new(bridge: Entity<AppBridge>, _cx: &mut Context<Self>) -> Self {
+    pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
+        let rt = bridge.read(cx).rt.clone();
         Self {
             bridge,
+            rt,
             recorder: None,
+            is_starting: false,
+            is_stopping: false,
             is_recording: false,
+            start_generation: 0,
             peak_level: 0.0,
             elapsed_ms: 0,
             error: None,
@@ -101,7 +109,7 @@ impl VoiceNoteRecorderState {
     }
 
     pub fn start(&mut self, cx: &mut Context<Self>) {
-        if self.is_recording {
+        if self.is_recording || self.is_starting || self.is_stopping {
             return;
         }
         let device_id = {
@@ -113,51 +121,118 @@ impl VoiceNoteRecorderState {
             }
         };
 
-        match VoiceNoteRecorder::start(device_id) {
-            Ok(rec) => {
-                self.recorder = Some(rec);
-                self.is_recording = true;
-                self.peak_level = 0.0;
-                self.elapsed_ms = 0;
-                self.error = None;
-                self.start_poll_loop(cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.is_recording = false;
-                self.error = Some(err.clone());
-                cx.emit(VoiceNoteRecorderEvent::Error(err));
-                cx.notify();
-            }
-        }
+        self.is_starting = true;
+        self.error = None;
+        self.start_generation = self.start_generation.wrapping_add(1);
+        let gen = self.start_generation;
+        cx.notify();
+
+        let task = self
+            .rt
+            .spawn_blocking(move || VoiceNoteRecorder::start(device_id));
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |state, cx| {
+                if state.start_generation != gen || !state.is_starting {
+                    if let Ok(Ok(rec)) = res {
+                        state.rt.spawn_blocking(move || {
+                            let _ = rec.stop();
+                            drop(rec);
+                        });
+                    }
+                    return;
+                }
+                state.is_starting = false;
+                match res {
+                    Ok(Ok(rec)) => {
+                        state.recorder = Some(rec);
+                        state.is_recording = true;
+                        state.peak_level = 0.0;
+                        state.elapsed_ms = 0;
+                        state.error = None;
+                        state.start_poll_loop(cx);
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        state.is_recording = false;
+                        state.error = Some(err.clone());
+                        cx.emit(VoiceNoteRecorderEvent::Error(err));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        let msg = format!("Erro interno ao iniciar gravação: {err}");
+                        state.is_recording = false;
+                        state.error = Some(msg.clone());
+                        cx.emit(VoiceNoteRecorderEvent::Error(msg));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn stop_and_emit(&mut self, cx: &mut Context<Self>) {
         self._poll_task = None;
+        if self.is_stopping {
+            return;
+        }
         let Some(rec) = self.recorder.take() else {
             self.is_recording = false;
             return;
         };
-        let duration_ms = rec.elapsed_ms();
-        let wav_bytes = rec.stop();
+        self.is_stopping = true;
         self.is_recording = false;
         self.peak_level = 0.0;
         self.elapsed_ms = 0;
         self.error = None;
-        cx.emit(VoiceNoteRecorderEvent::Recorded {
-            wav_bytes,
-            duration_ms,
-        });
         cx.notify();
+
+        let task = self.rt.spawn_blocking(move || {
+            let duration_ms = rec.elapsed_ms();
+            let wav_bytes = rec.stop();
+            drop(rec);
+            (wav_bytes, duration_ms)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |state, cx| {
+                state.is_stopping = false;
+                match res {
+                    Ok((wav_bytes, duration_ms)) => {
+                        cx.emit(VoiceNoteRecorderEvent::Recorded {
+                            wav_bytes,
+                            duration_ms,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format!("Erro interno ao finalizar gravação: {err}");
+                        state.error = Some(msg.clone());
+                        cx.emit(VoiceNoteRecorderEvent::Error(msg));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self._poll_task = None;
-        self.recorder.take();
+        self.start_generation = self.start_generation.wrapping_add(1);
+        self.is_starting = false;
         self.is_recording = false;
         self.peak_level = 0.0;
         self.elapsed_ms = 0;
         self.error = None;
+        if let Some(rec) = self.recorder.take() {
+            self.rt.spawn_blocking(move || {
+                let _ = rec.stop();
+                drop(rec);
+            });
+        }
         cx.emit(VoiceNoteRecorderEvent::Cancelled);
         cx.notify();
     }
@@ -168,30 +243,41 @@ impl VoiceNoteRecorderState {
                 .timer(Duration::from_millis(50))
                 .await;
 
-            let keep_going = this
-                .update(cx, |state, cx| {
-                    let Some(rec) = state.recorder.as_ref() else {
-                        state.is_recording = false;
-                        return false;
-                    };
-                    state.peak_level = rec.peak_level();
-                    state.elapsed_ms = rec.elapsed_ms();
-                    let still_rec = rec.is_recording();
-                    if !still_rec && state.is_recording {
-                        // Max 5-minute limit reached automatically inside VoiceNoteRecorder.
-                        state.stop_and_emit(cx);
-                        return false;
-                    }
-                    cx.notify();
-                    still_rec
-                })
-                .unwrap_or(false);
+            let Ok(keep_going) = this.update(cx, |state, cx| {
+                let Some(rec) = state.recorder.as_ref() else {
+                    state.is_recording = false;
+                    return false;
+                };
+                state.peak_level = rec.peak_level();
+                state.elapsed_ms = rec.elapsed_ms();
+                let still_rec = rec.is_recording();
+                if !still_rec && state.is_recording {
+                    // Max 5-minute limit reached automatically inside VoiceNoteRecorder.
+                    state.stop_and_emit(cx);
+                    return false;
+                }
+                cx.notify();
+                still_rec
+            }) else {
+                break;
+            };
 
             if !keep_going {
                 break;
             }
         });
         self._poll_task = Some(task);
+    }
+}
+
+impl Drop for VoiceNoteRecorderState {
+    fn drop(&mut self) {
+        if let Some(rec) = self.recorder.take() {
+            self.rt.spawn_blocking(move || {
+                let _ = rec.stop();
+                drop(rec);
+            });
+        }
     }
 }
 
@@ -310,11 +396,13 @@ impl Render for VoiceNoteRecorderState {
 
 pub struct VoiceNotePlayerView {
     bridge: Entity<AppBridge>,
+    rt: tokio::runtime::Handle,
     attachment: Attachment,
     wav_bytes: Option<Vec<u8>>,
     player: Option<VoiceNotePlayer>,
     is_playing: bool,
     is_loading: bool,
+    play_generation: u64,
     progress: f32,
     position_ms: u64,
     duration_ms: u64,
@@ -324,14 +412,9 @@ pub struct VoiceNotePlayerView {
 }
 
 impl VoiceNotePlayerView {
-    pub fn new(bridge: Entity<AppBridge>, attachment: Attachment, _cx: &mut Context<Self>) -> Self {
-        let mut wav_bytes = get_cached_voice_note_bytes(&attachment.url);
-        if wav_bytes.is_none() {
-            let candidate = attachment.url.trim_start_matches("file://");
-            if !candidate.is_empty() && Path::new(candidate).is_file() {
-                wav_bytes = std::fs::read(candidate).ok();
-            }
-        }
+    pub fn new(bridge: Entity<AppBridge>, attachment: Attachment, cx: &mut Context<Self>) -> Self {
+        let rt = bridge.read(cx).rt.clone();
+        let wav_bytes = get_cached_voice_note_bytes(&attachment.url);
 
         let mut duration_ms = 0u64;
         let waveform_bars = if let Some(ref bytes) = wav_bytes {
@@ -350,11 +433,13 @@ impl VoiceNotePlayerView {
 
         Self {
             bridge,
+            rt,
             attachment,
             wav_bytes,
             player: None,
             is_playing: false,
             is_loading: false,
+            play_generation: 0,
             progress: 0.0,
             position_ms: 0,
             duration_ms,
@@ -404,14 +489,13 @@ impl VoiceNotePlayerView {
         if let Some(e2ee_id) = extract_e2ee_attachment_id(&self.attachment.url) {
             self.is_loading = true;
             self.error = None;
+            self.play_generation = self.play_generation.wrapping_add(1);
+            let gen = self.play_generation;
             cx.notify();
 
-            let (core, rt) = {
-                let b = self.bridge.read(cx);
-                (Arc::clone(&b.core), b.rt.clone())
-            };
+            let core = Arc::clone(&self.bridge.read(cx).core);
             let url_key = self.attachment.url.clone();
-            let task = rt.spawn(async move {
+            let task = self.rt.spawn(async move {
                 core.api()
                     .e2ee_download_attachment(&e2ee_id)
                     .await
@@ -421,20 +505,27 @@ impl VoiceNotePlayerView {
             cx.spawn(async move |this, cx| {
                 let res = task.await;
                 let _ = this.update(cx, |view, cx| {
+                    let still_current = view.play_generation == gen && view.is_loading;
                     view.is_loading = false;
                     match res {
                         Ok(Ok(bytes)) => {
                             cache_voice_note_bytes(&url_key, bytes.clone());
                             view.set_wav_bytes(bytes.clone(), cx);
-                            view.start_playback_from_bytes(bytes, cx);
+                            if still_current {
+                                view.start_playback_from_bytes(bytes, cx);
+                            }
                         }
                         Ok(Err(err)) => {
-                            view.error = Some(format!("Erro ao baixar áudio: {err}"));
-                            cx.notify();
+                            if still_current {
+                                view.error = Some(format!("Erro ao baixar áudio: {err}"));
+                                cx.notify();
+                            }
                         }
                         Err(err) => {
-                            view.error = Some(format!("Erro interno: {err}"));
-                            cx.notify();
+                            if still_current {
+                                view.error = Some(format!("Erro interno: {err}"));
+                                cx.notify();
+                            }
                         }
                     }
                 });
@@ -447,7 +538,26 @@ impl VoiceNotePlayerView {
         cx.notify();
     }
 
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self._poll_task = None;
+        self.play_generation = self.play_generation.wrapping_add(1);
+        self.is_loading = false;
+        self.is_playing = false;
+        self.progress = 0.0;
+        self.position_ms = 0;
+        if let Some(player) = self.player.take() {
+            self.rt.spawn_blocking(move || {
+                player.stop();
+                drop(player);
+            });
+        }
+        cx.notify();
+    }
+
     fn start_playback_from_bytes(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
+        if self.is_loading {
+            return;
+        }
         let output_device = {
             let raw = &self.bridge.read(cx).snapshot.settings.audio_output_device_id;
             if raw.trim().is_empty() {
@@ -457,23 +567,59 @@ impl VoiceNotePlayerView {
             }
         };
 
-        match VoiceNotePlayer::load_and_play(&bytes, output_device) {
-            Ok(player) => {
-                self.duration_ms = player.duration_ms();
-                self.position_ms = player.position_ms();
-                self.progress = player.progress();
-                self.is_playing = player.is_playing();
-                self.error = None;
-                self.player = Some(player);
-                self.start_poll_loop(cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.error = Some(err);
-                self.is_playing = false;
-                cx.notify();
-            }
-        }
+        self.is_loading = true;
+        self.error = None;
+        self.play_generation = self.play_generation.wrapping_add(1);
+        let gen = self.play_generation;
+        cx.notify();
+
+        let task = self
+            .rt
+            .spawn_blocking(move || VoiceNotePlayer::load_and_play(&bytes, output_device));
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.play_generation != gen || !view.is_loading {
+                    if let Ok(Ok(player)) = res {
+                        view.rt.spawn_blocking(move || {
+                            player.stop();
+                            drop(player);
+                        });
+                    }
+                    return;
+                }
+                view.is_loading = false;
+                match res {
+                    Ok(Ok(player)) => {
+                        view.duration_ms = player.duration_ms();
+                        view.position_ms = player.position_ms();
+                        view.progress = player.progress();
+                        view.is_playing = player.is_playing();
+                        view.error = None;
+                        if let Some(prev) = view.player.replace(player) {
+                            view.rt.spawn_blocking(move || {
+                                prev.stop();
+                                drop(prev);
+                            });
+                        }
+                        view.start_poll_loop(cx);
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        view.error = Some(err);
+                        view.is_playing = false;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        view.error = Some(format!("Erro interno de áudio: {err}"));
+                        view.is_playing = false;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn seek_to(&mut self, ratio: f32, cx: &mut Context<Self>) {
@@ -492,26 +638,37 @@ impl VoiceNotePlayerView {
                 .timer(Duration::from_millis(50))
                 .await;
 
-            let keep_going = this
-                .update(cx, |view, cx| {
-                    let Some(ref player) = view.player else {
-                        view.is_playing = false;
-                        return false;
-                    };
-                    view.progress = player.progress();
-                    view.position_ms = player.position_ms();
-                    view.duration_ms = player.duration_ms();
-                    view.is_playing = player.is_playing();
-                    cx.notify();
-                    view.is_playing
-                })
-                .unwrap_or(false);
+            let Ok(keep_going) = this.update(cx, |view, cx| {
+                let Some(ref player) = view.player else {
+                    view.is_playing = false;
+                    return false;
+                };
+                view.progress = player.progress();
+                view.position_ms = player.position_ms();
+                view.duration_ms = player.duration_ms();
+                view.is_playing = player.is_playing();
+                cx.notify();
+                view.is_playing
+            }) else {
+                break;
+            };
 
             if !keep_going {
                 break;
             }
         });
         self._poll_task = Some(task);
+    }
+}
+
+impl Drop for VoiceNotePlayerView {
+    fn drop(&mut self) {
+        if let Some(player) = self.player.take() {
+            self.rt.spawn_blocking(move || {
+                player.stop();
+                drop(player);
+            });
+        }
     }
 }
 

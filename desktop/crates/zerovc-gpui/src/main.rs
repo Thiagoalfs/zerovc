@@ -4,8 +4,14 @@ mod bridge;
 mod theme;
 mod views;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use gpui::http_client::{
+    anyhow, http, AsyncBody, HttpClient, Method, Request, Response, Result as HttpResult,
+    StatusCode, Url,
+};
 use gpui::{
     px, size, App, AppContext, Application, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowOptions,
@@ -14,6 +20,78 @@ use zerovc_core::state::CoreEngine;
 use zerovc_core::storage::{default_app_data_dir, APP_IDENTIFIER};
 use zerovc_core::updater;
 use zerovc_media::{start_background_monitor, MediaBridge, ProcessMonitorState};
+
+struct CoreHttpClient {
+    core: Arc<CoreEngine>,
+    rt: tokio::runtime::Handle,
+    user_agent: http::HeaderValue,
+}
+
+impl CoreHttpClient {
+    fn new(core: Arc<CoreEngine>, rt: tokio::runtime::Handle) -> Self {
+        Self {
+            core,
+            rt,
+            user_agent: http::HeaderValue::from_static("ZeroVC-Desktop/2.0.0"),
+        }
+    }
+}
+
+impl HttpClient for CoreHttpClient {
+    fn type_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
+    fn user_agent(&self) -> Option<&http::HeaderValue> {
+        Some(&self.user_agent)
+    }
+
+    fn send(
+        &self,
+        req: Request<AsyncBody>,
+    ) -> Pin<Box<dyn Future<Output = HttpResult<Response<AsyncBody>>> + Send + 'static>> {
+        if *req.method() != Method::GET {
+            let method = req.method().clone();
+            return Box::pin(async move {
+                Err(anyhow!("CoreHttpClient only supports GET requests, got {method}"))
+            });
+        }
+
+        let raw_uri = req.uri().to_string();
+        let url = self.core.api().resolve_asset_url(&raw_uri);
+        let core = Arc::clone(&self.core);
+        let join = self
+            .rt
+            .spawn(async move { core.api().fetch_asset_bytes(&url).await });
+
+        Box::pin(async move {
+            let raw = join
+                .await
+                .map_err(|e| anyhow!("Asset fetch task failed: {e}"))?
+                .map_err(|e| anyhow!("{e}"))?;
+
+            let status = StatusCode::from_u16(raw.status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            let mut builder = Response::builder().status(status);
+            for (name, value) in raw.headers {
+                if let (Ok(h_name), Ok(h_val)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    http::HeaderValue::from_str(&value),
+                ) {
+                    builder = builder.header(h_name, h_val);
+                }
+            }
+
+            builder
+                .body(AsyncBody::from(raw.body))
+                .map_err(|e| anyhow!("Failed to construct HTTP response: {e}"))
+        })
+    }
+
+    fn proxy(&self) -> Option<&Url> {
+        None
+    }
+}
 
 fn main() {
     let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
@@ -51,7 +129,11 @@ fn main() {
     let update_task =
         rt_handle.spawn(async { updater::check_for_update(env!("CARGO_PKG_VERSION")).await });
 
-    Application::new().run(move |cx: &mut App| {
+    let http_client = Arc::new(CoreHttpClient::new(Arc::clone(&core), rt_handle.clone()));
+
+    Application::new()
+        .with_http_client(http_client)
+        .run(move |cx: &mut App| {
         let bridge = cx.new(|cx| {
             bridge::AppBridge::new(
                 Arc::clone(&core),
@@ -66,8 +148,7 @@ fn main() {
             match update_task.await {
                 Ok(Ok(Some(update))) => {
                     let _ = bridge_for_update.update(cx, |b, cx| {
-                        b.update_available = Some(update.version);
-                        cx.notify();
+                        b.set_available_update(Some(update), cx);
                     });
                 }
                 Ok(Ok(None)) => {}

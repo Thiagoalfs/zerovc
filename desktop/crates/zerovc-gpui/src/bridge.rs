@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use gpui::Context;
 use tokio::sync::mpsc;
+use zerovc_core::api::{FriendsListResponse, DEFAULT_SERVER_URL};
 use zerovc_core::events::CoreEvent;
 use zerovc_core::state::{CoreEngine, CoreSnapshot};
 use zerovc_core::types::{ChannelType, User};
+use zerovc_core::updater::{self, AvailableUpdate, UpdateProgress};
 use zerovc_media::{AudioInputConfig, DetectedActivity, MediaBridge, MediaEvent};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +38,11 @@ pub enum ActiveModal {
 }
 
 enum BridgeSignal {
-    Snapshot(CoreSnapshot),
+    BaseUrl(String),
+    Snapshot {
+        snap: CoreSnapshot,
+        clear_friends_override: bool,
+    },
     Media(MediaEvent),
     BlockedUsers(Vec<User>),
     RefreshFriendsRequested,
@@ -46,13 +52,18 @@ pub struct AppBridge {
     pub core: Arc<CoreEngine>,
     pub media: Arc<MediaBridge>,
     pub rt: tokio::runtime::Handle,
+    pub base_url: String,
     pub snapshot: CoreSnapshot,
     pub speaking_user_ids: Vec<String>,
     pub active_view: ActiveView,
     pub active_modal: Option<ActiveModal>,
-    pub update_available: Option<String>,
+    pub update_available: Option<AvailableUpdate>,
+    pub is_updating: bool,
+    pub update_progress: Option<UpdateProgress>,
+    pub update_error: Option<String>,
     pub is_loading_auth: bool,
     pub auth_error: Option<String>,
+    pub voice_error: Option<String>,
     pub selected_guild_id: Option<String>,
     pub streamer_apps: Vec<String>,
     pub detected_activity: Option<DetectedActivity>,
@@ -62,6 +73,7 @@ pub struct AppBridge {
     pub modal_error: Option<String>,
     pub invite_code_preview: Option<String>,
     pub voice_camera_on: bool,
+    friends_override: Option<FriendsListResponse>,
 }
 
 impl AppBridge {
@@ -80,22 +92,65 @@ impl AppBridge {
         let tx_media = tx.clone();
 
         rt.spawn(async move {
+            let base = core_for_events.api().base_url().await;
+            if tx_core.send(BridgeSignal::BaseUrl(base)).is_err() {
+                return;
+            }
             let initial = core_for_events.snapshot().await;
-            let _ = tx_core.send(BridgeSignal::Snapshot(initial));
+            if tx_core
+                .send(BridgeSignal::Snapshot {
+                    snap: initial,
+                    clear_friends_override: false,
+                })
+                .is_err()
+            {
+                return;
+            }
 
             let mut core_rx = core_for_events.subscribe();
             loop {
                 match core_rx.recv().await {
                     Ok(ev) => {
+                        let is_hydrated = matches!(ev, CoreEvent::Hydrated);
+                        let is_friend_updated = matches!(ev, CoreEvent::FriendUpdated);
                         let snap = core_for_events.snapshot().await;
-                        let _ = tx_core.send(BridgeSignal::Snapshot(snap));
-                        if matches!(ev, CoreEvent::FriendUpdated | CoreEvent::Hydrated) {
-                            let _ = tx_core.send(BridgeSignal::RefreshFriendsRequested);
+                        if tx_core
+                            .send(BridgeSignal::Snapshot {
+                                snap,
+                                clear_friends_override: is_hydrated,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                        // Only trigger friend refresh on FriendUpdated (never on Hydrated) to avoid loops.
+                        if is_friend_updated
+                            && tx_core.send(BridgeSignal::RefreshFriendsRequested).is_err()
+                        {
+                            break;
+                        }
+                        if is_hydrated {
+                            let blocks = core_for_events
+                                .api()
+                                .list_blocks()
+                                .await
+                                .unwrap_or_default();
+                            if tx_core.send(BridgeSignal::BlockedUsers(blocks)).is_err() {
+                                break;
+                            }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snap = core_for_events.snapshot().await;
-                        let _ = tx_core.send(BridgeSignal::Snapshot(snap));
+                        if tx_core
+                            .send(BridgeSignal::Snapshot {
+                                snap,
+                                clear_friends_override: false,
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
@@ -107,7 +162,9 @@ impl AppBridge {
             loop {
                 match media_rx.recv().await {
                     Ok(ev) => {
-                        let _ = tx_media.send(BridgeSignal::Media(ev));
+                        if tx_media.send(BridgeSignal::Media(ev)).is_err() {
+                            break;
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -118,24 +175,40 @@ impl AppBridge {
         cx.spawn(async move |this, cx| {
             while let Some(signal) = rx.recv().await {
                 let should_refresh_friends = matches!(signal, BridgeSignal::RefreshFriendsRequested);
-                let _ = this.update(cx, |bridge, cx| {
-                    match signal {
-                        BridgeSignal::Snapshot(snap) => {
-                            bridge.apply_snapshot(snap);
+                if this
+                    .update(cx, |bridge, cx| {
+                        match signal {
+                            BridgeSignal::BaseUrl(url) => {
+                                if !url.trim().is_empty() {
+                                    bridge.base_url = url;
+                                }
+                            }
+                            BridgeSignal::Snapshot {
+                                snap,
+                                clear_friends_override,
+                            } => {
+                                if clear_friends_override {
+                                    bridge.friends_override = None;
+                                }
+                                bridge.apply_snapshot(snap);
+                            }
+                            BridgeSignal::Media(ev) => {
+                                bridge.apply_media_event(ev);
+                            }
+                            BridgeSignal::BlockedUsers(users) => {
+                                bridge.blocked_users = users;
+                            }
+                            BridgeSignal::RefreshFriendsRequested => {}
                         }
-                        BridgeSignal::Media(ev) => {
-                            bridge.apply_media_event(ev);
+                        if should_refresh_friends {
+                            bridge.refresh_friends(cx);
                         }
-                        BridgeSignal::BlockedUsers(users) => {
-                            bridge.blocked_users = users;
-                        }
-                        BridgeSignal::RefreshFriendsRequested => {}
-                    }
-                    if should_refresh_friends {
-                        bridge.refresh_friends(cx);
-                    }
-                    cx.notify();
-                });
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -144,13 +217,18 @@ impl AppBridge {
             core,
             media,
             rt,
+            base_url: DEFAULT_SERVER_URL.to_string(),
             snapshot: CoreSnapshot::default(),
             speaking_user_ids: Vec::new(),
             active_view: ActiveView::Home,
             active_modal: None,
             update_available: None,
+            is_updating: false,
+            update_progress: None,
+            update_error: None,
             is_loading_auth: false,
             auth_error: None,
+            voice_error: None,
             selected_guild_id: None,
             streamer_apps: Vec::new(),
             detected_activity: None,
@@ -160,15 +238,22 @@ impl AppBridge {
             modal_error: None,
             invite_code_preview: None,
             voice_camera_on: false,
+            friends_override: None,
         }
     }
 
-    fn apply_snapshot(&mut self, snap: CoreSnapshot) {
+    fn apply_snapshot(&mut self, mut snap: CoreSnapshot) {
         if snap.current_user.is_none() {
             self.active_view = ActiveView::Home;
             self.selected_guild_id = None;
             self.speaking_user_ids.clear();
             self.blocked_users.clear();
+            self.voice_error = None;
+            self.friends_override = None;
+        } else if let Some(ref f) = self.friends_override {
+            snap.friends = f.friends.clone();
+            snap.pending_friends = f.pending.clone();
+            snap.incoming_friends = f.incoming.clone();
         }
         // Keep selected_guild_id valid if current guild was deleted.
         if let Some(ref gid) = self.selected_guild_id {
@@ -180,6 +265,86 @@ impl AppBridge {
             }
         }
         self.snapshot = snap;
+    }
+
+    pub fn set_available_update(
+        &mut self,
+        update: Option<AvailableUpdate>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_available = update;
+        if self.update_available.is_some() {
+            self.update_error = None;
+        }
+        cx.notify();
+    }
+
+    pub fn apply_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.is_updating {
+            return;
+        }
+        let Some(update) = self.update_available.clone() else {
+            return;
+        };
+
+        self.is_updating = true;
+        self.update_error = None;
+        self.update_progress = Some(UpdateProgress {
+            percent: 0.0,
+            transferred: 0,
+            total: 0,
+            installing: false,
+        });
+        cx.notify();
+
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<UpdateProgress>();
+        let mut last_pct: i32 = -1;
+        let mut last_installing = false;
+        let task = self.rt.spawn(async move {
+            updater::download_and_apply_update(&update, move |progress| {
+                let pct = progress.percent.round() as i32;
+                if pct != last_pct || progress.installing != last_installing {
+                    last_pct = pct;
+                    last_installing = progress.installing;
+                    let _ = prog_tx.send(progress);
+                }
+            })
+            .await
+        });
+
+        cx.spawn(async move |this, cx| {
+            while let Some(progress) = prog_rx.recv().await {
+                if this
+                    .update(cx, |bridge, cx| {
+                        bridge.update_progress = Some(progress);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_updating = false;
+                bridge.update_progress = None;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.update_available = None;
+                        bridge.update_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        bridge.update_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.update_error = Some(format!("Falha na atualização: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_media_event(&mut self, ev: MediaEvent) {
@@ -328,6 +493,9 @@ impl AppBridge {
     }
 
     pub fn join_voice_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        self.voice_error = None;
+        cx.notify();
+
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
         let is_muted = self.snapshot.voice_muted;
@@ -385,12 +553,19 @@ impl AppBridge {
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let snap = {
-                let core_opt = this.read_with(cx, |b, _| Arc::clone(&b.core)).ok();
-                core_opt
-            };
-            let _ = (res, snap);
             let _ = this.update(cx, |bridge, cx| {
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.voice_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        bridge.voice_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.voice_error =
+                            Some(format!("Erro ao conectar ao canal de voz: {join_err}"));
+                    }
+                }
                 bridge.refresh_snapshot(cx);
                 cx.notify();
             });
@@ -399,6 +574,7 @@ impl AppBridge {
     }
 
     pub fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        self.voice_error = None;
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
         let task = self.rt.spawn(async move {
@@ -410,6 +586,7 @@ impl AppBridge {
             let _ = task.await;
             let _ = this.update(cx, |bridge, cx| {
                 bridge.speaking_user_ids.clear();
+                bridge.voice_error = None;
                 bridge.refresh_snapshot(cx);
                 cx.notify();
             });
@@ -510,15 +687,23 @@ impl AppBridge {
     pub fn refresh_friends(&self, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         let task = self.rt.spawn(async move {
-            let blocks = core.api().list_blocks().await.unwrap_or_default();
-            let _ = core.hydrate().await;
-            blocks
+            let (friends_res, blocks_res) =
+                tokio::join!(core.api().list_friends(), core.api().list_blocks());
+            (friends_res.ok(), blocks_res.ok())
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(blocks) = task.await {
+            if let Ok((friends_opt, blocks_opt)) = task.await {
                 let _ = this.update(cx, |bridge, cx| {
-                    bridge.blocked_users = blocks;
+                    if let Some(friends_resp) = friends_opt {
+                        bridge.snapshot.friends = friends_resp.friends.clone();
+                        bridge.snapshot.pending_friends = friends_resp.pending.clone();
+                        bridge.snapshot.incoming_friends = friends_resp.incoming.clone();
+                        bridge.friends_override = Some(friends_resp);
+                    }
+                    if let Some(blocks) = blocks_opt {
+                        bridge.blocked_users = blocks;
+                    }
                     cx.notify();
                 });
             }

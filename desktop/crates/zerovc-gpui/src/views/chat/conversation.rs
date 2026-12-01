@@ -7,12 +7,12 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, App, AppContext, Context, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use tokio::sync::mpsc;
 use zerovc_core::api::{SendMessageRequest, UpdateProfileRequest};
 use zerovc_core::events::CoreEvent;
-use zerovc_core::types::{Attachment, Message, User, VoiceJoinResponse};
+use zerovc_core::types::{Attachment, Message, User, UserStatus, VoiceJoinResponse};
 use zerovc_media::AudioInputConfig;
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
@@ -78,11 +78,13 @@ pub struct ConversationView {
     composer: Entity<MessageInputView>,
     picker: Entity<EmojiGifPickerView>,
     scroll_handle: ScrollHandle,
+    last_user_id: Option<String>,
     active_key: Option<String>,
     fetched_history: HashMap<String, Vec<Message>>,
     pinned_by_key: HashMap<String, Vec<Message>>,
     voice_players: HashMap<String, Entity<VoiceNotePlayerView>>,
     typing_by_channel: HashMap<String, HashMap<String, Instant>>,
+    _typing_prune_task: Option<Task<()>>,
     loading_history: bool,
     loading_more: bool,
     show_pinned: bool,
@@ -120,7 +122,7 @@ impl ConversationView {
             this.handle_picker_event(ev.clone(), cx);
         }));
 
-        // Listen to CoreEvent stream for TypingStarted and message edits/deletions in DMs/Groups.
+        // Listen to CoreEvent stream for TypingStarted and live messages/edits/deletions.
         let (core, rt) = {
             let b = bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -134,6 +136,7 @@ impl ConversationView {
                         let interested = matches!(
                             ev,
                             CoreEvent::TypingStarted { .. }
+                                | CoreEvent::MessageReceived { .. }
                                 | CoreEvent::DmMessageReceived { .. }
                                 | CoreEvent::DmMessageUpdated { .. }
                                 | CoreEvent::DmMessageDeleted { .. }
@@ -155,36 +158,14 @@ impl ConversationView {
 
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
-                let _ = this.update(cx, |view, cx| {
-                    view.handle_core_event(ev, cx);
-                });
-            }
-        })
-        .detach();
-
-        // Prune stale typing indicators every 1.5s.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(1500))
-                .await;
-            let alive = this
-                .update(cx, |view, cx| {
-                    let mut changed = false;
-                    let now = Instant::now();
-                    for map in view.typing_by_channel.values_mut() {
-                        let before = map.len();
-                        map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
-                        if map.len() != before {
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
+                if this
+                    .update(cx, |view, cx| {
+                        view.handle_core_event(ev, cx);
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
         })
         .detach();
@@ -194,11 +175,13 @@ impl ConversationView {
             composer,
             picker,
             scroll_handle: ScrollHandle::new(),
+            last_user_id: None,
             active_key: None,
             fetched_history: HashMap::new(),
             pinned_by_key: HashMap::new(),
             voice_players: HashMap::new(),
             typing_by_channel: HashMap::new(),
+            _typing_prune_task: None,
             loading_history: false,
             loading_more: false,
             show_pinned: false,
@@ -223,17 +206,118 @@ impl ConversationView {
         ConversationTarget::from_active_view(&self.bridge.read(cx).active_view)
     }
 
+    fn clear_voice_players(&mut self, cx: &mut Context<Self>) {
+        for player in self.voice_players.values() {
+            player.update(cx, |p, cx| p.stop(cx));
+        }
+        self.voice_players.clear();
+    }
+
+    fn clear_session_state(&mut self, cx: &mut Context<Self>) {
+        self.active_key = None;
+        self.fetched_history.clear();
+        self.pinned_by_key.clear();
+        self.clear_voice_players(cx);
+        self.typing_by_channel.clear();
+        self._typing_prune_task = None;
+        self.loading_history = false;
+        self.loading_more = false;
+        self.show_pinned = false;
+        self.loading_pins = false;
+        self.show_search = false;
+        self.search_query.clear();
+        self.search_results.clear();
+        self.has_searched = false;
+        self.is_searching = false;
+        self.picker_open = false;
+        self.pending_reaction_message_id = None;
+        self.status_notice = None;
+        self.last_message_count = 0;
+        self.composer.update(cx, |c, cx| {
+            c.clear_modes(cx);
+            c.set_picker_open(false, cx);
+        });
+    }
+
+    fn ensure_typing_prune_task(&mut self, cx: &mut Context<Self>) {
+        if self._typing_prune_task.is_some() || self.typing_by_channel.is_empty() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let Ok(keep_going) = this.update(cx, |view, cx| {
+                let mut changed = false;
+                let now = Instant::now();
+                for map in view.typing_by_channel.values_mut() {
+                    let before = map.len();
+                    map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(5));
+                    if map.len() != before {
+                        changed = true;
+                    }
+                }
+                let prev_channels = view.typing_by_channel.len();
+                view.typing_by_channel.retain(|_, map| !map.is_empty());
+                if view.typing_by_channel.len() != prev_channels {
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+                if view.typing_by_channel.is_empty() {
+                    view._typing_prune_task = None;
+                    false
+                } else {
+                    true
+                }
+            }) else {
+                break;
+            };
+            if !keep_going {
+                break;
+            }
+        });
+        self._typing_prune_task = Some(task);
+    }
+
     fn on_bridge_updated(&mut self, cx: &mut Context<Self>) {
+        let current_user_id = self
+            .bridge
+            .read(cx)
+            .snapshot
+            .current_user
+            .as_ref()
+            .map(|u| u.id.clone());
+
+        if current_user_id.is_none()
+            || (self.last_user_id.is_some() && self.last_user_id != current_user_id)
+        {
+            self.clear_session_state(cx);
+            self.last_user_id = current_user_id.clone();
+            if current_user_id.is_none() {
+                cx.notify();
+                return;
+            }
+        } else {
+            self.last_user_id = current_user_id;
+        }
+
         let target = self.current_target(cx);
         let next_key = target.as_ref().map(ConversationTarget::key);
 
         if next_key != self.active_key {
             self.active_key = next_key;
+            self.clear_voice_players(cx);
+            self.loading_history = false;
+            self.loading_more = false;
             self.show_pinned = false;
+            self.loading_pins = false;
             self.show_search = false;
             self.search_query.clear();
             self.search_results.clear();
             self.has_searched = false;
+            self.is_searching = false;
             self.picker_open = false;
             self.pending_reaction_message_id = None;
             self.status_notice = None;
@@ -247,14 +331,15 @@ impl ConversationView {
             });
 
             if let Some(t) = target {
+                let existing = self.collect_messages(&t, cx);
+                self.sync_voice_players(&existing, cx);
                 self.load_messages_for_target(t, None, cx);
             }
             self.scroll_handle.scroll_to_bottom();
-        } else {
-            let count = target
-                .as_ref()
-                .map(|t| self.collect_messages(t, cx).len())
-                .unwrap_or(0);
+        } else if let Some(ref t) = target {
+            let msgs = self.collect_messages(t, cx);
+            self.sync_voice_players(&msgs, cx);
+            let count = msgs.len();
             if count > self.last_message_count {
                 self.last_message_count = count;
                 self.scroll_handle.scroll_to_bottom();
@@ -328,12 +413,30 @@ impl ConversationView {
                         .entry(channel_id)
                         .or_default()
                         .insert(user_id, Instant::now());
+                    self.ensure_typing_prune_task(cx);
                     cx.notify();
                 }
+            }
+            CoreEvent::MessageReceived {
+                channel_id,
+                message,
+            }
+            | CoreEvent::MessageUpdated {
+                channel_id,
+                message,
+            } => {
+                let key = format!("ch:{channel_id}");
+                if self.active_key.as_deref() == Some(key.as_str()) {
+                    self.sync_voice_players(std::slice::from_ref(&message), cx);
+                }
+                cx.notify();
             }
             CoreEvent::DmMessageReceived { room_id, message }
             | CoreEvent::DmMessageUpdated { room_id, message } => {
                 let key = format!("dm:{room_id}");
+                if self.active_key.as_deref() == Some(key.as_str()) {
+                    self.sync_voice_players(std::slice::from_ref(&message), cx);
+                }
                 if let Some(list) = self.fetched_history.get_mut(&key) {
                     upsert_msg(list, message);
                 }
@@ -352,6 +455,9 @@ impl ConversationView {
             CoreEvent::GroupMessageReceived { group_id, message }
             | CoreEvent::GroupMessageUpdated { group_id, message } => {
                 let key = format!("grp:{group_id}");
+                if self.active_key.as_deref() == Some(key.as_str()) {
+                    self.sync_voice_players(std::slice::from_ref(&message), cx);
+                }
                 if let Some(list) = self.fetched_history.get_mut(&key) {
                     upsert_msg(list, message);
                 }
@@ -451,8 +557,14 @@ impl ConversationView {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |view, cx| {
-                view.loading_history = false;
-                view.loading_more = false;
+                let is_active = view.active_key.as_deref() == Some(key.as_str());
+                if is_active {
+                    if before.is_none() {
+                        view.loading_history = false;
+                    } else {
+                        view.loading_more = false;
+                    }
+                }
                 match res {
                     Ok(Ok(msgs)) => {
                         if !matches!(target, ConversationTarget::Channel { .. }) {
@@ -469,7 +581,7 @@ impl ConversationView {
                                 *entry = combined;
                             }
                         }
-                        if view.active_key.as_deref() == Some(key.as_str()) {
+                        if is_active {
                             let all_msgs = view.collect_messages(&target, cx);
                             view.sync_voice_players(&all_msgs, cx);
                             if before.is_none() {
@@ -480,10 +592,14 @@ impl ConversationView {
                         view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
                     }
                     Ok(Err(err)) => {
-                        view.status_notice = Some(format!("Erro ao carregar mensagens: {err}"));
+                        if is_active {
+                            view.status_notice = Some(format!("Erro ao carregar mensagens: {err}"));
+                        }
                     }
                     Err(err) => {
-                        view.status_notice = Some(format!("Erro interno: {err}"));
+                        if is_active {
+                            view.status_notice = Some(format!("Erro interno: {err}"));
+                        }
                     }
                 }
                 cx.notify();
@@ -1382,7 +1498,13 @@ impl ConversationView {
                             .to_string()
                     })
                     .unwrap_or_else(|| "Mensagem Direta".to_string());
-                let sub = recipient.as_ref().and_then(|u| u.custom_status.clone());
+                let sub = recipient.as_ref().and_then(|u| {
+                    if u.status != UserStatus::Offline {
+                        u.custom_status.clone().filter(|s| !s.trim().is_empty())
+                    } else {
+                        None
+                    }
+                });
                 (title, sub, recipient, true)
             }
             ActiveView::DmGroup { group_id } => {

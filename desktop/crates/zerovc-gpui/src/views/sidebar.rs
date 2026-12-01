@@ -1,17 +1,17 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
     div, img, px, rgb, rgba, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
     ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Subscription, Window,
+    StyledImage, Subscription, Task, Window,
 };
 use zerovc_core::types::{Channel, ChannelType, Guild, User, UserStatus, VoiceSession};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::theme::{
-    avatar_accent, avatar_circle, icon_button, initials_for, pill_badge, status_label, BG_ACTIVE,
-    BG_DARK, BG_DARKER, BG_DARKEST, BG_HOVER, BG_USER_BAR, BORDER_SUBTLE, BRAND, DND_RED,
-    SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    avatar_accent, avatar_circle, icon_button, initials_for, pill_badge, resolve_media_url,
+    status_label, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_HOVER, BG_USER_BAR,
+    BORDER_SUBTLE, BRAND, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 // ============================================================================
@@ -32,12 +32,13 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (guilds, active_view, selected_guild_id) = {
+        let (guilds, active_view, selected_guild_id, base_url) = {
             let b = self.bridge.read(cx);
             (
                 b.snapshot.guilds.clone(),
                 b.active_view.clone(),
                 b.selected_guild_id.clone(),
+                b.base_url.clone(),
             )
         };
 
@@ -94,11 +95,15 @@ impl Render for ServerList {
                 avatar_accent(&guild.name)
             };
             let bridge_click = self.bridge.clone();
+            let resolved_icon = guild
+                .icon_url
+                .as_deref()
+                .map(|u| resolve_media_url(&base_url, u));
 
             list = list.child(render_rail_item(
                 SharedString::from(format!("rail-guild-{}", guild.id)),
                 initials,
-                guild.icon_url.as_deref(),
+                resolved_icon.as_deref(),
                 is_active,
                 accent,
                 move |_, _, cx| {
@@ -230,7 +235,7 @@ impl ChannelList {
 
 impl Render for ChannelList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (guild_opt, active_view, active_voice_id, read_states, speaking_ids) = {
+        let (guild_opt, active_view, active_voice_id, read_states, speaking_ids, base_url) = {
             let b = self.bridge.read(cx);
             (
                 b.active_guild().cloned(),
@@ -238,6 +243,7 @@ impl Render for ChannelList {
                 b.snapshot.active_voice_channel_id.clone(),
                 b.snapshot.read_states.clone(),
                 b.speaking_user_ids.clone(),
+                b.base_url.clone(),
             )
         };
 
@@ -349,6 +355,7 @@ impl Render for ChannelList {
                 read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
                 Self::channel_voice_sessions(b_ref, ch),
                 &speaking_ids,
+                &base_url,
             ));
         }
 
@@ -383,6 +390,7 @@ impl Render for ChannelList {
                     read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
                     Self::channel_voice_sessions(b_ref, ch),
                     &speaking_ids,
+                    &base_url,
                 ));
             }
         }
@@ -410,6 +418,7 @@ impl ChannelList {
         unread_count: u32,
         voice_sessions: Vec<VoiceSession>,
         speaking_ids: &[String],
+        base_url: &str,
     ) -> Div {
         let is_voice = channel.channel_type == ChannelType::Voice;
         let is_selected = if is_voice {
@@ -555,7 +564,11 @@ impl ChannelList {
                                 .overflow_hidden()
                                 .child(avatar_circle(
                                     name,
-                                    vs.user.avatar_url.as_deref(),
+                                    vs.user
+                                        .avatar_url
+                                        .as_deref()
+                                        .map(|u| resolve_media_url(base_url, u))
+                                        .as_deref(),
                                     22.0,
                                     is_speaking,
                                     None,
@@ -603,13 +616,14 @@ impl DMChannelList {
 
 impl Render for DMChannelList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dm_rooms, dm_groups, active_view, pending_count) = {
+        let (dm_rooms, dm_groups, active_view, pending_count, base_url) = {
             let b = self.bridge.read(cx);
             (
                 b.snapshot.dm_rooms.clone(),
                 b.snapshot.dm_groups.clone(),
                 b.active_view.clone(),
                 b.snapshot.incoming_friends.len(),
+                b.base_url.clone(),
             )
         };
 
@@ -744,7 +758,11 @@ impl Render for DMChannelList {
                     })
                     .child(avatar_circle(
                         &name,
-                        room.recipient.avatar_url.as_deref(),
+                        room.recipient
+                            .avatar_url
+                            .as_deref()
+                            .map(|u| resolve_media_url(&base_url, u))
+                            .as_deref(),
                         32.0,
                         false,
                         Some(room.recipient.status),
@@ -843,7 +861,11 @@ impl Render for DMChannelList {
                         })
                         .child(avatar_circle(
                             &label,
-                            group.icon_url.as_deref(),
+                            group
+                                .icon_url
+                                .as_deref()
+                                .map(|u| resolve_media_url(&base_url, u))
+                                .as_deref(),
                             32.0,
                             false,
                             None,
@@ -909,14 +931,18 @@ impl MemberList {
 
 impl Render for MemberList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (guild_opt, speaking_ids) = {
+        let (guild_opt, speaking_ids, base_url) = {
             let b = self.bridge.read(cx);
-            (b.active_guild().cloned(), b.speaking_user_ids.clone())
+            (
+                b.active_guild().cloned(),
+                b.speaking_user_ids.clone(),
+                b.base_url.clone(),
+            )
         };
 
         let Some(guild) = guild_opt else {
             return div()
-                .w(px(240.0))
+                .w_full()
                 .h_full()
                 .bg(rgb(BG_DARKER))
                 .into_any_element();
@@ -934,7 +960,7 @@ impl Render for MemberList {
 
         let mut container = div()
             .id("member-list-scroll")
-            .w(px(240.0))
+            .w_full()
             .h_full()
             .bg(rgb(BG_DARKER))
             .border_l_1()
@@ -958,7 +984,7 @@ impl Render for MemberList {
             );
             for m in online {
                 let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
-                container = container.child(self.render_member_row(m, is_speaking, false));
+                container = container.child(self.render_member_row(m, is_speaking, false, &base_url));
             }
         }
 
@@ -974,7 +1000,7 @@ impl Render for MemberList {
                     .child(format!("OFFLINE — {}", offline.len())),
             );
             for m in offline {
-                container = container.child(self.render_member_row(m, false, true));
+                container = container.child(self.render_member_row(m, false, true, &base_url));
             }
         }
 
@@ -983,7 +1009,13 @@ impl Render for MemberList {
 }
 
 impl MemberList {
-    fn render_member_row(&self, member: User, is_speaking: bool, is_offline: bool) -> impl IntoElement {
+    fn render_member_row(
+        &self,
+        member: User,
+        is_speaking: bool,
+        is_offline: bool,
+        base_url: &str,
+    ) -> impl IntoElement {
         let name = member
             .display_name
             .as_deref()
@@ -1055,7 +1087,11 @@ impl MemberList {
             })
             .child(avatar_circle(
                 &name,
-                member.avatar_url.as_deref(),
+                member
+                    .avatar_url
+                    .as_deref()
+                    .map(|u| resolve_media_url(base_url, u))
+                    .as_deref(),
                 32.0,
                 is_speaking,
                 Some(member.status),
@@ -1071,12 +1107,60 @@ impl MemberList {
 pub struct UserBar {
     bridge: Entity<AppBridge>,
     _sub: Subscription,
+    _activity_timer: Option<Task<()>>,
 }
 
 impl UserBar {
     pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
-        Self { bridge, _sub: sub }
+        let sub = cx.observe(&bridge, |this, _, cx| {
+            this.sync_activity_timer(cx);
+            cx.notify();
+        });
+        let mut bar = Self {
+            bridge,
+            _sub: sub,
+            _activity_timer: None,
+        };
+        bar.sync_activity_timer(cx);
+        bar
+    }
+
+    fn has_active_activity(bridge: &AppBridge) -> bool {
+        bridge.detected_activity.is_some()
+            || bridge
+                .snapshot
+                .current_user
+                .as_ref()
+                .and_then(|u| u.custom_activity.as_ref())
+                .is_some()
+    }
+
+    fn sync_activity_timer(&mut self, cx: &mut Context<Self>) {
+        let active = Self::has_active_activity(self.bridge.read(cx));
+        if active && self._activity_timer.is_none() {
+            let task = cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |bar, cx| {
+                        let still_active = Self::has_active_activity(bar.bridge.read(cx));
+                        if !still_active {
+                            bar._activity_timer = None;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            });
+            self._activity_timer = Some(task);
+        } else if !active {
+            self._activity_timer = None;
+        }
     }
 
     fn format_elapsed(start_ms_or_sec: u64) -> String {
@@ -1112,7 +1196,19 @@ impl UserBar {
 
 impl Render for UserBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (user_opt, active_voice_id, voice_label, muted, deafened, cam_on, screenshare_on, activity_info, is_speaking) = {
+        let (
+            user_opt,
+            active_voice_id,
+            voice_label,
+            voice_error,
+            muted,
+            deafened,
+            cam_on,
+            screenshare_on,
+            activity_info,
+            is_speaking,
+            base_url,
+        ) = {
             let b = self.bridge.read(cx);
             let user_opt = b.snapshot.current_user.clone();
             let is_speaking = user_opt
@@ -1146,12 +1242,14 @@ impl Render for UserBar {
                 user_opt,
                 b.snapshot.active_voice_channel_id.clone(),
                 voice_label,
+                b.voice_error.clone(),
                 b.snapshot.voice_muted,
                 b.snapshot.voice_deafened,
                 b.voice_camera_on,
                 b.snapshot.voice_screensharing,
                 activity_info,
                 is_speaking,
+                b.base_url.clone(),
             )
         };
 
@@ -1163,6 +1261,47 @@ impl Render for UserBar {
             .flex()
             .flex_col()
             .flex_shrink_0();
+
+        if let Some(err) = voice_error {
+            let bridge_clear = self.bridge.clone();
+            wrapper = wrapper.child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(rgba(0xda373c22))
+                    .border_b_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_color(rgb(DND_RED))
+                            .text_xs()
+                            .child(err),
+                    )
+                    .child(
+                        div()
+                            .id("userbar-voice-err-dismiss")
+                            .px(px(4.0))
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_xs()
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                            .on_click(move |_, _, cx| {
+                                bridge_clear.update(cx, |b, cx| {
+                                    b.voice_error = None;
+                                    cx.notify();
+                                });
+                            })
+                            .child("✕"),
+                    ),
+            );
+        }
 
         // 1. Voice connection bar
         if active_voice_id.is_some() {
@@ -1340,7 +1479,10 @@ impl Render for UserBar {
                             })
                             .child(avatar_circle(
                                 &display,
-                                user.avatar_url.as_deref(),
+                                user.avatar_url
+                                    .as_deref()
+                                    .map(|u| resolve_media_url(&base_url, u))
+                                    .as_deref(),
                                 34.0,
                                 is_speaking,
                                 Some(user.status),

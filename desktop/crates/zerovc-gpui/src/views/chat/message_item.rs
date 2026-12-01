@@ -740,9 +740,20 @@ pub fn format_timestamp(raw: &str) -> String {
     }
     // Extract HH:MM from ISO-8601 strings like "2026-12-01T14:27:22Z" or "2026-12-01 14:27:22".
     if let Some(t_idx) = trimmed.find(['T', ' ']) {
-        let time_part = &trimmed[t_idx + 1..];
-        if time_part.len() >= 5 && time_part.as_bytes()[2] == b':' {
-            return time_part[..5].to_string();
+        if let Some(time_part) = trimmed.get(t_idx + 1..) {
+            if time_part.is_char_boundary(5) {
+                if let Some(hhmm) = time_part.get(..5) {
+                    let b = hhmm.as_bytes();
+                    if b[0].is_ascii_digit()
+                        && b[1].is_ascii_digit()
+                        && b[2] == b':'
+                        && b[3].is_ascii_digit()
+                        && b[4].is_ascii_digit()
+                    {
+                        return hhmm.to_string();
+                    }
+                }
+            }
         }
     }
     trimmed.chars().take(16).collect()
@@ -799,5 +810,21 @@ fn parse_hex_color(raw: &str) -> Option<u32> {
         u32::from_str_radix(hex, 16).ok()
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_timestamp;
+
+    #[test]
+    fn format_timestamp_extracts_ascii_hhmm_and_never_panics_on_utf8() {
+        assert_eq!(format_timestamp("2026-12-01T14:27:22Z"), "14:27");
+        assert_eq!(format_timestamp("2026-12-01 09:05:00"), "09:05");
+        assert_eq!(format_timestamp(""), "");
+        // Byte index 2 is ':' and byte index 5 falls inside a multibyte UTF-8 char.
+        assert_eq!(format_timestamp("foo á:bá"), "foo á:bá");
+        assert_eq!(format_timestamp("T á:é"), "T á:é");
+        assert_eq!(format_timestamp("2026-12-01T12:3é"), "2026-12-01T12:3é");
     }
 }
