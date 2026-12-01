@@ -74,7 +74,7 @@ jobs:
           path: release-out/*
 
   release-linux:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
