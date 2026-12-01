@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -73,22 +75,27 @@ type itunesSearchResponse struct {
 }
 
 type GameHandler struct {
-	db        *database.DB
-	apiKey    string
-	client    *http.Client
-	cache     *cache.TTLCache[string, []GameSearchResult]
-	iconCache *cache.TTLCache[string, ActivityIconResult]
+	db       *database.DB
+	apiKey   string
+	iconsDir string
+	client   *http.Client
+	cache    *cache.TTLCache[string, []GameSearchResult]
 }
 
-func NewGameHandler(db *database.DB, apiKey string) *GameHandler {
+func NewGameHandler(db *database.DB, apiKey string, uploadDir string) *GameHandler {
+	iconsDir := ""
+	if strings.TrimSpace(uploadDir) != "" {
+		iconsDir = filepath.Join(uploadDir, "activity_icons")
+		_ = os.MkdirAll(iconsDir, 0755)
+	}
 	return &GameHandler{
-		db:     db,
-		apiKey: strings.TrimSpace(apiKey),
+		db:       db,
+		apiKey:   strings.TrimSpace(apiKey),
+		iconsDir: iconsDir,
 		client: &http.Client{
 			Timeout: 6 * time.Second,
 		},
-		cache:     cache.NewTTLCache[string, []GameSearchResult](1000, 0),
-		iconCache: cache.NewTTLCache[string, ActivityIconResult](2000, 0),
+		cache: cache.NewTTLCache[string, []GameSearchResult](200, 0),
 	}
 }
 
@@ -208,53 +215,110 @@ func pickBestITunesIcon(query string, items []itunesSearchItem) (string, string)
 	return bestName, bestArt
 }
 
-func validateSquareImageBytes(data []byte) bool {
+func detectSquareImageFormat(data []byte) (string, bool) {
 	if len(data) < 16 {
-		return false
+		return "", false
 	}
-	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || cfg.Width < 32 || cfg.Height < 32 {
-		return false
+		return "", false
 	}
 	ratio := float64(cfg.Width) / float64(cfg.Height)
-	return ratio >= 0.80 && ratio <= 1.25
+	if ratio < 0.80 || ratio > 1.25 {
+		return "", false
+	}
+	switch format {
+	case "jpeg":
+		return ".jpg", true
+	case "png":
+		return ".png", true
+	case "gif":
+		return ".gif", true
+	default:
+		return "", false
+	}
 }
 
-func (h *GameHandler) isSquareLogoImage(ctx context.Context, imageURL string) bool {
+func validateSquareImageBytes(data []byte) bool {
+	_, ok := detectSquareImageFormat(data)
+	return ok
+}
+
+func safeIconSlug(normName string) string {
+	var b strings.Builder
+	for _, r := range normName {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else if r == ' ' {
+			b.WriteByte('-')
+		}
+		if b.Len() >= 80 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func saveSquareIconBytesToDisk(iconsDir, normName string, data []byte) (string, bool) {
+	ext, ok := detectSquareImageFormat(data)
+	if !ok || iconsDir == "" {
+		return "", false
+	}
+	slug := safeIconSlug(normName)
+	if slug == "" {
+		return "", false
+	}
+	if err := os.MkdirAll(iconsDir, 0755); err != nil {
+		return "", false
+	}
+	filename := slug + ext
+	targetPath := filepath.Join(iconsDir, filename)
+	tmpPath := targetPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+		return "", false
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", false
+	}
+	return "/assets/activity_icons/" + filename, true
+}
+
+func (h *GameHandler) downloadAndSaveSquareIcon(ctx context.Context, normName, imageURL string) (string, bool) {
 	if imageURL == "" {
-		return false
+		return "", false
 	}
 	if strings.HasPrefix(imageURL, "/assets/") {
-		return true
+		return imageURL, true
 	}
 	if !strings.HasPrefix(imageURL, "https://") && !strings.HasPrefix(imageURL, "http://") {
-		return false
+		return "", false
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, imageURL, nil)
 	if err != nil {
-		return false
+		return "", false
 	}
 	req.Header.Set("User-Agent", fmt.Sprintf("ZeroVC-App/1.0 (+%s)", config.AppURL()))
-	req.Header.Set("Range", "bytes=0-65535")
 
 	resp, err := h.client.Do(req)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-		return false
+	if resp.StatusCode != http.StatusOK {
+		return "", false
 	}
-	headBytes, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	// Cap icon download at 2 MB
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
-		return false
+		return "", false
 	}
-	return validateSquareImageBytes(headBytes)
+	return saveSquareIconBytesToDisk(h.iconsDir, normName, data)
 }
 
 func (h *GameHandler) fetchSteamApps(ctx context.Context, query string) (map[string]string, []GameSearchResult) {
@@ -400,39 +464,25 @@ func rankGameResults(query string, results []GameSearchResult) {
 	})
 }
 
-// ResolveGameIcon handles GET /api/games/icon?name=<game>
-// Resolution order: RAM cache -> PostgreSQL activity_icons -> local override -> Steam (1:1) -> iTunes Search API (1:1).
-func (h *GameHandler) ResolveGameIcon(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimSpace(r.URL.Query().Get("name"))
-	if name == "" {
-		name = strings.TrimSpace(r.URL.Query().Get("q"))
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-
+func (h *GameHandler) resolveActivityIcon(ctx context.Context, name string, preloadedSteam map[string]string) ActivityIconResult {
 	normName := normalizeGameTitle(name)
 	if normName == "" {
-		_ = json.NewEncoder(w).Encode(ActivityIconResult{Name: name})
-		return
+		return ActivityIconResult{Name: name}
 	}
 
-	// 1. In-memory cache
-	if cached, found := h.iconCache.Get(normName); found {
-		_ = json.NewEncoder(w).Encode(cached)
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-	defer cancel()
-
-	// 2. PostgreSQL persistent catalog (checked before any external API)
+	// 1. PostgreSQL persistent catalog (no RAM cache — direct PK lookup)
 	if dbRes, found := h.dbLookupActivityIcon(ctx, normName); found {
-		h.iconCache.Set(normName, dbRes, 6*time.Hour)
-		_ = json.NewEncoder(w).Encode(dbRes)
-		return
+		// Migrate any legacy external URL stored before local disk persistence
+		if !dbRes.Verified && (strings.HasPrefix(dbRes.IconURL, "https://") || strings.HasPrefix(dbRes.IconURL, "http://")) {
+			if localURL, ok := h.downloadAndSaveSquareIcon(ctx, normName, dbRes.IconURL); ok {
+				dbRes.IconURL = localURL
+				h.dbSaveActivityIcon(ctx, normName, dbRes)
+			}
+		}
+		return dbRes
 	}
 
-	// 3. Curated local asset overrides
+	// 2. Curated local asset overrides
 	if normName == "minecraft" {
 		res := ActivityIconResult{
 			Name:     "Minecraft",
@@ -441,44 +491,59 @@ func (h *GameHandler) ResolveGameIcon(w http.ResponseWriter, r *http.Request) {
 			Verified: true,
 		}
 		h.dbSaveActivityIcon(ctx, normName, res)
-		h.iconCache.Set(normName, res, 6*time.Hour)
-		_ = json.NewEncoder(w).Encode(res)
-		return
+		return res
 	}
 
-	// 4. Steam exact normalized title match + square logo check
-	steamMatches, _ := h.fetchSteamApps(ctx, name)
-	if steamIcon := findSteamIcon(name, steamMatches); steamIcon != "" && h.isSquareLogoImage(ctx, steamIcon) {
-		res := ActivityIconResult{
-			Name:     name,
-			IconURL:  steamIcon,
-			Source:   "steam",
-			Verified: false,
+	// 3. Steam exact normalized title match -> validate 1:1 -> save locally on VPS -> persist internal URL in Postgres
+	steamMatches := preloadedSteam
+	if steamMatches == nil {
+		steamMatches, _ = h.fetchSteamApps(ctx, name)
+	}
+	if steamIcon := findSteamIcon(name, steamMatches); steamIcon != "" {
+		if localURL, ok := h.downloadAndSaveSquareIcon(ctx, normName, steamIcon); ok {
+			res := ActivityIconResult{
+				Name:     name,
+				IconURL:  localURL,
+				Source:   "steam",
+				Verified: false,
+			}
+			h.dbSaveActivityIcon(ctx, normName, res)
+			return res
 		}
-		h.dbSaveActivityIcon(ctx, normName, res)
-		h.iconCache.Set(normName, res, 6*time.Hour)
-		_ = json.NewEncoder(w).Encode(res)
-		return
 	}
 
-	// 5. iTunes Search API (official 512x512 square logos, free, no API key) + square logo check
-	if _, itunesIcon := h.searchITunesIcon(ctx, name); itunesIcon != "" && h.isSquareLogoImage(ctx, itunesIcon) {
-		res := ActivityIconResult{
-			Name:     name,
-			IconURL:  itunesIcon,
-			Source:   "itunes",
-			Verified: false,
+	// 4. iTunes Search API (official 512x512 square logos) -> validate 1:1 -> save locally on VPS -> persist internal URL in Postgres
+	if _, itunesIcon := h.searchITunesIcon(ctx, name); itunesIcon != "" {
+		if localURL, ok := h.downloadAndSaveSquareIcon(ctx, normName, itunesIcon); ok {
+			res := ActivityIconResult{
+				Name:     name,
+				IconURL:  localURL,
+				Source:   "itunes",
+				Verified: false,
+			}
+			h.dbSaveActivityIcon(ctx, normName, res)
+			return res
 		}
-		h.dbSaveActivityIcon(ctx, normName, res)
-		h.iconCache.Set(normName, res, 6*time.Hour)
-		_ = json.NewEncoder(w).Encode(res)
-		return
 	}
 
-	// Negative cache for 15 minutes so unknown apps don't hammer external APIs
-	miss := ActivityIconResult{Name: name}
-	h.iconCache.Set(normName, miss, 15*time.Minute)
-	_ = json.NewEncoder(w).Encode(miss)
+	return ActivityIconResult{Name: name}
+}
+
+// ResolveGameIcon handles GET /api/games/icon?name=<game>
+// Resolution order: PostgreSQL activity_icons -> local override -> Steam (1:1, saved to disk) -> iTunes Search API (1:1, saved to disk).
+func (h *GameHandler) ResolveGameIcon(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		name = strings.TrimSpace(r.URL.Query().Get("q"))
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+	defer cancel()
+
+	res := h.resolveActivityIcon(ctx, name, nil)
+	_ = json.NewEncoder(w).Encode(res)
 }
 
 func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
@@ -607,6 +672,32 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rankGameResults(query, results)
+
+	// 5b. Enrich the top exact/primary match with a verified 1:1 logo (Postgres -> Steam -> iTunes)
+	// so even older desktop clients calling /api/games/search get square logos instead of 16:9 RAWG screenshots.
+	normTarget := normalizeGameTitle(query)
+	if normTarget != "" {
+		resolved := h.resolveActivityIcon(ctx, query, steamMatches)
+		if resolved.IconURL != "" {
+			applied := false
+			for i := range results {
+				if normalizeGameTitle(results[i].Name) == normTarget {
+					results[i].IconURL = resolved.IconURL
+					applied = true
+					break
+				}
+			}
+			if !applied && len(results) == 0 {
+				results = append(results, GameSearchResult{
+					ID:              2000000,
+					Name:            resolved.Name,
+					Slug:            strings.ReplaceAll(normTarget, " ", "-"),
+					BackgroundImage: resolved.IconURL,
+					IconURL:         resolved.IconURL,
+				})
+			}
+		}
+	}
 
 	// 6. Save in cache (24 hours TTL, hard cap at 1000 items)
 	h.cache.Set(normQuery, results, 24*time.Hour)

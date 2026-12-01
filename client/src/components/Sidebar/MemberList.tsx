@@ -364,7 +364,12 @@ export const MemberList: React.FC<MemberListProps> = ({
               }
             }
 
-            if (member.custom_status) {
+            const isOfflineOrInvisible =
+              !targetMember.status ||
+              targetMember.status === 'offline' ||
+              (targetMember.status as string) === 'invisible';
+
+            if (!isOfflineOrInvisible && member.custom_status) {
               return <p className="text-[11px] text-gray-400 truncate">{member.custom_status}</p>;
             }
             return null;

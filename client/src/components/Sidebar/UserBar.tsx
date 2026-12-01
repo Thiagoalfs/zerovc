@@ -460,9 +460,7 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
                 <span className="text-xs font-bold text-white truncate leading-tight">
                   {user.custom_activity.name}
                 </span>
-                <span className={`text-[10px] truncate leading-tight mt-0.5 font-medium ${
-                  elapsedGameTime ? getActivityColorClass(userActivityObj) : 'text-gray-400'
-                }`}>
+                <span className="text-[10px] truncate leading-tight mt-0.5 font-medium text-gray-400">
                   {elapsedGameTime || user.custom_activity.details || user.custom_activity.state || 'Jogando agora'}
                 </span>
               </div>

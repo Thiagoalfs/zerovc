@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"image"
 	"image/png"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -86,5 +88,24 @@ func TestGameValidateSquareImageBytes(t *testing.T) {
 	tiny := makePNGBytes(t, 16, 16)
 	if validateSquareImageBytes(tiny) {
 		t.Fatalf("expected 16x16 tiny image to be rejected")
+	}
+}
+
+func TestGameSaveSquareIconToDisk(t *testing.T) {
+	dir := t.TempDir()
+	square := makePNGBytes(t, 256, 256)
+
+	internalURL, ok := saveSquareIconBytesToDisk(dir, "roblox", square)
+	if !ok || internalURL != "/assets/activity_icons/roblox.png" {
+		t.Fatalf("expected /assets/activity_icons/roblox.png, got ok=%v url=%q", ok, internalURL)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "roblox.png")); err != nil {
+		t.Fatalf("expected icon file on disk, got err=%v", err)
+	}
+
+	// 16:9 screenshot must be rejected and not written
+	wide := makePNGBytes(t, 1280, 720)
+	if _, ok := saveSquareIconBytesToDisk(dir, "wide game", wide); ok {
+		t.Fatalf("expected 16:9 image to be rejected")
 	}
 }

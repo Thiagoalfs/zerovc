@@ -51,7 +51,7 @@ export const UserActivityCard: React.FC<UserActivityCardProps> = ({
           <img
             src={formatAssetUrl(activity.icon_url)}
             alt=""
-            className={`${boxSizeClass} rounded-xl object-contain p-0.5 bg-white/5 border border-white/10 shrink-0 shadow-sm`}
+            className={`${boxSizeClass} rounded-xl object-cover shrink-0`}
           />
         ) : (
           <div
@@ -88,7 +88,9 @@ export const UserActivityCard: React.FC<UserActivityCardProps> = ({
             <div
               className={`${
                 isSm ? 'text-[10.5px]' : 'text-xs'
-              } truncate font-medium ${getActivityColorClass(activity)}`}
+              } truncate font-medium ${
+                activity.kind === 'game' ? 'text-gray-400' : getActivityColorClass(activity)
+              }`}
             >
               {elapsedTime}
             </div>
