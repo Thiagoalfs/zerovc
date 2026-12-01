@@ -577,6 +577,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
       const shouldDeafen = get().isDeafened;
       const shouldMute = shouldDeafen || isPTT || get().isMuted;
 
+      let joinedBackend = false;
       try {
         const tJoinStart = performance.now();
         // Parallelize token fetch with cleanup of previous connection to eliminate sequential waiting
@@ -587,10 +588,14 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           }),
           cleanupPreviousConnection(prev),
         ]);
+        joinedBackend = true;
         const apiMs = Math.round(performance.now() - tJoinStart);
 
         // Check if superseded by a newer join attempt
-        if (currentEpoch !== activeConnectionEpoch) return;
+        if (currentEpoch !== activeConnectionEpoch) {
+          api.channels.leaveVoice(channelId).catch(() => {});
+          return;
+        }
 
         const tLivekitStart = performance.now();
         await connectLiveKitRoom(
@@ -622,9 +627,17 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
             .catch(() => {});
         }
       } catch (err: any) {
+        if (joinedBackend) {
+          const currentUserId = useAuthStore.getState().user?.id;
+          if (currentUserId) {
+            useGuildStore.getState().updateVoiceState('leave', undefined, channelId, currentUserId);
+          }
+          api.channels.leaveVoice(channelId).catch(() => {});
+        }
         if (currentEpoch !== activeConnectionEpoch) return;
         callKeyManager.endCall();
         livekitE2EEManager.cleanup();
+        livekit.disconnect().catch(() => {});
         const errMsg = err?.message || String(err) || 'Falha ao conectar à chamada de voz';
         console.error('[Voice] Failed to join guild voice:', err);
         if (isTauri()) {
@@ -640,6 +653,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           voiceError: errMsg,
           currentChannelId: null,
           currentGuildId: null,
+          participants: [],
+          speakingUserIds: [],
+          deafenedUserIds: [],
         });
       }
     },
@@ -717,6 +733,8 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (currentEpoch !== activeConnectionEpoch) return;
         callKeyManager.endCall();
         livekitE2EEManager.cleanup();
+        livekit.disconnect().catch(() => {});
+        api.dms.leaveCall(roomId).catch(() => {});
         console.error('[Voice] Failed to join DM call:', err);
         set({
           voiceType: null,
@@ -724,6 +742,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           isConnecting: false,
           dmRoomId: null,
           dmRecipient: null,
+          participants: [],
+          speakingUserIds: [],
+          deafenedUserIds: [],
         });
         throw err;
       }
@@ -788,6 +809,7 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
         if (currentEpoch !== activeConnectionEpoch) return;
         callKeyManager.endCall();
         livekitE2EEManager.cleanup();
+        livekit.disconnect().catch(() => {});
         console.error('[Voice] Failed to join DM group voice:', err);
         set({
           voiceType: null,
@@ -795,6 +817,9 @@ export const useVoiceStore = create<VoiceState>((set, get) => {
           isConnecting: false,
           dmGroupId: null,
           dmGroup: null,
+          participants: [],
+          speakingUserIds: [],
+          deafenedUserIds: [],
         });
         throw err;
       }

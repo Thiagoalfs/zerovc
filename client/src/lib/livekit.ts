@@ -712,21 +712,29 @@ class LiveKitManager {
     });
 
     // Let LiveKit's JoinResponse provide ICE servers/direct node IP without stalling on external STUN
-    await room.connect(url, token, {
-      autoSubscribe: true,
-      maxRetries: 3,
-      peerConnectionTimeout: 10000,
-      websocketTimeout: 10000,
-    });
+    try {
+      await room.connect(url, token, {
+        autoSubscribe: true,
+        maxRetries: 3,
+        peerConnectionTimeout: 15000,
+        websocketTimeout: 15000,
+      });
 
-    if (e2eeOptions) {
-      try {
-        await room.setE2EEEnabled(true);
-        console.log('[LiveKit] Room E2EE enabled successfully for:', room.name);
-      } catch (err) {
-        console.error('[LiveKit] Failed to enable room E2EE:', err);
-        throw err;
+      if (e2eeOptions) {
+        try {
+          await room.setE2EEEnabled(true);
+          console.log('[LiveKit] Room E2EE enabled successfully for:', room.name);
+        } catch (err) {
+          console.error('[LiveKit] Failed to enable room E2EE:', err);
+          throw err;
+        }
       }
+    } catch (err) {
+      if (this.room === room) {
+        this.room = null;
+      }
+      room.disconnect().catch(() => {});
+      throw err;
     }
 
     // Auto-enable microphone in background without blocking fast connection

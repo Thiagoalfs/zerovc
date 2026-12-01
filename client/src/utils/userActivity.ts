@@ -13,14 +13,89 @@ export function isIgnoredActivityName(name?: string | null): boolean {
   return name.toLowerCase().includes('obs');
 }
 
+const svgDataUrl = (svg: string) => `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+
+const NON_GAME_APP_ICONS: Record<string, string> = {
+  'visual studio code': svgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1e1e2e"/><path d="M46 11L24 31l-10-8-4 2.5v13L14 41l10-8 22 20 8-4V15l-8-4zm0 11.5v19L33.5 32 46 22.5z" fill="#007acc"/></svg>'
+  ),
+  spotify: svgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1db954"/><path d="M18 24.5c9.5-2.8 20.5-2.2 29 2.2M20 33.5c7.8-2.2 16.8-1.6 24 2M22 42c6.4-1.6 13.5-1.1 19.5 1.8" fill="none" stroke="#121212" stroke-width="4.2" stroke-linecap="round"/></svg>'
+  ),
+  blender: svgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1e1e2e"/><circle cx="36" cy="36" r="14" fill="#ea7600"/><circle cx="36" cy="36" r="6" fill="#265787"/><path d="M14 26h20M18 42l12-8M26 16l12 10" stroke="#ea7600" stroke-width="5" stroke-linecap="round"/></svg>'
+  ),
+  'adobe photoshop': svgDataUrl(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#001e36"/><text x="32" y="42" text-anchor="middle" font-family="sans-serif" font-weight="700" font-size="28" fill="#31a8ff">Ps</text></svg>'
+  ),
+};
+
+export function normalizeGameTitle(title?: string | null): string {
+  return (title || '')
+    .toLowerCase()
+    .replace(/[™®©]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function isNonGameAppName(name?: string | null): boolean {
+  const normalized = (name || '').trim().toLowerCase();
+  return Boolean(normalized && NON_GAME_APP_ICONS[normalized]);
+}
+
 /**
- * Resolves icon overrides for specific games/activities (e.g. replacing Java/ICO/RAWG Minecraft icons with local asset).
+ * Picks a game search match ONLY when the title genuinely matches `queryName`.
+ * Prevents fuzzy false positives (e.g. "Visual Studio Code" -> "Another Code: Recollection").
+ */
+export function pickVerifiedGameMatch<T extends { name: string; icon_url?: string; background_image?: string }>(
+  queryName: string,
+  matches: T[] | null | undefined
+): T | undefined {
+  if (!matches || matches.length === 0) return undefined;
+  const normQuery = normalizeGameTitle(queryName);
+  if (!normQuery) return undefined;
+
+  const exact = matches.find((m) => normalizeGameTitle(m.name) === normQuery);
+  if (exact) return exact;
+
+  const queryTokens = normQuery.split(' ').filter(Boolean);
+  if (queryTokens.length === 0) return undefined;
+
+  let best: T | undefined;
+  let bestScore = 0;
+
+  for (const m of matches) {
+    const normCand = normalizeGameTitle(m.name);
+    if (!normCand) continue;
+    const candTokens = normCand.split(' ').filter(Boolean);
+    const candSet = new Set(candTokens);
+
+    // Every token from the detected app/game name must appear in the candidate
+    if (!queryTokens.every((t) => candSet.has(t))) continue;
+
+    const unionSize = new Set([...queryTokens, ...candTokens]).size;
+    const jaccard = unionSize > 0 ? queryTokens.length / unionSize : 0;
+    if (jaccard >= 0.75 && jaccard > bestScore) {
+      bestScore = jaccard;
+      best = m;
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Resolves icon overrides for specific games/activities (e.g. replacing Java/ICO/RAWG Minecraft icons
+ * with local asset, and using dedicated icons for known non-game desktop apps).
  */
 export function resolveActivityIconOverride(
   name?: string | null,
   currentIcon?: string | null
 ): string | undefined {
   const normalized = (name || '').trim().toLowerCase();
+  if (NON_GAME_APP_ICONS[normalized]) {
+    return NON_GAME_APP_ICONS[normalized];
+  }
   if (normalized === 'minecraft') {
     if (
       !currentIcon ||

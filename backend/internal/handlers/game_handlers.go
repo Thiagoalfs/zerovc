@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/zerovc/zerovc/backend/internal/cache"
 	"github.com/zerovc/zerovc/backend/internal/config"
@@ -69,17 +71,57 @@ type steamSearchItem struct {
 	Logo  string          `json:"logo"`
 }
 
-func findSteamIcon(name string, steamMatches map[string]string) string {
-	clean := strings.ToLower(strings.TrimSpace(name))
-	if icon, ok := steamMatches[clean]; ok && icon != "" {
-		return icon
-	}
-	for k, v := range steamMatches {
-		if strings.Contains(clean, k) || strings.Contains(k, clean) {
-			return v
+func normalizeGameTitle(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := true
+	for _, r := range strings.ToLower(s) {
+		if r == '™' || r == '®' || r == '©' {
+			continue
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastSpace = false
+		} else if !lastSpace {
+			b.WriteByte(' ')
+			lastSpace = true
 		}
 	}
+	return strings.TrimSpace(b.String())
+}
+
+func findSteamIcon(name string, steamMatches map[string]string) string {
+	norm := normalizeGameTitle(name)
+	if norm == "" {
+		return ""
+	}
+	if icon, ok := steamMatches[norm]; ok && icon != "" {
+		return icon
+	}
 	return ""
+}
+
+func rankGameResults(query string, results []GameSearchResult) {
+	normQuery := normalizeGameTitle(query)
+	if normQuery == "" || len(results) <= 1 {
+		return
+	}
+	score := func(name string) int {
+		norm := normalizeGameTitle(name)
+		if norm == normQuery {
+			return 3
+		}
+		if strings.HasPrefix(norm, normQuery+" ") {
+			return 2
+		}
+		if strings.Contains(norm, normQuery) {
+			return 1
+		}
+		return 0
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		return score(results[i].Name) > score(results[j].Name)
+	})
 }
 
 func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
@@ -122,13 +164,17 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 					if err := json.Unmarshal(body, &sItems); err == nil {
 						for idx, item := range sItems {
 							if item.Name != "" && item.Icon != "" {
-								cleanName := strings.ToLower(strings.TrimSpace(item.Name))
-								steamMatches[cleanName] = item.Icon
+								normName := normalizeGameTitle(item.Name)
+								if normName != "" {
+									if _, exists := steamMatches[normName]; !exists {
+										steamMatches[normName] = item.Icon
+									}
+								}
 								if idx < 10 {
 									steamResults = append(steamResults, GameSearchResult{
 										ID:              1000000 + idx,
 										Name:            item.Name,
-										Slug:            strings.ReplaceAll(cleanName, " ", "-"),
+										Slug:            strings.ReplaceAll(normName, " ", "-"),
 										BackgroundImage: item.Logo,
 										IconURL:         item.Icon,
 									})
@@ -158,9 +204,9 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// 4. Call RAWG API if key is present
+	// 4. Call RAWG API if key is present (search_precise avoids unrelated fuzzy hits like "Visual Studio Code" -> "Another Code")
 	if h.apiKey != "" {
-		rawgURL := fmt.Sprintf("https://api.rawg.io/api/games?key=%s&search=%s&page_size=10",
+		rawgURL := fmt.Sprintf("https://api.rawg.io/api/games?key=%s&search=%s&search_precise=true&page_size=10",
 			url.QueryEscape(h.apiKey),
 			url.QueryEscape(query),
 		)
@@ -231,6 +277,8 @@ func (h *GameHandler) SearchGames(w http.ResponseWriter, r *http.Request) {
 	if len(results) == 0 {
 		results = steamResults
 	}
+
+	rankGameResults(query, results)
 
 	// 6. Save in cache (24 hours TTL, hard cap at 1000 items)
 	h.cache.Set(normQuery, results, 24*time.Hour)

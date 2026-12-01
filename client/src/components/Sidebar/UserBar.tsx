@@ -53,6 +53,8 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
     isConnecting,
     isMuted,
     isDeafened,
+    isServerMuted,
+    isServerDeafened,
     isScreensharing,
     isCameraOn,
     toggleMute,
@@ -705,6 +707,15 @@ export const UserBar: React.FC<UserBarProps> = ({ onOpenSettings, onOpenScreenSh
               user={user}
               size="md"
               showStatus={true}
+              isSpeaking={Boolean(
+                isConnected &&
+                !isMuted &&
+                !isDeafened &&
+                !isServerMuted &&
+                !isServerDeafened &&
+                user?.id &&
+                speakingUserIds.includes(user.id)
+              )}
               statusBorderColor="border-background-darkest"
             />
 

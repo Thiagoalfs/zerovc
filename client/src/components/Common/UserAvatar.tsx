@@ -10,6 +10,7 @@ export interface UserAvatarProps {
   user?: Partial<User> | null;
   size?: UserAvatarSize;
   showStatus?: boolean;
+  isSpeaking?: boolean;
   status?: 'online' | 'idle' | 'dnd' | 'offline';
   className?: string;
   statusBorderColor?: string;
@@ -35,6 +36,7 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
   user,
   size = 'md',
   showStatus = false,
+  isSpeaking = false,
   status: propStatus,
   className = '',
   statusBorderColor = 'border-background-darker',
@@ -55,7 +57,8 @@ export const UserAvatar: React.FC<UserAvatarProps> = ({
       className={`relative flex-shrink-0 select-none ${onClick ? 'cursor-pointer' : ''} ${className}`}
     >
       <div
-        className={`${cfg.container} rounded-full bg-brand-500 flex items-center justify-center font-bold text-white shadow-sm overflow-hidden`}
+        style={isSpeaking ? { boxShadow: '0 0 0 2px #23a55a' } : undefined}
+        className={`${cfg.container} rounded-full bg-brand-500 flex items-center justify-center font-bold text-white shadow-sm overflow-hidden transition-shadow`}
       >
         {user?.avatar_url ? (
           <AvatarImage

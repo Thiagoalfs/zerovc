@@ -54,7 +54,12 @@ import { User } from './types';
 import { Volume2, Mic, MicOff, PhoneOff } from 'lucide-react';
 import { initMobileBackHandler, pushBackHandler } from './lib/mobileBackHandler';
 import { initAudioRouting } from './lib/audioRouting';
-import { isIgnoredActivityName, resolveActivityIconOverride } from './utils/userActivity';
+import {
+  isIgnoredActivityName,
+  isNonGameAppName,
+  pickVerifiedGameMatch,
+  resolveActivityIconOverride,
+} from './utils/userActivity';
 import {
   playUserJoinCallSound,
   playUserLeaveCallSound,
@@ -868,7 +873,7 @@ export const App: React.FC = () => {
       if (desktopAPI.getCurrentActivity) {
         desktopAPI
           .getCurrentActivity()
-          .then((currentAct: any) => {
+          .then(async (currentAct: any) => {
             const currentUser = useAuthStore.getState().user;
             if (!currentUser || currentUser.auto_detect_activity === false) return;
 
@@ -900,18 +905,33 @@ export const App: React.FC = () => {
                 })
                 .catch(() => {});
             } else if (currentAct && currentAct.name) {
-              const currentIconUrl = resolveActivityIconOverride(currentAct.name, currentAct.icon_url);
+              let currentIconUrl = resolveActivityIconOverride(currentAct.name, currentAct.icon_url);
+              if (!currentIconUrl && !isNonGameAppName(currentAct.name)) {
+                try {
+                  const gameMatches = await api.games.search(currentAct.name);
+                  const bestMatch = pickVerifiedGameMatch(currentAct.name, gameMatches);
+                  if (bestMatch) {
+                    currentIconUrl = bestMatch.icon_url || bestMatch.background_image;
+                  }
+                } catch {}
+              }
               if (currentIconUrl !== currentAct.icon_url) {
                 currentAct.icon_url = currentIconUrl;
               }
               useRegisteredGamesStore.getState().addOrUpdateGame(currentAct.name, true, undefined, currentIconUrl);
               const isEnabled = useRegisteredGamesStore.getState().isGameEnabled(currentAct.name);
-              if (isEnabled && !currentUser.custom_activity) {
+              const needsIconRefresh =
+                isEnabled &&
+                currentUser.custom_activity &&
+                currentUser.custom_activity.name === currentAct.name &&
+                currentIconUrl &&
+                currentUser.custom_activity.icon_url !== currentIconUrl;
+              if (isEnabled && (!currentUser.custom_activity || needsIconRefresh)) {
                 const actWithTime = {
                   ...currentAct,
                   icon_url: currentIconUrl,
                   type: currentAct.type || 'playing',
-                  start_time: currentAct.start_time || Math.floor(Date.now() / 1000),
+                  start_time: currentUser.custom_activity?.start_time || currentAct.start_time || Math.floor(Date.now() / 1000),
                 };
                 useAuthStore.getState().setUser({ custom_activity: actWithTime });
                 if (currentUser.id) {
@@ -942,11 +962,12 @@ export const App: React.FC = () => {
             let iconUrl = resolveActivityIconOverride(detectedActivity.name, detectedActivity.icon_url);
             if (iconUrl !== detectedActivity.icon_url) {
               resolvedActivity = { ...detectedActivity, icon_url: iconUrl };
-            } else if (!iconUrl) {
+            } else if (!iconUrl && !isNonGameAppName(detectedActivity.name)) {
               try {
                 const gameMatches = await api.games.search(detectedActivity.name);
-                if (gameMatches && gameMatches.length > 0) {
-                  iconUrl = gameMatches[0].icon_url || gameMatches[0].background_image;
+                const bestMatch = pickVerifiedGameMatch(detectedActivity.name, gameMatches);
+                if (bestMatch) {
+                  iconUrl = bestMatch.icon_url || bestMatch.background_image;
                   resolvedActivity = { ...detectedActivity, icon_url: iconUrl };
                 }
               } catch {}
