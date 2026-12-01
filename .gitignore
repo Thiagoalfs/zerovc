@@ -37,8 +37,9 @@ pgdata/
 *.zip
 *.tar.gz
 
-# Native Rust screenshare sidecar build artifacts
+# Native Rust build artifacts
 client/target/
+desktop/target/
 client/native/native-screenshare/target/
 client/native/bin/zerovc-screenshare
 client/native/bin/zerovc-screenshare.exe

@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zerovc-core",
+    "crates/zerovc-media",
+    "crates/zerovc-gpui",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+authors = ["ZeroVC"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+futures-util = "0.3"
+url = "2"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }

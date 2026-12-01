@@ -1,0 +1,15 @@
+[package]
+name = "zerovc-gpui"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "zerovc"
+path = "src/main.rs"
+
+[dependencies]
+zerovc-core = { path = "../zerovc-core" }
+zerovc-media = { path = "../zerovc-media" }
+tokio.workspace = true
+tracing.workspace = true
