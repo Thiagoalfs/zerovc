@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, img, px, rgb, App, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
+    div, img, rgb, App, Context, Entity, IntoElement, ObjectFit, ParentElement, Render,
     RenderImage, Styled, StyledImage, Subscription, Task, Window,
 };
 use smallvec::{smallvec, SmallVec};
@@ -45,7 +45,6 @@ pub struct VideoSurfaceView {
     stream_key: String,
     current_frame: Option<Arc<RenderImage>>,
     prev_frame: Option<Arc<RenderImage>>,
-    extra_stale_frames: Vec<Arc<RenderImage>>,
     _pump_task: Task<()>,
     _release_sub: Subscription,
 }
@@ -147,7 +146,6 @@ impl VideoSurfaceView {
             stream_key,
             current_frame: None,
             prev_frame: None,
-            extra_stale_frames: Vec::new(),
             _pump_task: pump_task,
             _release_sub: release_sub,
         }
@@ -166,7 +164,7 @@ impl VideoSurfaceView {
     fn set_next_frame(&mut self, next: Option<Arc<RenderImage>>, cx: &mut Context<Self>) {
         if let Some(old) = self.current_frame.take() {
             if let Some(even_older) = self.prev_frame.replace(old) {
-                self.extra_stale_frames.push(even_older);
+                cx.drop_image(even_older, None);
             }
         }
         self.current_frame = next;
@@ -176,9 +174,6 @@ impl VideoSurfaceView {
     fn drop_all_images_in_app(&mut self, cx: &mut App) {
         if let Some(prev) = self.prev_frame.take() {
             cx.drop_image(prev, None);
-        }
-        for stale in self.extra_stale_frames.drain(..) {
-            cx.drop_image(stale, None);
         }
         if let Some(curr) = self.current_frame.take() {
             cx.drop_image(curr, None);
@@ -190,9 +185,6 @@ impl Render for VideoSurfaceView {
     fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(prev) = self.prev_frame.take() {
             let _ = window.drop_image(prev);
-        }
-        for stale in self.extra_stale_frames.drain(..) {
-            let _ = window.drop_image(stale);
         }
 
         if let Some(ref frame) = self.current_frame {

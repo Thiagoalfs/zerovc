@@ -559,7 +559,7 @@ impl VoiceControlBar {
         has_spotlight: bool,
         is_fullscreen: bool,
         cx: &mut Context<V>,
-        on_toggle_fullscreen: impl Fn(&mut V, &mut Context<V>) + 'static,
+        on_toggle_fullscreen: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> Div {
         let bridge_mute = bridge.clone();
         let bridge_deaf = bridge.clone();
@@ -660,8 +660,8 @@ impl VoiceControlBar {
                     .gap(px(6.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        on_toggle_fullscreen(this, cx);
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_toggle_fullscreen(this, window, cx);
                     }))
                     .child(if is_fullscreen { "🗗" } else { "⛶" })
                     .child(if is_fullscreen {
@@ -946,28 +946,37 @@ impl VoiceStageView {
     }
 
     fn sync_video_surfaces(&mut self, cx: &mut Context<Self>) {
+        let on_stage = matches!(self.bridge.read(cx).active_view, ActiveView::VoiceStage);
         let participants = self.current_participants(cx);
-        let mut active_keys: HashSet<String> = HashSet::new();
+        let mut available_keys: HashSet<String> = HashSet::new();
+        let mut surface_keys: HashSet<String> = HashSet::new();
 
         for p in &participants {
             if p.is_camera_on {
-                active_keys.insert(format!("{}:camera", p.user_id));
+                let cam_key = format!("{}:camera", p.user_id);
+                available_keys.insert(cam_key.clone());
+                if on_stage {
+                    surface_keys.insert(cam_key);
+                }
             }
             if p.is_screensharing {
-                active_keys.insert(format!("{}:screen_share", p.user_id));
+                available_keys.insert(format!("{}:screen_share", p.user_id));
             }
         }
 
         if let Some(ref spotlight) = self.spotlight_stream_key {
-            if !active_keys.contains(spotlight) {
+            if !available_keys.contains(spotlight) {
                 self.set_stream_subscription(spotlight, false, cx);
                 self.spotlight_stream_key = None;
                 self.is_fullscreen = false;
+            } else if on_stage {
+                // Only create/retain :screen_share surfaces when spotlighted on VoiceStage.
+                surface_keys.insert(spotlight.clone());
             }
         }
 
-        self.video_surfaces.retain(|k, _| active_keys.contains(k));
-        for key in active_keys {
+        self.video_surfaces.retain(|k, _| surface_keys.contains(k));
+        for key in surface_keys {
             if !self.video_surfaces.contains_key(&key) {
                 let bridge = self.bridge.clone();
                 let key_clone = key.clone();
@@ -997,13 +1006,8 @@ impl VoiceStageView {
             }
         }
         self.set_stream_subscription(&stream_key, true, cx);
-        if !self.video_surfaces.contains_key(&stream_key) {
-            let bridge = self.bridge.clone();
-            let k = stream_key.clone();
-            let entity = cx.new(|cx| VideoSurfaceView::new(bridge, k, cx));
-            self.video_surfaces.insert(stream_key.clone(), entity);
-        }
         self.spotlight_stream_key = Some(stream_key);
+        self.sync_video_surfaces(cx);
         cx.notify();
     }
 
@@ -1012,6 +1016,7 @@ impl VoiceStageView {
             self.set_stream_subscription(&prev, false, cx);
         }
         self.is_fullscreen = false;
+        self.sync_video_surfaces(cx);
         cx.notify();
     }
 
@@ -1248,8 +1253,11 @@ impl Render for VoiceStageView {
             has_spotlight,
             self.is_fullscreen,
             cx,
-            |this, cx| {
+            |this, window, cx| {
                 this.is_fullscreen = !this.is_fullscreen;
+                if this.is_fullscreen {
+                    window.focus(&this.focus_handle);
+                }
                 cx.notify();
             },
         );
@@ -1318,8 +1326,9 @@ impl Render for VoiceStageView {
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.is_fullscreen = true;
+                            window.focus(&this.focus_handle);
                             cx.notify();
                         }))
                         .child("⛶ Tela Cheia"),
@@ -1663,7 +1672,9 @@ impl VoiceFloatingPiP {
 
     fn pick_preview_stream_key(&self, cx: &Context<Self>) -> Option<String> {
         let b = self.bridge.read(cx);
-        if b.snapshot.active_voice_channel_id.is_none() {
+        if b.snapshot.active_voice_channel_id.is_none()
+            || matches!(b.active_view, ActiveView::VoiceStage)
+        {
             return None;
         }
         let participants = build_stage_participants(b, &self.live_participants, &[]);

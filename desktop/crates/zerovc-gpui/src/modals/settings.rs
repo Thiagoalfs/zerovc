@@ -4,9 +4,10 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use serde_json::{json, Value};
+use tokio::task::AbortHandle;
 use zerovc_core::api::UpdateProfileRequest;
 use zerovc_core::types::{RegisteredGame, UserSettings, UserStatus};
 use zerovc_media::{AudioDeviceInfo, AudioInputConfig, MediaBridge};
@@ -134,6 +135,42 @@ impl Default for StreamerModeConfig {
     }
 }
 
+#[derive(Default)]
+struct TaskSlot {
+    gen: u64,
+    task: Option<Task<()>>,
+    abort: Option<AbortHandle>,
+}
+
+impl TaskSlot {
+    fn begin(&mut self, abort: Option<AbortHandle>) -> u64 {
+        if let Some(prev) = self.abort.take() {
+            prev.abort();
+        }
+        self.task = None;
+        self.abort = abort;
+        self.gen = self.gen.wrapping_add(1);
+        self.gen
+    }
+
+    fn finish(&mut self, gen: u64) -> bool {
+        if self.gen == gen {
+            self.abort = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self) {
+        if let Some(prev) = self.abort.take() {
+            prev.abort();
+        }
+        self.task = None;
+        self.gen = self.gen.wrapping_add(1);
+    }
+}
+
 pub struct SettingsModal {
     bridge: Entity<AppBridge>,
     active_tab: SettingsTab,
@@ -156,9 +193,22 @@ pub struct SettingsModal {
     // Streamer mode local config
     streamer_cfg: StreamerModeConfig,
 
-    // General save status
+    // General save status & in-flight task tracking
     settings_error: Option<String>,
+    devices_slot: TaskSlot,
+    persist_slot: TaskSlot,
+    profile_slot: TaskSlot,
+    privacy_slot: TaskSlot,
+    streamer_slot: TaskSlot,
+    games_slot: TaskSlot,
+    device_select_slots: [TaskSlot; 3],
     _sub: Subscription,
+}
+
+impl Drop for SettingsModal {
+    fn drop(&mut self) {
+        self.devices_slot.cancel();
+    }
 }
 
 impl Focusable for SettingsModal {
@@ -199,11 +249,9 @@ impl SettingsModal {
             .map(|v| StreamerModeConfig::from_value(&v))
             .unwrap_or_default();
 
-        let devices = MediaBridge::list_devices();
-
         let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
 
-        Self {
+        let mut modal = Self {
             bridge,
             active_tab: SettingsTab::Account,
             display_name_input,
@@ -215,12 +263,41 @@ impl SettingsModal {
             custom_status_focus: cx.focus_handle(),
             is_saving_profile: false,
             profile_feedback: None,
-            devices,
+            devices: Vec::new(),
             selected_video_device_id: String::new(),
             streamer_cfg,
             settings_error: None,
+            devices_slot: TaskSlot::default(),
+            persist_slot: TaskSlot::default(),
+            profile_slot: TaskSlot::default(),
+            privacy_slot: TaskSlot::default(),
+            streamer_slot: TaskSlot::default(),
+            games_slot: TaskSlot::default(),
+            device_select_slots: Default::default(),
             _sub: sub,
-        }
+        };
+        modal.refresh_devices(cx);
+        modal
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        let rt = self.bridge.read(cx).rt.clone();
+        let task = rt.spawn(async move {
+            tokio::task::spawn_blocking(MediaBridge::list_devices)
+                .await
+                .unwrap_or_default()
+        });
+        let gen = self.devices_slot.begin(Some(task.abort_handle()));
+        self.devices_slot.task = Some(cx.spawn(async move |this, cx| {
+            if let Ok(devices) = task.await {
+                let _ = this.update(cx, |modal, cx| {
+                    if modal.devices_slot.finish(gen) {
+                        modal.devices = devices;
+                        cx.notify();
+                    }
+                });
+            }
+        }));
     }
 
     fn current_settings(&self, cx: &Context<Self>) -> UserSettings {
@@ -262,15 +339,19 @@ impl SettingsModal {
             Ok::<(), String>(())
         });
 
-        cx.spawn(async move |this, cx| {
-            if let Ok(Err(err)) = task.await {
-                let _ = this.update(cx, |modal, cx| {
+        let gen = self.persist_slot.begin(Some(task.abort_handle()));
+        self.persist_slot.task = Some(cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                if !modal.persist_slot.finish(gen) {
+                    return;
+                }
+                if let Ok(Err(err)) = res {
                     modal.settings_error = Some(err);
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+            });
+        }));
     }
 
     fn save_profile(&mut self, cx: &mut Context<Self>) {
@@ -303,9 +384,13 @@ impl SettingsModal {
             Ok::<(), String>(())
         });
 
-        cx.spawn(async move |this, cx| {
+        let gen = self.profile_slot.begin(Some(task.abort_handle()));
+        self.profile_slot.task = Some(cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |modal, cx| {
+                if !modal.profile_slot.finish(gen) {
+                    return;
+                }
                 modal.is_saving_profile = false;
                 match res {
                     Ok(Ok(())) => {
@@ -322,8 +407,7 @@ impl SettingsModal {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn update_privacy_profile_flags(
@@ -338,7 +422,9 @@ impl SettingsModal {
             (Arc::clone(&b.core), b.rt.clone())
         };
 
-        // Optimistic update on snapshot user
+        // Optimistic update on snapshot user; merge both flags so rapid toggles carry latest state.
+        let mut req_show = show_activity;
+        let mut req_auto = auto_detect;
         self.bridge.update(cx, |b, cx| {
             if let Some(ref mut user) = b.snapshot.current_user {
                 if let Some(v) = show_activity {
@@ -347,13 +433,15 @@ impl SettingsModal {
                 if let Some(v) = auto_detect {
                     user.auto_detect_activity = Some(v);
                 }
+                req_show = user.show_activity_status.or(req_show);
+                req_auto = user.auto_detect_activity.or(req_auto);
             }
             cx.notify();
         });
 
         let req = UpdateProfileRequest {
-            show_activity_status: show_activity,
-            auto_detect_activity: auto_detect,
+            show_activity_status: req_show,
+            auto_detect_activity: req_auto,
             ..Default::default()
         };
 
@@ -366,15 +454,19 @@ impl SettingsModal {
             Ok::<(), String>(())
         });
 
-        cx.spawn(async move |this, cx| {
-            if let Ok(Err(err)) = task.await {
-                let _ = this.update(cx, |modal, cx| {
+        let gen = self.privacy_slot.begin(Some(task.abort_handle()));
+        self.privacy_slot.task = Some(cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                if !modal.privacy_slot.finish(gen) {
+                    return;
+                }
+                if let Ok(Err(err)) = res {
                     modal.settings_error = Some(err);
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+            });
+        }));
     }
 
     fn save_streamer_cfg(&mut self, cfg: StreamerModeConfig, cx: &mut Context<Self>) {
@@ -394,15 +486,19 @@ impl SettingsModal {
                 .map_err(|e| e.to_string())
         });
 
-        cx.spawn(async move |this, cx| {
-            if let Ok(Err(err)) = task.await {
-                let _ = this.update(cx, |modal, cx| {
+        let gen = self.streamer_slot.begin(Some(task.abort_handle()));
+        self.streamer_slot.task = Some(cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                if !modal.streamer_slot.finish(gen) {
+                    return;
+                }
+                if let Ok(Err(err)) = res {
                     modal.settings_error = Some(err);
                     cx.notify();
-                });
-            }
-        })
-        .detach();
+                }
+            });
+        }));
     }
 
     fn toggle_registered_game(&mut self, game_id: String, enabled: bool, cx: &mut Context<Self>) {
@@ -432,30 +528,33 @@ impl SettingsModal {
             core.store().list_games().map_err(|e| e.to_string())
         });
 
-        cx.spawn(async move |this, cx| match task.await {
-            Ok(Ok(games)) => {
-                let _ = this.update(cx, |modal, cx| {
-                    modal.bridge.update(cx, |b, cx| {
-                        b.snapshot.registered_games = games;
+        // Keep each per-game SQLite write alive; generation check discards stale list_games().
+        let gen = self.games_slot.begin(None);
+        self.games_slot.task = Some(cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                if !modal.games_slot.finish(gen) {
+                    return;
+                }
+                match res {
+                    Ok(Ok(games)) => {
+                        modal.bridge.update(cx, |b, cx| {
+                            b.snapshot.registered_games = games;
+                            cx.notify();
+                        });
                         cx.notify();
-                    });
-                    cx.notify();
-                });
-            }
-            Ok(Err(err)) => {
-                let _ = this.update(cx, |modal, cx| {
-                    modal.settings_error = Some(err);
-                    cx.notify();
-                });
-            }
-            Err(err) => {
-                let _ = this.update(cx, |modal, cx| {
-                    modal.settings_error = Some(err.to_string());
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+                    }
+                    Ok(Err(err)) => {
+                        modal.settings_error = Some(err);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        modal.settings_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     fn select_audio_device(&mut self, kind: &str, device_id: String, cx: &mut Context<Self>) {
@@ -464,51 +563,47 @@ impl SettingsModal {
         let rt = self.bridge.read(cx).rt.clone();
         let dev_clone = device_id.clone();
 
-        match kind {
+        let (slot_idx, task) = match kind {
             "audioinput" => {
                 s.audio_input_device_id = device_id;
                 self.persist_settings(s, false, cx);
-                let task = rt.spawn(async move { media.set_input_device(dev_clone).await });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Err(err)) = task.await {
-                        let _ = this.update(cx, |m, cx| {
-                            m.settings_error = Some(err);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+                (
+                    0,
+                    rt.spawn(async move { media.set_input_device(dev_clone).await }),
+                )
             }
             "audiooutput" => {
                 s.audio_output_device_id = device_id;
                 self.persist_settings(s, false, cx);
-                let task = rt.spawn(async move { media.set_output_device(dev_clone).await });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Err(err)) = task.await {
-                        let _ = this.update(cx, |m, cx| {
-                            m.settings_error = Some(err);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+                (
+                    1,
+                    rt.spawn(async move { media.set_output_device(dev_clone).await }),
+                )
             }
             "videoinput" => {
                 self.selected_video_device_id = device_id;
                 cx.notify();
-                let task = rt.spawn(async move { media.set_video_device(dev_clone).await });
-                cx.spawn(async move |this, cx| {
-                    if let Ok(Err(err)) = task.await {
-                        let _ = this.update(cx, |m, cx| {
-                            m.settings_error = Some(err);
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
+                (
+                    2,
+                    rt.spawn(async move { media.set_video_device(dev_clone).await }),
+                )
             }
-            _ => {}
-        }
+            _ => return,
+        };
+
+        let gen = self.device_select_slots[slot_idx].begin(Some(task.abort_handle()));
+        self.device_select_slots[slot_idx].task = Some(cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |m, cx| {
+                if !m.device_select_slots[slot_idx].finish(gen) {
+                    return;
+                }
+                if let Ok(Err(err)) = res {
+                    m.settings_error = Some(err);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     // ---- UI Building Helpers ----
@@ -1150,8 +1245,7 @@ impl SettingsModal {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.devices = MediaBridge::list_devices();
-                                cx.notify();
+                                this.refresh_devices(cx);
                             }))
                             .child("Atualizar Dispositivos"),
                     ),

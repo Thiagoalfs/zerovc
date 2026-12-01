@@ -3,9 +3,11 @@ use std::sync::Arc;
 use gpui::{
     div, px, rgb, rgba, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use serde_json::Value;
+use tokio::task::AbortHandle;
+use zeroize::{Zeroize, Zeroizing};
 use zerovc_core::api::E2eeBackupPayload;
 use zerovc_core::crypto::backup::{
     decrypt_backup_with_recovery_key, encrypt_backup_with_recovery_key, merge_backup_sessions,
@@ -41,13 +43,24 @@ pub struct RecoveryKeyModal {
     generated_key: Option<RecoveryKeyData>,
     confirmed_safekeeping: bool,
     copied: bool,
-    restore_input: String,
+    restore_input: Zeroizing<String>,
     restore_focus: FocusHandle,
     is_busy: bool,
     error_message: Option<String>,
     success_message: Option<String>,
     backup_status: CloudBackupStatus,
+    status_task: Option<Task<()>>,
+    status_abort: Option<AbortHandle>,
+    action_task: Option<Task<()>>,
+    action_abort: Option<AbortHandle>,
     _sub: Subscription,
+}
+
+impl Drop for RecoveryKeyModal {
+    fn drop(&mut self) {
+        self.abort_tasks();
+        self.clear_secrets();
+    }
 }
 
 impl Focusable for RecoveryKeyModal {
@@ -69,9 +82,11 @@ impl RecoveryKeyModal {
         };
 
         let status_task = rt.spawn(async move { core.api().e2ee_get_backup().await });
-        cx.spawn(async move |this, cx| {
+        let status_abort = status_task.abort_handle();
+        let status_gpui_task = cx.spawn(async move |this, cx| {
             let res = status_task.await;
             let _ = this.update(cx, |modal, cx| {
+                modal.status_abort = None;
                 let mut status = CloudBackupStatus {
                     checked: true,
                     exists: false,
@@ -88,8 +103,7 @@ impl RecoveryKeyModal {
                 modal.backup_status = status;
                 cx.notify();
             });
-        })
-        .detach();
+        });
 
         let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
 
@@ -99,14 +113,38 @@ impl RecoveryKeyModal {
             generated_key,
             confirmed_safekeeping: false,
             copied: false,
-            restore_input: String::new(),
+            restore_input: Zeroizing::new(String::new()),
             restore_focus: cx.focus_handle(),
             is_busy: false,
             error_message: init_err,
             success_message: None,
             backup_status: CloudBackupStatus::default(),
+            status_task: Some(status_gpui_task),
+            status_abort: Some(status_abort),
+            action_task: None,
+            action_abort: None,
             _sub: sub,
         }
+    }
+
+    fn clear_secrets(&mut self) {
+        self.restore_input.zeroize();
+        if let Some(mut key) = self.generated_key.take() {
+            key.recovery_key.zeroize();
+        }
+        self.confirmed_safekeeping = false;
+        self.copied = false;
+    }
+
+    fn abort_tasks(&mut self) {
+        if let Some(h) = self.status_abort.take() {
+            h.abort();
+        }
+        if let Some(h) = self.action_abort.take() {
+            h.abort();
+        }
+        self.status_task = None;
+        self.action_task = None;
     }
 
     fn extract_backup_envelope(val: &Value) -> Option<(String, String, String, usize)> {
@@ -163,7 +201,7 @@ impl RecoveryKeyModal {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                self.restore_input = trimmed.to_string();
+                self.restore_input = Zeroizing::new(trimmed.to_string());
                 self.error_message = None;
                 cx.notify();
             }
@@ -188,7 +226,7 @@ impl RecoveryKeyModal {
             return;
         }
 
-        let recovery_key = key_data.recovery_key.clone();
+        let recovery_key = Zeroizing::new(key_data.recovery_key.clone());
         self.is_busy = true;
         self.error_message = None;
         self.success_message = None;
@@ -204,6 +242,7 @@ impl RecoveryKeyModal {
             let mut sessions: Vec<BackupSessionItem> = Vec::new();
             if let Ok(entries) = core.store().e2ee_list_entries("megolm_inbound") {
                 for (_key, raw) in entries {
+                    let raw = Zeroizing::new(raw);
                     if let Ok(item) = serde_json::from_slice::<BackupSessionItem>(&raw) {
                         sessions.push(item);
                     }
@@ -268,9 +307,14 @@ impl RecoveryKeyModal {
             Ok::<usize, String>(encrypted.key_count)
         });
 
-        cx.spawn(async move |this, cx| {
+        if let Some(prev) = self.action_abort.take() {
+            prev.abort();
+        }
+        self.action_abort = Some(task.abort_handle());
+        self.action_task = Some(cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |modal, cx| {
+                modal.action_abort = None;
                 modal.is_busy = false;
                 match res {
                     Ok(Ok(count)) => {
@@ -289,15 +333,14 @@ impl RecoveryKeyModal {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn restore_cloud_backup(&mut self, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
-        let recovery_key = self.restore_input.trim().to_string();
+        let recovery_key = Zeroizing::new(self.restore_input.trim().to_string());
         if recovery_key.is_empty() {
             self.error_message = Some("Informe a chave de recuperação (ZVC-...).".to_string());
             cx.notify();
@@ -344,7 +387,7 @@ impl RecoveryKeyModal {
                     && !item.session_id.is_empty()
                     && !item.session_key.is_empty()
                 {
-                    if let Ok(bytes) = serde_json::to_vec(item) {
+                    if let Ok(bytes) = serde_json::to_vec(item).map(Zeroizing::new) {
                         if core
                             .store()
                             .e2ee_set("megolm_inbound", &item.session_id, &bytes)
@@ -359,12 +402,18 @@ impl RecoveryKeyModal {
             Ok::<usize, String>(restored_count)
         });
 
-        cx.spawn(async move |this, cx| {
+        if let Some(prev) = self.action_abort.take() {
+            prev.abort();
+        }
+        self.action_abort = Some(task.abort_handle());
+        self.action_task = Some(cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |modal, cx| {
+                modal.action_abort = None;
                 modal.is_busy = false;
                 match res {
                     Ok(Ok(count)) => {
+                        modal.clear_secrets();
                         modal.success_message = Some(format!(
                             "Backup restaurado! {count} sessão(ões) criptografada(s) importada(s) localmente."
                         ));
@@ -374,8 +423,7 @@ impl RecoveryKeyModal {
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     fn render_mode_tabs(&self, cx: &mut Context<Self>) -> Div {
@@ -637,7 +685,7 @@ impl RecoveryKeyModal {
         let display = if is_empty {
             "ZVC-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX".to_string()
         } else {
-            self.restore_input.clone()
+            (*self.restore_input).clone()
         };
 
         div()
@@ -688,7 +736,7 @@ impl RecoveryKeyModal {
                                     this.paste_restore_key(cx);
                                     return;
                                 }
-                                if handle_text_input_key(&mut this.restore_input, ev) {
+                                if handle_text_input_key(&mut *this.restore_input, ev) {
                                     this.restore_cloud_backup(cx);
                                 } else {
                                     cx.notify();

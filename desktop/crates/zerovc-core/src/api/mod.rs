@@ -246,6 +246,33 @@ pub struct StoredRoomKey {
     pub epoch: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogActor {
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogEntry {
+    pub id: String,
+    pub guild_id: String,
+    pub actor_id: String,
+    #[serde(default)]
+    pub actor: Option<AuditLogActor>,
+    pub action_type: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    #[serde(default)]
+    pub target_user: Option<AuditLogActor>,
+    #[serde(default)]
+    pub details: Option<Value>,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RawHttpResponse {
     pub status: u16,
@@ -853,6 +880,81 @@ impl ApiClient {
             None,
         )
         .await
+    }
+
+    pub async fn kick_member(&self, guild_id: &str, user_id: &str) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let uid = encode_path_segment(user_id)?;
+        self.request_empty::<()>(
+            Method::POST,
+            &format!("/guilds/{gid}/members/{uid}/kick"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn ban_member(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let reason = reason.unwrap_or("").trim();
+        self.request_empty(
+            Method::POST,
+            &format!("/guilds/{gid}/bans"),
+            Some(&json!({ "user_id": user_id, "reason": reason })),
+        )
+        .await
+    }
+
+    pub async fn mute_member(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        duration_seconds: i64,
+    ) -> Result<Option<String>, ApiError> {
+        #[derive(Deserialize)]
+        struct Resp {
+            #[serde(default)]
+            muted_until: Option<String>,
+        }
+        let gid = encode_path_segment(guild_id)?;
+        let uid = encode_path_segment(user_id)?;
+        let r: Resp = self
+            .request_json(
+                Method::POST,
+                &format!("/guilds/{gid}/members/{uid}/mute"),
+                &json!({ "duration_seconds": duration_seconds }),
+            )
+            .await?;
+        Ok(r.muted_until)
+    }
+
+    pub async fn get_audit_logs(
+        &self,
+        guild_id: &str,
+        action: Option<&str>,
+        before: Option<&str>,
+    ) -> Result<Vec<AuditLogEntry>, ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let mut params = Vec::new();
+        if let Some(a) = action
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && *a != "ALL")
+        {
+            params.push(("action", a));
+        }
+        if let Some(b) = before.map(str::trim).filter(|b| !b.is_empty()) {
+            params.push(("before", b));
+        }
+        let endpoint = if params.is_empty() {
+            format!("/guilds/{gid}/audit-logs")
+        } else {
+            format!("/guilds/{gid}/audit-logs?{}", encode_query(&params))
+        };
+        self.request(Method::GET, &endpoint).await
     }
 
     // ---- Channels & Messages ----
@@ -1900,5 +2002,35 @@ mod tests {
         assert_eq!(encode_path_segment("../admin").unwrap(), "..%2Fadmin");
         assert_eq!(encode_path_segment("a?b=1&c#2").unwrap(), "a%3Fb%3D1%26c%232");
         assert_eq!(encode_path_segment("🔥").unwrap(), "%F0%9F%94%A5");
+    }
+
+    #[test]
+    fn test_audit_log_entry_deserialize() {
+        let raw = r#"[
+            {
+                "id": "1",
+                "guild_id": "g1",
+                "actor_id": "u1",
+                "actor": { "id": "u1", "username": "mod", "display_name": "Mod" },
+                "action_type": "MEMBER_KICK",
+                "target_id": "u2",
+                "target_user": { "id": "u2", "username": "bob", "display_name": "" },
+                "details": { "reason": "spam" },
+                "created_at": "2026-12-01T00:00:00Z"
+            },
+            {
+                "id": "2",
+                "guild_id": "g1",
+                "actor_id": "u1",
+                "action_type": "ROLE_DELETE",
+                "details": null,
+                "created_at": "2026-12-01T00:01:00Z"
+            }
+        ]"#;
+        let entries: Vec<AuditLogEntry> = serde_json::from_str(raw).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].actor.as_ref().unwrap().username, "mod");
+        assert!(entries[1].target_user.is_none());
+        assert!(entries[1].details.is_none());
     }
 }

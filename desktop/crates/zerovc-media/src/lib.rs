@@ -19,6 +19,8 @@ pub mod media_screen_video_linux;
 pub mod media_screen_video_win;
 pub mod media_video_hub;
 pub mod process_monitor;
+#[cfg(target_os = "linux")]
+mod pw_real_shims;
 pub mod screenshare;
 pub mod voice_note;
 

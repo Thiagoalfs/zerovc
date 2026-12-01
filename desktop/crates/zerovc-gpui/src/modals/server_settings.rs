@@ -41,15 +41,57 @@ enum ActiveInput {
     NewEmojiUrl,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AuditLogEntry {
+    #[allow(dead_code)]
     pub id: String,
     pub action_type: String,
     pub actor_name: String,
     pub target_name: Option<String>,
     pub detail: String,
     pub created_at: String,
+}
+
+fn audit_user_label(u: &zerovc_core::api::AuditLogActor) -> String {
+    u.display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&u.username)
+        .to_string()
+}
+
+fn format_audit_detail(details: Option<&serde_json::Value>) -> String {
+    let Some(map) = details.and_then(|v| v.as_object()) else {
+        return String::new();
+    };
+    if let Some(reason) = map
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return format!("Motivo: {}", reason.trim());
+    }
+    if let Some(secs) = map.get("duration_seconds").and_then(|v| v.as_i64()) {
+        return match secs {
+            0 => "Silenciamento removido".to_string(),
+            s if s < 0 => "Silenciamento permanente".to_string(),
+            s => format!("Duração: {s}s"),
+        };
+    }
+    if let Some(name) = map
+        .get("role_name")
+        .or_else(|| map.get("channel_name"))
+        .or_else(|| map.get("name"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return name.trim().to_string();
+    }
+    if map.is_empty() {
+        String::new()
+    } else {
+        serde_json::to_string(map).unwrap_or_default()
+    }
 }
 
 const ROLE_COLOR_PRESETS: &[&str] = &[
@@ -716,24 +758,62 @@ impl ServerSettingsModal {
         &mut self,
         member: &User,
         action: &str,
-        _reason: Option<&str>,
+        reason: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        // CoreEngine::api() does not yet expose /guilds/{id}/members/{uid}/kick, /bans, or /mute.
-        let label = match action {
-            "kick" => "Expulsar",
-            "ban" => "Banir",
-            _ => "Silenciar",
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
         };
-        let _core = Arc::clone(&self.bridge.read(cx).core);
-        self.status_message = Some((
-            format!(
-                "Ação '{label}' para @{} requer suporte de moderação em CoreEngine::api().",
-                member.username
-            ),
-            true,
-        ));
-        cx.notify();
+        let guild_id = self.guild_id.clone();
+        let user_id = member.id.clone();
+        let username = member.username.clone();
+        let action_owned = action.to_string();
+        let reason_owned = reason.map(str::to_string);
+
+        let task = rt.spawn(async move {
+            let msg = match action_owned.as_str() {
+                "kick" => {
+                    core.api()
+                        .kick_member(&guild_id, &user_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    format!("@{username} foi expulso do servidor.")
+                }
+                "ban" => {
+                    core.api()
+                        .ban_member(&guild_id, &user_id, reason_owned.as_deref())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    format!("@{username} foi banido do servidor.")
+                }
+                _ => {
+                    core.api()
+                        .mute_member(&guild_id, &user_id, 300)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    format!("@{username} foi silenciado por 5 minutos.")
+                }
+            };
+            let _ = core.hydrate().await;
+            Ok::<String, String>(msg)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                match res {
+                    Ok(Ok(msg)) => {
+                        modal.status_message = Some((msg, false));
+                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => modal.status_message = Some((err, true)),
+                    Err(err) => modal.status_message = Some((err.to_string(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_invites(&mut self, cx: &mut Context<Self>) {
@@ -942,13 +1022,65 @@ impl ServerSettingsModal {
     }
 
     fn load_audit_logs(&mut self, cx: &mut Context<Self>) {
-        let _core = Arc::clone(&self.bridge.read(cx).core);
-        self.audit_logs.clear();
-        self.audit_notice = Some(
-            "O endpoint /guilds/{id}/audit-logs ainda não está exposto em CoreEngine::api()."
-                .to_string(),
-        );
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let guild_id = self.guild_id.clone();
+        let filter = self.audit_filter.clone();
+        self.audit_notice = None;
         cx.notify();
+
+        let task = rt.spawn(async move {
+            let entries = core
+                .api()
+                .get_audit_logs(&guild_id, Some(&filter), None)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<(String, Vec<zerovc_core::api::AuditLogEntry>), String>((filter, entries))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                match res {
+                    Ok(Ok((requested_filter, entries))) => {
+                        if modal.audit_filter == requested_filter {
+                            modal.audit_notice = None;
+                            modal.audit_logs = entries
+                                .into_iter()
+                                .map(|e| AuditLogEntry {
+                                    id: e.id,
+                                    action_type: e.action_type,
+                                    actor_name: e
+                                        .actor
+                                        .as_ref()
+                                        .map(audit_user_label)
+                                        .unwrap_or(e.actor_id),
+                                    target_name: e
+                                        .target_user
+                                        .as_ref()
+                                        .map(audit_user_label)
+                                        .or(e.target_id),
+                                    detail: format_audit_detail(e.details.as_ref()),
+                                    created_at: e.created_at,
+                                })
+                                .collect();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        modal.audit_logs.clear();
+                        modal.audit_notice = Some(err);
+                    }
+                    Err(err) => {
+                        modal.audit_logs.clear();
+                        modal.audit_notice = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_sidebar_nav(&self, guild_name: &str, cx: &mut Context<Self>) -> Div {

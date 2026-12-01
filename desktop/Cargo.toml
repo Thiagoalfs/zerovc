@@ -23,3 +23,7 @@ zeroize = { version = "1", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+
+[patch.crates-io]
+# Workaround: gpui 0.2.2 -> zed-async-tar 0.5.0-zed pulls xattr 0.2.3 which fails on Linux with libc 0.2.191 (missing ENOATTR).
+xattr = { path = "crates/xattr-shim" }

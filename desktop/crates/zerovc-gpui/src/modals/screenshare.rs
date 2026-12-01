@@ -53,6 +53,9 @@ struct LoadedSource {
     thumbnail: Option<Arc<RenderImage>>,
 }
 
+const MAX_THUMBNAIL_BYTES: usize = 4 * 1024 * 1024;
+const MAX_THUMBNAIL_DIM: u32 = 2048;
+
 fn decode_base64(input: &str) -> Option<Vec<u8>> {
     fn val(b: u8) -> Option<u8> {
         match b {
@@ -65,7 +68,11 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
 
-    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    if input.len() > MAX_THUMBNAIL_BYTES * 2 {
+        return None;
+    }
+    let cap = input.len().checked_mul(3)? / 4;
+    let mut out = Vec::with_capacity(cap.min(MAX_THUMBNAIL_BYTES));
     let mut buf = [0u8; 4];
     let mut len = 0usize;
 
@@ -79,6 +86,9 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         buf[len] = val(byte)?;
         len += 1;
         if len == 4 {
+            if out.len() + 3 > MAX_THUMBNAIL_BYTES {
+                return None;
+            }
             out.push((buf[0] << 2) | (buf[1] >> 4));
             out.push((buf[1] << 4) | (buf[2] >> 2));
             out.push((buf[2] << 6) | buf[3]);
@@ -88,9 +98,15 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
     match len {
         2 => {
+            if out.len() + 1 > MAX_THUMBNAIL_BYTES {
+                return None;
+            }
             out.push((buf[0] << 2) | (buf[1] >> 4));
         }
         3 => {
+            if out.len() + 2 > MAX_THUMBNAIL_BYTES {
+                return None;
+            }
             out.push((buf[0] << 2) | (buf[1] >> 4));
             out.push((buf[1] << 4) | (buf[2] >> 2));
         }
@@ -101,10 +117,13 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
 }
 
 fn decode_bmp_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+    if bytes.len() < 54 || bytes.len() > MAX_THUMBNAIL_BYTES || &bytes[0..2] != b"BM" {
         return None;
     }
     let data_offset = u32::from_le_bytes(bytes[10..14].try_into().ok()?) as usize;
+    if data_offset < 54 {
+        return None;
+    }
     let width = i32::from_le_bytes(bytes[18..22].try_into().ok()?);
     let height_signed = i32::from_le_bytes(bytes[22..26].try_into().ok()?);
     let bpp = u16::from_le_bytes(bytes[28..30].try_into().ok()?);
@@ -116,10 +135,13 @@ fn decode_bmp_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 
     let top_down = height_signed < 0;
     let height = height_signed.unsigned_abs();
+    if (width as u32) > MAX_THUMBNAIL_DIM || height > MAX_THUMBNAIL_DIM {
+        return None;
+    }
     let w = width as usize;
     let h = height as usize;
     let bpp_bytes = (bpp / 8) as usize;
-    let stride = (w.checked_mul(bpp_bytes)? + 3) & !3;
+    let stride = w.checked_mul(bpp_bytes)?.checked_add(3)? & !3;
     let required = data_offset.checked_add(stride.checked_mul(h)?)?;
     if bytes.len() < required {
         return None;
@@ -140,6 +162,10 @@ fn decode_bmp_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
             }
         } else {
             dst_row.copy_from_slice(src_row);
+            // Windows BGRX thumbnails leave alpha = 0; normalize BI_RGB alpha to opaque.
+            for x in 0..w {
+                dst_row[x * 4 + 3] = 255;
+            }
         }
     }
 
@@ -150,17 +176,32 @@ fn decode_bmp_to_render_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
 
 fn decode_thumbnail_data_url(data_url: &str) -> Option<Arc<RenderImage>> {
     let trimmed = data_url.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_THUMBNAIL_BYTES * 2 {
         return None;
     }
     let (_, b64) = trimmed.split_once(";base64,")?;
     let raw = decode_base64(b64)?;
+    if raw.len() > MAX_THUMBNAIL_BYTES {
+        return None;
+    }
 
     if trimmed.starts_with("data:image/bmp") || raw.starts_with(b"BM") {
         return decode_bmp_to_render_image(&raw);
     }
 
-    let mut rgba = image::load_from_memory(&raw).ok()?.into_rgba8();
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_THUMBNAIL_DIM);
+    limits.max_image_height = Some(MAX_THUMBNAIL_DIM);
+    limits.max_alloc = Some((MAX_THUMBNAIL_DIM as u64) * (MAX_THUMBNAIL_DIM as u64) * 4 * 2);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&raw))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let mut rgba = reader.decode().ok()?.into_rgba8();
+    if rgba.width() > MAX_THUMBNAIL_DIM || rgba.height() > MAX_THUMBNAIL_DIM {
+        return None;
+    }
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -843,5 +884,54 @@ impl Render for ScreenShareModal {
                         }),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_bmp(width: i32, height: i32, bpp: u16, data_offset: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 54.max(data_offset as usize) + pixels.len()];
+        buf[0..2].copy_from_slice(b"BM");
+        buf[10..14].copy_from_slice(&data_offset.to_le_bytes());
+        buf[14..18].copy_from_slice(&40u32.to_le_bytes());
+        buf[18..22].copy_from_slice(&width.to_le_bytes());
+        buf[22..26].copy_from_slice(&height.to_le_bytes());
+        buf[26..28].copy_from_slice(&1u16.to_le_bytes());
+        buf[28..30].copy_from_slice(&bpp.to_le_bytes());
+        if (data_offset as usize) >= 54 {
+            buf[data_offset as usize..data_offset as usize + pixels.len()].copy_from_slice(pixels);
+        }
+        buf
+    }
+
+    #[test]
+    fn rejects_oversized_and_malformed_bmp() {
+        // data_offset < 54
+        assert!(decode_bmp_to_render_image(&make_bmp(1, 1, 32, 10, &[0, 0, 0, 0])).is_none());
+        // dimensions > MAX_THUMBNAIL_DIM
+        assert!(decode_bmp_to_render_image(&make_bmp(2049, 1, 32, 54, &[0; 2049 * 4])).is_none());
+        assert!(decode_bmp_to_render_image(&make_bmp(1, i32::MIN, 32, 54, &[0; 4])).is_none());
+        // truncated pixel data
+        assert!(decode_bmp_to_render_image(&make_bmp(2, 2, 32, 54, &[0; 8])).is_none());
+        // raw byte size > MAX_THUMBNAIL_BYTES
+        let mut oversized = make_bmp(1, 1, 32, 54, &[0; 4]);
+        oversized.resize(MAX_THUMBNAIL_BYTES + 1, 0);
+        assert!(decode_bmp_to_render_image(&oversized).is_none());
+        // oversized base64 decode
+        let huge_b64 = "AAAA".repeat((MAX_THUMBNAIL_BYTES / 3) + 2);
+        assert!(decode_base64(&huge_b64).is_none());
+    }
+
+    #[test]
+    fn normalizes_32bit_bmp_alpha() {
+        // 2x1 top-down 32-bit BI_RGB BMP with alpha=0 (Windows BGRX format)
+        let bmp = make_bmp(2, -1, 32, 54, &[10, 20, 30, 0, 40, 50, 60, 0]);
+        let img = decode_bmp_to_render_image(&bmp).expect("valid 32-bit BMP");
+        assert_eq!(
+            img.as_bytes(0),
+            Some(&[10, 20, 30, 255, 40, 50, 60, 255][..])
+        );
     }
 }

@@ -50,6 +50,7 @@ pub struct MainShell {
     cached_modal_key: Option<ActiveModal>,
     cached_modal: Option<CachedModalEntity>,
     backdrop_focus: FocusHandle,
+    pending_backdrop_focus: bool,
     _sub: Subscription,
 }
 
@@ -90,6 +91,7 @@ impl MainShell {
             cached_modal_key: None,
             cached_modal: None,
             backdrop_focus: cx.focus_handle(),
+            pending_backdrop_focus: false,
             _sub: sub,
         }
     }
@@ -108,6 +110,15 @@ impl MainShell {
         }
 
         self.cached_modal_key = active_modal.clone();
+        self.pending_backdrop_focus = matches!(
+            active_modal,
+            Some(
+                ActiveModal::ScreenShare
+                    | ActiveModal::Settings
+                    | ActiveModal::UserProfile(_)
+                    | ActiveModal::RecoveryKey
+            )
+        );
         self.cached_modal = active_modal.map(|modal| match modal {
             ActiveModal::ScreenShare => {
                 CachedModalEntity::ScreenShare(cx.new(|cx| {
@@ -209,9 +220,17 @@ impl MainShell {
             .into_any_element()
     }
 
-    fn render_active_modal(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_active_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         self.sync_active_modal(cx);
         let modal = self.cached_modal.as_ref()?;
+        if self.pending_backdrop_focus {
+            self.pending_backdrop_focus = false;
+            window.focus(&self.backdrop_focus);
+        }
         Some(match modal {
             CachedModalEntity::ScreenShare(entity) => {
                 self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
@@ -234,7 +253,7 @@ impl MainShell {
 }
 
 impl Render for MainShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             is_authenticated,
             active_view,
@@ -369,7 +388,7 @@ impl Render for MainShell {
                 .child(self.incoming_call_overlay.clone()),
         );
 
-        if let Some(modal_el) = self.render_active_modal(cx) {
+        if let Some(modal_el) = self.render_active_modal(window, cx) {
             root = root.child(modal_el);
         }
 
