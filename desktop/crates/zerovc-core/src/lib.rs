@@ -10,4 +10,5 @@ pub mod events;
 pub mod state;
 pub mod storage;
 pub mod types;
+pub mod updater;
 pub mod ws;
