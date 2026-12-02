@@ -6,16 +6,12 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     div, img, px, rgb, rgba, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window,
 };
 use zerovc_core::types::{FavoriteGif, GifItem, ServerEmoji};
 
 use crate::bridge::AppBridge;
-use crate::theme::{
-    emoji_font_family, handle_text_input_key_with_clipboard, resolve_media_url, svg_icon,
-    BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND,
-    BRAND_HOVER, DND_RED, IDLE_YELLOW, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{handle_text_input_key_with_clipboard, render_unicode_emoji, render_vertical_scrollbar, resolve_media_url, svg_icon, DND_RED, IDLE_YELLOW};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerTab {
@@ -319,9 +315,12 @@ const EMOJI_GROUPS: &[EmojiGroup] = &[
 pub struct EmojiGifPickerView {
     bridge: Entity<AppBridge>,
     tab: PickerTab,
+    reaction_mode: bool,
     gif_mode: GifFilterMode,
     search_query: String,
     focus_handle: FocusHandle,
+    emoji_scroll_handle: ScrollHandle,
+    gif_scroll_handle: ScrollHandle,
     trending_gifs: Vec<GifItem>,
     search_results: Vec<GifItem>,
     favorite_gifs: Vec<FavoriteGif>,
@@ -345,9 +344,12 @@ impl EmojiGifPickerView {
         Self {
             bridge,
             tab: PickerTab::Emojis,
+            reaction_mode: false,
             gif_mode: GifFilterMode::Trending,
             search_query: String::new(),
             focus_handle: cx.focus_handle(),
+            emoji_scroll_handle: ScrollHandle::new(),
+            gif_scroll_handle: ScrollHandle::new(),
             trending_gifs: Vec::new(),
             search_results: Vec::new(),
             favorite_gifs: Vec::new(),
@@ -363,7 +365,19 @@ impl EmojiGifPickerView {
         self.tab
     }
 
+    #[allow(dead_code)]
+    pub fn set_reaction_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.reaction_mode = enabled;
+        if enabled {
+            self.tab = PickerTab::Emojis;
+        }
+        cx.notify();
+    }
+
     pub fn set_tab(&mut self, tab: PickerTab, cx: &mut Context<Self>) {
+        if self.reaction_mode && tab == PickerTab::Gifs {
+            return;
+        }
         self.tab = tab;
         if tab == PickerTab::Gifs && !self.gifs_loaded_once {
             self.load_initial_gifs(cx);
@@ -539,23 +553,41 @@ impl EmojiGifPickerView {
 impl Render for EmojiGifPickerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
+        let reaction_mode = self.reaction_mode;
         let search_lower = self.search_query.trim().to_lowercase();
-        let (base_url, server_emojis): (String, Vec<ServerEmoji>) = {
+        let (base_url, server_emoji_groups, autoplay_gifs): (
+            String,
+            Vec<(String, Vec<ServerEmoji>)>,
+            bool,
+        ) = {
             let b = self.bridge.read(cx);
-            let emojis = b
+            let active_gid = b.active_guild().map(|g| g.id.clone());
+            let mut seen_ids = HashSet::new();
+            let mut groups = Vec::new();
+            for guild in b
                 .active_guild()
-                .map(|g| {
-                    g.emojis
-                        .iter()
-                        .filter(|e| {
-                            search_lower.is_empty()
-                                || e.name.to_lowercase().contains(&search_lower)
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            (b.base_url.clone(), emojis)
+                .into_iter()
+                .chain(b.snapshot.guilds.iter().filter(|g| Some(&g.id) != active_gid.as_ref()))
+            {
+                let matched: Vec<ServerEmoji> = guild
+                    .emojis
+                    .iter()
+                    .filter(|e| {
+                        (search_lower.is_empty() || e.name.to_lowercase().contains(&search_lower))
+                            && seen_ids.insert(e.id.clone())
+                    })
+                    .cloned()
+                    .collect();
+                if !matched.is_empty() {
+                    let label = if guild.name.trim().is_empty() {
+                        "Servidor".to_string()
+                    } else {
+                        guild.name.clone()
+                    };
+                    groups.push((label, matched));
+                }
+            }
+            (b.base_url.clone(), groups, b.snapshot.settings.autoplay_gifs)
         };
 
         let fav_urls: HashSet<String> = self
@@ -586,9 +618,9 @@ impl Render for EmojiGifPickerView {
             .w(px(380.0))
             .h(px(410.0))
             .rounded(px(10.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .shadow_lg()
             .flex()
             .flex_col()
@@ -598,9 +630,9 @@ impl Render for EmojiGifPickerView {
                 div()
                     .px(px(10.0))
                     .py(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_b_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -617,14 +649,18 @@ impl Render for EmojiGifPickerView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_tab(PickerTab::Emojis, cx);
                             })))
-                            .child(tab_button(
-                                "picker-tab-gifs",
-                                "GIFs",
-                                self.tab == PickerTab::Gifs,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_tab(PickerTab::Gifs, cx);
-                            }))),
+                            .when(!self.reaction_mode, |el| {
+                                el.child(
+                                    tab_button(
+                                        "picker-tab-gifs",
+                                        "GIFs",
+                                        self.tab == PickerTab::Gifs,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.set_tab(PickerTab::Gifs, cx);
+                                    })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -636,13 +672,13 @@ impl Render for EmojiGifPickerView {
                             .items_center()
                             .justify_center()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .cursor_pointer()
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(PickerEvent::Close);
                             }))
-                            .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_MUTED))),
+                            .child(svg_icon("icons/x.svg", 14.0, rgb(crate::theme::active_palette().text_muted))),
                     ),
             )
             .child(
@@ -661,20 +697,20 @@ impl Render for EmojiGifPickerView {
                             .h(px(32.0))
                             .px(px(10.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(crate::theme::active_palette().bg_darkest))
                             .border_1()
                             .border_color(if is_focused {
-                                rgb(BRAND)
+                                rgb(crate::theme::active_palette().brand)
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(crate::theme::active_palette().border_subtle)
                             })
                             .flex()
                             .items_center()
                             .text_xs()
                             .text_color(if self.search_query.is_empty() {
-                                rgb(TEXT_MUTED)
+                                rgb(crate::theme::active_palette().text_muted)
                             } else {
-                                rgb(TEXT_PRIMARY)
+                                rgb(crate::theme::active_palette().text_primary)
                             })
                             .cursor_text()
                             .on_click(cx.listener(|this, _, window, _| {
@@ -724,14 +760,14 @@ impl Render for EmojiGifPickerView {
                                 .px(px(10.0))
                                 .h(px(32.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(BRAND))
-                                .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                .bg(rgb(crate::theme::active_palette().brand))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.submit_gif_search(cx);
@@ -743,70 +779,93 @@ impl Render for EmojiGifPickerView {
             .when(self.tab == PickerTab::Emojis, |el| {
                 el.child(
                     div()
-                        .id("picker-emoji-scroll")
+                        .relative()
                         .flex_1()
-                        .overflow_y_scroll()
-                        .px(px(10.0))
-                        .pb(px(10.0))
+                        .min_h_0()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
-                        .when(!server_emojis.is_empty(), |scroll| {
-                            scroll.child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .child("Servidor"),
-                                    )
-                                    .child(
+                        .child(
+                            div()
+                                .id("picker-emoji-scroll")
+                                .track_scroll(&self.emoji_scroll_handle)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                .px(px(10.0))
+                                .pb(px(10.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .children(server_emoji_groups.into_iter().enumerate().map(
+                                    |(g_idx, (guild_name, emojis))| {
                                         div()
                                             .flex()
-                                            .flex_wrap()
+                                            .flex_col()
                                             .gap(px(4.0))
-                                            .children(server_emojis.into_iter().enumerate().map(
-                                                |(idx, emoji)| {
-                                                    let shortcode = format!(":{}: ", emoji.name);
-                                                    let img_url = resolve_media_url(
-                                                        &base_url,
-                                                        &emoji.image_url,
-                                                    );
-                                                    let eid: ElementId = SharedString::from(
-                                                        format!("srv-emoji-{}-{idx}", emoji.id),
-                                                    )
-                                                    .into();
-                                                    div()
-                                                        .id(eid)
-                                                        .w(px(34.0))
-                                                        .h(px(34.0))
-                                                        .rounded(px(6.0))
-                                                        .hover(|s| s.bg(rgb(BG_HOVER)))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                                            cx.emit(PickerEvent::SelectEmoji(
-                                                                shortcode.clone(),
-                                                            ));
-                                                        }))
-                                                        .child(
-                                                            img(img_url)
-                                                                .w(px(24.0))
-                                                                .h(px(24.0))
-                                                                .object_fit(ObjectFit::Contain),
-                                                        )
-                                                },
-                                            )),
-                                    ),
-                            )
-                        })
-                        .children(EMOJI_GROUPS.iter().filter_map(|group| {
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(crate::theme::active_palette().text_muted))
+                                                    .child(guild_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(4.0))
+                                                    .children(emojis.into_iter().enumerate().map(
+                                                        |(idx, emoji)| {
+                                                            let payload = if reaction_mode {
+                                                                emoji.name.clone()
+                                                            } else {
+                                                                format!(":{}: ", emoji.name)
+                                                            };
+                                                            let img_url = resolve_media_url(
+                                                                &base_url,
+                                                                &emoji.image_url,
+                                                            );
+                                                            let eid: ElementId = SharedString::from(
+                                                                format!(
+                                                                    "srv-emoji-{g_idx}-{idx}-{}",
+                                                                    emoji.id
+                                                                ),
+                                                            )
+                                                            .into();
+                                                            div()
+                                                                .id(eid)
+                                                                .w(px(34.0))
+                                                                .h(px(34.0))
+                                                                .rounded(px(6.0))
+                                                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |_, _, _, cx| {
+                                                                        cx.emit(
+                                                                            PickerEvent::SelectEmoji(
+                                                                                payload.clone(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    img(img_url)
+                                                                        .w(px(24.0))
+                                                                        .h(px(24.0))
+                                                                        .object_fit(
+                                                                            ObjectFit::Contain,
+                                                                        ),
+                                                                )
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                                .children(EMOJI_GROUPS.iter().filter_map(|group| {
                             let matched: Vec<&EmojiEntry> = group
                                 .items
                                 .iter()
@@ -828,7 +887,7 @@ impl Render for EmojiGifPickerView {
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(crate::theme::active_palette().text_muted))
                                             .child(group.title),
                                     )
                                     .child(
@@ -848,25 +907,28 @@ impl Render for EmojiGifPickerView {
                                                         .w(px(34.0))
                                                         .h(px(34.0))
                                                         .rounded(px(6.0))
-                                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .font_family(emoji_font_family())
-                                                        .text_color(rgb(TEXT_PRIMARY))
-                                                        .text_lg()
+                                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(move |_, _, _, cx| {
                                                             cx.emit(PickerEvent::SelectEmoji(
                                                                 glyph.to_string(),
                                                             ));
                                                         }))
-                                                        .child(glyph)
+                                                        .child(render_unicode_emoji(glyph, 22.0))
                                                 },
                                             )),
                                     ),
                             )
                         })),
+                        )
+                        .when_some(
+                            render_vertical_scrollbar(&self.emoji_scroll_handle),
+                            |el, sb| el.child(sb),
+                        ),
                 )
             })
             .when(self.tab == PickerTab::Gifs, |el| {
@@ -895,21 +957,21 @@ impl Render for EmojiGifPickerView {
                         .child({
                             let fav_active = self.gif_mode == GifFilterMode::Favorites;
                             let fav_color = rgb(if fav_active {
-                                TEXT_PRIMARY
+                                crate::theme::active_palette().text_primary
                             } else {
-                                TEXT_SECONDARY
+                                crate::theme::active_palette().text_secondary
                             });
                             div()
                                 .id("gif-mode-favs")
                                 .px(px(9.0))
                                 .py(px(4.0))
                                 .rounded_full()
-                                .bg(rgb(if fav_active { BRAND } else { BG_ELEVATED }))
+                                .bg(rgb(if fav_active { crate::theme::active_palette().brand } else { crate::theme::active_palette().bg_elevated }))
                                 .hover(|s| {
                                     s.bg(rgb(if fav_active {
-                                        BRAND_HOVER
+                                        crate::theme::active_palette().brand_hover
                                     } else {
-                                        BG_HOVER
+                                        crate::theme::active_palette().bg_hover
                                     }))
                                 })
                                 .flex()
@@ -927,7 +989,7 @@ impl Render for EmojiGifPickerView {
                                     "icons/star.svg",
                                     12.0,
                                     rgb(if fav_active {
-                                        TEXT_PRIMARY
+                                        crate::theme::active_palette().text_primary
                                     } else {
                                         IDLE_YELLOW
                                     }),
@@ -937,11 +999,21 @@ impl Render for EmojiGifPickerView {
                 )
                 .child(
                     div()
-                        .id("picker-gif-scroll")
+                        .relative()
                         .flex_1()
-                        .overflow_y_scroll()
-                        .px(px(10.0))
-                        .pb(px(10.0))
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id("picker-gif-scroll")
+                                .track_scroll(&self.gif_scroll_handle)
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+                                .px(px(10.0))
+                                .pb(px(10.0))
                         .when(self.is_loading_gifs, |el| {
                             el.child(
                                 div()
@@ -950,7 +1022,7 @@ impl Render for EmojiGifPickerView {
                                     .items_center()
                                     .justify_center()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .child("Carregando GIFs..."),
                             )
                         })
@@ -973,7 +1045,7 @@ impl Render for EmojiGifPickerView {
                                     .items_center()
                                     .justify_center()
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .child(match self.gif_mode {
                                         GifFilterMode::Favorites => {
                                             "Nenhum GIF favorito salvo ainda."
@@ -1010,10 +1082,10 @@ impl Render for EmojiGifPickerView {
                                         .h(px(104.0))
                                         .rounded(px(8.0))
                                         .overflow_hidden()
-                                        .bg(rgb(BG_ELEVATED))
+                                        .bg(rgb(crate::theme::active_palette().bg_elevated))
                                         .border_1()
-                                        .border_color(rgba(BORDER_SUBTLE))
-                                        .hover(|s| s.border_color(rgb(BRAND)))
+                                        .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                        .hover(|s| s.border_color(rgb(crate::theme::active_palette().brand)))
                                         .relative()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -1024,6 +1096,22 @@ impl Render for EmojiGifPickerView {
                                                 .size_full()
                                                 .object_fit(ObjectFit::Cover),
                                         )
+                                        .when(!autoplay_gifs, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(4.0))
+                                                    .left(px(4.0))
+                                                    .px(px(4.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(rgba(0x111214cc))
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(crate::theme::active_palette().text_primary))
+                                                    .child("GIF"),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .id(fav_id)
@@ -1042,7 +1130,7 @@ impl Render for EmojiGifPickerView {
                                                 .text_color(rgb(if is_fav {
                                                     IDLE_YELLOW
                                                 } else {
-                                                    TEXT_SECONDARY
+                                                    crate::theme::active_palette().text_secondary
                                                 }))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1058,11 +1146,16 @@ impl Render for EmojiGifPickerView {
                                                     rgb(if is_fav {
                                                         IDLE_YELLOW
                                                     } else {
-                                                        TEXT_SECONDARY
+                                                        crate::theme::active_palette().text_secondary
                                                     }),
                                                 )),
                                         )
                                 })),
+                        ),
+                        )
+                        .when_some(
+                            render_vertical_scrollbar(&self.gif_scroll_handle),
+                            |el, sb| el.child(sb),
                         ),
                 )
             })
@@ -1079,14 +1172,14 @@ fn tab_button(
         .px(px(10.0))
         .py(px(5.0))
         .rounded(px(6.0))
-        .bg(rgb(if active { BG_ACTIVE } else { BG_DARKER }))
-        .hover(|s| s.bg(rgb(BG_HOVER)))
+        .bg(rgb(if active { crate::theme::active_palette().bg_active } else { crate::theme::active_palette().bg_darker }))
+        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(if active {
-            TEXT_PRIMARY
+            crate::theme::active_palette().text_primary
         } else {
-            TEXT_SECONDARY
+            crate::theme::active_palette().text_secondary
         }))
         .cursor_pointer()
         .child(label.into())
@@ -1102,14 +1195,14 @@ fn gif_mode_pill(
         .px(px(9.0))
         .py(px(4.0))
         .rounded_full()
-        .bg(rgb(if active { BRAND } else { BG_ELEVATED }))
-        .hover(|s| s.bg(rgb(if active { BRAND_HOVER } else { BG_HOVER })))
+        .bg(rgb(if active { crate::theme::active_palette().brand } else { crate::theme::active_palette().bg_elevated }))
+        .hover(|s| s.bg(rgb(if active { crate::theme::active_palette().brand_hover } else { crate::theme::active_palette().bg_hover })))
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(if active {
-            TEXT_PRIMARY
+            crate::theme::active_palette().text_primary
         } else {
-            TEXT_SECONDARY
+            crate::theme::active_palette().text_secondary
         }))
         .cursor_pointer()
         .child(label.into())

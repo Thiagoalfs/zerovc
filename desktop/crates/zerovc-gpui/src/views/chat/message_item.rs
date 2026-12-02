@@ -1,28 +1,28 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, img, px, rgb, rgba, AnyElement, App, ElementId, Entity, FocusHandle, FontStyle,
     FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, IntoElement,
-    KeyDownEvent, MouseButton, ObjectFit, ParentElement, RenderOnce, SharedString,
-    StatefulInteractiveElement, StrikethroughStyle, Styled, StyledImage, StyledText,
-    UnderlineStyle, Window,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, StrikethroughStyle,
+    Styled, StyledImage, StyledText, UnderlineStyle, Window,
 };
 use zerovc_core::types::{Attachment, LinkPreview, Message, MessageEmbed, User};
 
-use crate::theme::{
-    avatar_circle, emoji_font_family, handle_text_input_key_with_clipboard, resolve_media_url,
-    svg_icon, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE,
-    BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{avatar_circle, emoji_font_family, handle_text_input_key_with_clipboard, image_source_with_dimensions_for_url, render_unicode_emoji, resolve_media_url, split_text_and_emojis, svg_icon, DND_RED, IDLE_YELLOW};
 
 use super::markdown::{
     classify_gif_or_video_url, is_jumboji_only, parse_message_blocks, InlineSegment, MediaUrlKind,
     MentionKind, MessageBlock,
 };
 pub use super::time::{format_relative_timestamp, format_timestamp};
+use super::video_player::VideoPlayerView;
 use super::voice_note::VoiceNotePlayerView;
 
 #[derive(Debug, Clone)]
@@ -46,6 +46,7 @@ pub enum MessageAction {
         position: (f32, f32),
     },
     OpenLightbox(String),
+    OpenEncryptedAttachment(Attachment),
     OpenUrl(String),
     CopyText(String),
     ToggleSpoiler {
@@ -60,10 +61,54 @@ pub enum MessageAction {
         title: Option<String>,
     },
     RequestE2eeKey(Message),
+    SetHoveredMessage {
+        message_id: String,
+        hovered: bool,
+    },
     OpenContextMenu {
         message: Message,
         position: (f32, f32),
     },
+    TextSelectionChanged,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MessageTextSelection {
+    pub text_id: String,
+    pub text: String,
+    pub anchor: usize,
+    pub head: usize,
+    pub dragging: bool,
+}
+
+impl MessageTextSelection {
+    pub fn selected_range(&self, id: &str) -> Option<Range<usize>> {
+        if self.text_id != id || self.anchor == self.head {
+            return None;
+        }
+        let lo = self.anchor.min(self.head).min(self.text.len());
+        let hi = self.anchor.max(self.head).min(self.text.len());
+        if lo < hi && self.text.is_char_boundary(lo) && self.text.is_char_boundary(hi) {
+            Some(lo..hi)
+        } else {
+            None
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<&str> {
+        let range = self.selected_range(&self.text_id)?;
+        self.text.get(range)
+    }
+
+    pub fn clear(&mut self) -> bool {
+        let had = !self.text_id.is_empty() || self.anchor != self.head || self.dragging;
+        self.text_id.clear();
+        self.text.clear();
+        self.anchor = 0;
+        self.head = 0;
+        self.dragging = false;
+        had
+    }
 }
 
 #[derive(Clone)]
@@ -126,8 +171,14 @@ pub struct MessageItemView {
     pub compact_density: bool,
     pub reactions_enabled: bool,
     pub show_quick_react: bool,
+    pub is_hovered: bool,
+    pub cached_blocks: Option<Rc<Vec<MessageBlock>>>,
+    pub cached_header_ts: Option<String>,
+    pub cached_gutter_ts: Option<String>,
     pub inline_edit: Option<InlineEditProps>,
     pub voice_players: Vec<(String, Entity<VoiceNotePlayerView>)>,
+    pub video_players: Vec<(String, Entity<VideoPlayerView>)>,
+    pub text_selection: Rc<RefCell<MessageTextSelection>>,
     pub on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 }
 
@@ -190,8 +241,212 @@ impl MessageItemView {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct E2eeAttachmentParams {
+    pub attachment_id: String,
+    pub key: String,
+    pub iv: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum DecryptedAttachmentState {
+    Loading,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+static E2EE_ATTACHMENT_CACHE: OnceLock<Mutex<HashMap<String, DecryptedAttachmentState>>> =
+    OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub enum VideoPreviewState {
+    Loading,
+    Ready {
+        thumb_path: PathBuf,
+        width: u32,
+        height: u32,
+    },
+    Failed,
+}
+
+static VIDEO_PREVIEW_CACHE: OnceLock<Mutex<HashMap<String, VideoPreviewState>>> = OnceLock::new();
+
+pub fn get_video_preview_state(key: &str) -> Option<VideoPreviewState> {
+    let cache = VIDEO_PREVIEW_CACHE.get()?;
+    cache.lock().ok().and_then(|g| g.get(key).cloned())
+}
+
+pub fn set_video_preview_state(key: &str, state: VideoPreviewState) {
+    if key.is_empty() {
+        return;
+    }
+    let cache = VIDEO_PREVIEW_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(key.to_string(), state);
+    }
+}
+
+fn encode_fragment_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '+' => out.push_str("%2B"),
+            '/' => out.push_str("%2F"),
+            '=' => out.push_str("%3D"),
+            '&' => out.push_str("%26"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn decode_fragment_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+pub fn encode_e2ee_attachment_url(base_url: &str, key: &str, iv: &str, sha256: &str) -> String {
+    let clean_base = base_url.trim().split('#').next().unwrap_or("");
+    if clean_base.is_empty() || key.trim().is_empty() || iv.trim().is_empty() {
+        return base_url.trim().to_string();
+    }
+    format!(
+        "{}#e2ee_key={}&e2ee_iv={}&e2ee_sha256={}",
+        clean_base,
+        encode_fragment_component(key.trim()),
+        encode_fragment_component(iv.trim()),
+        sha256.trim().to_ascii_lowercase(),
+    )
+}
+
+pub fn parse_e2ee_attachment(url: &str) -> Option<E2eeAttachmentParams> {
+    let trimmed = url.trim();
+    let idx = trimmed.find("/e2ee/attachments/")?;
+    let rest = &trimmed[idx + "/e2ee/attachments/".len()..];
+    let attachment_id = rest.split(['?', '#']).next().unwrap_or("").trim();
+    if attachment_id.is_empty() {
+        return None;
+    }
+    let fragment = trimmed.split_once('#')?.1;
+    let mut key = None;
+    let mut iv = None;
+    let mut sha256 = None;
+    for pair in fragment.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        match k {
+            "e2ee_key" => key = Some(decode_fragment_component(v)),
+            "e2ee_iv" => iv = Some(decode_fragment_component(v)),
+            "e2ee_sha256" => sha256 = Some(v.trim().to_ascii_lowercase()),
+            _ => {}
+        }
+    }
+    let key = key.filter(|s| !s.is_empty())?;
+    let iv = iv.filter(|s| !s.is_empty())?;
+    let sha256 = sha256.filter(|s| !s.is_empty())?;
+    Some(E2eeAttachmentParams {
+        attachment_id: attachment_id.to_string(),
+        key,
+        iv,
+        sha256,
+    })
+}
+
+pub fn get_decrypted_attachment_state(url: &str) -> Option<DecryptedAttachmentState> {
+    let cache = E2EE_ATTACHMENT_CACHE.get()?;
+    cache.lock().ok().and_then(|g| g.get(url).cloned())
+}
+
+pub fn set_decrypted_attachment_state(url: &str, state: DecryptedAttachmentState) {
+    if url.is_empty() {
+        return;
+    }
+    let cache = E2EE_ATTACHMENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 128 {
+            guard.clear();
+        }
+        guard.insert(url.to_string(), state);
+    }
+}
+
+pub fn cache_decrypted_attachment_bytes(
+    url: &str,
+    attachment_id: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join("zerovc-e2ee-cache");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Falha ao criar cache local: {e}"))?;
+
+    let safe_id: String = attachment_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let safe_id = if safe_id.is_empty() {
+        "e2ee".to_string()
+    } else {
+        safe_id
+    };
+    let safe_name: String = filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let safe_name = safe_name.trim_matches('.').to_string();
+    let safe_name = if safe_name.is_empty() {
+        "anexo".to_string()
+    } else {
+        safe_name
+    };
+
+    let path = dir.join(format!("{safe_id}_{safe_name}"));
+    let already_written = std::fs::metadata(&path)
+        .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+        .unwrap_or(false);
+    if !already_written {
+        std::fs::write(&path, bytes).map_err(|e| format!("Falha ao gravar arquivo decifrado: {e}"))?;
+    }
+    set_decrypted_attachment_state(url, DecryptedAttachmentState::Ready(path.clone()));
+    Ok(path)
+}
+
 impl RenderOnce for MessageItemView {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let msg = self.message;
         let msg_id = msg.id.clone();
         let is_own = !self.current_user_id.is_empty() && msg.author_id == self.current_user_id;
@@ -207,9 +462,13 @@ impl RenderOnce for MessageItemView {
             raw_author_name.to_string()
         };
         let is_bot = author.is_bot.unwrap_or(false);
-        let author_color = self.author_role_color.unwrap_or(TEXT_PRIMARY);
-        let header_timestamp = format_relative_timestamp(&msg.created_at);
-        let gutter_timestamp = format_timestamp(&msg.created_at);
+        let author_color = self.author_role_color.unwrap_or(crate::theme::active_palette().text_primary);
+        let header_timestamp = self
+            .cached_header_ts
+            .unwrap_or_else(|| format_relative_timestamp(&msg.created_at));
+        let gutter_timestamp = self
+            .cached_gutter_ts
+            .unwrap_or_else(|| format_timestamp(&msg.created_at));
         let group_name: SharedString = SharedString::from(format!("msg-row-{}", msg_id));
         let row_id: ElementId = SharedString::from(format!("msg-item-{}", msg_id)).into();
 
@@ -223,12 +482,15 @@ impl RenderOnce for MessageItemView {
                     Some("failed" | "unavailable")
                 ));
 
-        let parsed_blocks = if !is_decrypting && !is_undecryptable && !msg.content.trim().is_empty()
-        {
-            Some(parse_message_blocks(&msg.content))
-        } else {
-            None
-        };
+        let parsed_blocks: Option<Rc<Vec<MessageBlock>>> =
+            if !is_decrypting && !is_undecryptable && !msg.content.trim().is_empty() {
+                Some(
+                    self.cached_blocks
+                        .unwrap_or_else(|| Rc::new(parse_message_blocks(&msg.content))),
+                )
+            } else {
+                None
+            };
         let self_mentioned = parsed_blocks
             .as_deref()
             .is_some_and(|blocks| is_self_mentioned(blocks, &self.mention_ctx));
@@ -288,7 +550,7 @@ impl RenderOnce for MessageItemView {
                         .px(px(5.0))
                         .py(px(1.0))
                         .rounded(px(4.0))
-                        .bg(rgb(BRAND))
+                        .bg(rgb(crate::theme::active_palette().brand))
                         .text_size(px(10.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0xffffff))
@@ -299,7 +561,7 @@ impl RenderOnce for MessageItemView {
             header_row = header_row.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .child(header_timestamp),
             );
 
@@ -307,7 +569,7 @@ impl RenderOnce for MessageItemView {
                 header_row = header_row.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child("(editado)"),
                 );
             }
@@ -332,7 +594,7 @@ impl RenderOnce for MessageItemView {
                     div()
                         .flex()
                         .items_center()
-                        .child(svg_icon("icons/lock.svg", 12.0, rgb(TEXT_MUTED))),
+                        .child(svg_icon("icons/lock.svg", 12.0, rgb(crate::theme::active_palette().text_muted))),
                 );
             }
             body_col = body_col.child(header_row);
@@ -354,8 +616,8 @@ impl RenderOnce for MessageItemView {
                     .gap(px(6.0))
                     .text_xs()
                     .italic()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(div().size(px(6.0)).rounded_full().bg(rgb(BRAND)))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
+                    .child(div().size(px(6.0)).rounded_full().bg(rgb(crate::theme::active_palette().brand)))
                     .child("Decifrando mensagem..."),
             );
         } else if is_undecryptable {
@@ -413,7 +675,7 @@ impl RenderOnce for MessageItemView {
             let is_jumboji = is_jumboji_only(&msg.content, &known_emoji_names);
 
             let mut content_col = div().w_full().min_w_0().flex().flex_col().gap(px(4.0));
-            for (b_idx, block) in blocks.into_iter().enumerate() {
+            for (b_idx, block) in blocks.iter().cloned().enumerate() {
                 match block {
                     MessageBlock::CodeBlock { lang, code } => {
                         let copy_id: ElementId =
@@ -429,7 +691,7 @@ impl RenderOnce for MessageItemView {
                             .overflow_hidden()
                             .bg(rgb(0x0d1016))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(crate::theme::active_palette().border_subtle))
                             .flex()
                             .flex_col()
                             .child(
@@ -438,7 +700,7 @@ impl RenderOnce for MessageItemView {
                                     .py(px(5.0))
                                     .bg(rgba(0xffffff06))
                                     .border_b_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -447,7 +709,7 @@ impl RenderOnce for MessageItemView {
                                             .font_family("monospace")
                                             .text_size(px(11.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(crate::theme::active_palette().text_muted))
                                             .child(lang_label),
                                     )
                                     .child(
@@ -456,13 +718,13 @@ impl RenderOnce for MessageItemView {
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                             .cursor_pointer()
                                             .flex()
                                             .items_center()
                                             .gap(px(4.0))
                                             .text_size(px(11.0))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                                             .on_click(move |_, window, cx| {
                                                 (on_copy)(
                                                     MessageAction::CopyText(code_for_copy.clone()),
@@ -470,7 +732,7 @@ impl RenderOnce for MessageItemView {
                                                     cx,
                                                 );
                                             })
-                                            .child(svg_icon("icons/copy.svg", 11.0, rgb(TEXT_SECONDARY)))
+                                            .child(svg_icon("icons/copy.svg", 11.0, rgb(crate::theme::active_palette().text_secondary)))
                                             .child("Copiar"),
                                     ),
                             )
@@ -498,7 +760,11 @@ impl RenderOnce for MessageItemView {
                             &self.favorite_gif_urls,
                             is_jumboji,
                             &self.voice_players,
+                            &self.video_players,
+                            &self.text_selection,
                             &self.on_action,
+                            window,
+                            cx,
                         ));
                     }
                 }
@@ -508,7 +774,7 @@ impl RenderOnce for MessageItemView {
                 content_col = content_col.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child("(editado)"),
                 );
             }
@@ -517,82 +783,282 @@ impl RenderOnce for MessageItemView {
 
         // Attachments
         if !msg.attachments.is_empty() {
-            let mut att_col = div().mt(px(4.0)).flex().flex_col().gap(px(6.0));
+            let mut att_col = div().mt(px(4.0)).flex().flex_col().items_start().gap(px(6.0));
             for (idx, att) in msg.attachments.iter().enumerate() {
+                let is_e2ee_att = parse_e2ee_attachment(&att.url).is_some();
+                let open_action = if is_e2ee_att {
+                    MessageAction::OpenEncryptedAttachment(att.clone())
+                } else {
+                    MessageAction::OpenUrl(resolve_media_url(&self.base_url, &att.url))
+                };
                 if Self::is_video_attachment(att) {
-                    let video_url = resolve_media_url(&self.base_url, &att.url);
-                    att_col = att_col.child(render_video_card(
-                        &att.filename,
-                        att.size,
-                        video_url,
-                        format!("att-vid-{msg_id}-{idx}"),
-                        Rc::clone(&self.on_action),
-                    ));
+                    let preview_key = if is_e2ee_att {
+                        att.url.clone()
+                    } else {
+                        resolve_media_url(&self.base_url, &att.url)
+                    };
+                    if let Some((_, player_entity)) = self
+                        .video_players
+                        .iter()
+                        .find(|(u, _)| u == &att.url || u == &preview_key)
+                    {
+                        att_col = att_col.child(player_entity.clone());
+                    } else {
+                        att_col = att_col.child(render_video_card(
+                            &preview_key,
+                            &att.filename,
+                            att.size,
+                            open_action,
+                            format!("att-vid-{msg_id}-{idx}"),
+                            Rc::clone(&self.on_action),
+                        ));
+                    }
                 } else if Self::is_audio_attachment(att) {
                     if let Some((_, player_entity)) =
                         self.voice_players.iter().find(|(u, _)| u == &att.url)
                     {
                         att_col = att_col.child(player_entity.clone());
                     } else {
-                        let resolved = resolve_media_url(&self.base_url, &att.url);
                         att_col = att_col.child(render_file_pill(
                             &att.filename,
                             att.size,
-                            resolved,
+                            open_action,
                             format!("att-file-{msg_id}-{idx}"),
                             Rc::clone(&self.on_action),
                         ));
                     }
                 } else if Self::is_image_attachment(att) {
-                    let img_url = resolve_media_url(&self.base_url, &att.url);
-                    let click_url = img_url.clone();
-                    let on_action_img = Rc::clone(&self.on_action);
                     let img_id: ElementId =
                         SharedString::from(format!("att-img-{msg_id}-{idx}")).into();
-                    att_col = att_col.child(
-                        div()
-                            .id(img_id)
-                            .max_w(px(360.0))
-                            .rounded(px(8.0))
-                            .overflow_hidden()
-                            .bg(rgb(BG_DARKER))
-                            .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
-                            .flex()
-                            .flex_col()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                (on_action_img)(
-                                    MessageAction::OpenLightbox(click_url.clone()),
-                                    window,
-                                    cx,
+                    if is_e2ee_att {
+                        let cached_state = get_decrypted_attachment_state(&att.url);
+                        match cached_state {
+                            Some(DecryptedAttachmentState::Ready(path)) => {
+                                let att_click = att.clone();
+                                let on_action_img = Rc::clone(&self.on_action);
+                                att_col = att_col.child(
+                                    div()
+                                        .id(img_id)
+                                        .max_w_full()
+                                        .rounded(px(8.0))
+                                        .overflow_hidden()
+                                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                                        .border_1()
+                                        .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                        .flex()
+                                        .flex_col()
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            (on_action_img)(
+                                                MessageAction::OpenEncryptedAttachment(
+                                                    att_click.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .child(
+                                            div().flex().justify_center().child(fitted_img(
+                                                gpui::ImageSource::from(path),
+                                                None,
+                                                360.0,
+                                                300.0,
+                                                window,
+                                                cx,
+                                            )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(4.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .text_xs()
+                                                .text_color(rgb(crate::theme::active_palette().text_muted))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .child(att.filename.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .child(format_bytes(att.size)),
+                                                ),
+                                        ),
                                 );
-                            })
-                            .child(
-                                img(img_url)
-                                    .max_w(px(360.0))
-                                    .max_h(px(260.0))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
-                                    .child(att.filename.clone())
-                                    .child(format_bytes(att.size)),
-                            ),
-                    );
+                            }
+                            Some(DecryptedAttachmentState::Failed(err)) => {
+                                let att_click = att.clone();
+                                let on_action_img = Rc::clone(&self.on_action);
+                                let err_label = if err.trim().is_empty() {
+                                    "Falha ao decifrar · clique para tentar novamente".to_string()
+                                } else {
+                                    format!("Falha ao decifrar: {err} · tentar novamente")
+                                };
+                                att_col = att_col.child(
+                                    div()
+                                        .id(img_id)
+                                        .w(px(300.0))
+                                        .max_w_full()
+                                        .px(px(12.0))
+                                        .py(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(0xda373c1a))
+                                        .border_1()
+                                        .border_color(rgba(0xda373c44))
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            (on_action_img)(
+                                                MessageAction::OpenEncryptedAttachment(
+                                                    att_click.clone(),
+                                                ),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(svg_icon("icons/lock.svg", 14.0, rgb(DND_RED)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                                                        .truncate()
+                                                        .child(att.filename.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(DND_RED))
+                                                        .child(err_label),
+                                                ),
+                                        ),
+                                );
+                            }
+                            Some(DecryptedAttachmentState::Loading) | None => {
+                                att_col = att_col.child(
+                                    div()
+                                        .id(img_id)
+                                        .w(px(280.0))
+                                        .max_w_full()
+                                        .px(px(12.0))
+                                        .py(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                                        .border_1()
+                                        .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(svg_icon("icons/lock.svg", 14.0, rgb(crate::theme::active_palette().text_muted)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                                                        .truncate()
+                                                        .child(att.filename.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                                                        .child("Decifrando imagem..."),
+                                                ),
+                                        ),
+                                );
+                            }
+                        }
+                    } else if att.url.contains("/e2ee/attachments/") {
+                        att_col = att_col.child(render_file_pill(
+                            &att.filename,
+                            att.size,
+                            open_action,
+                            format!("att-file-{msg_id}-{idx}"),
+                            Rc::clone(&self.on_action),
+                        ));
+                    } else {
+                        let img_url = resolve_media_url(&self.base_url, &att.url);
+                        let (img_source, img_dims) =
+                            image_source_with_dimensions_for_url(&img_url);
+                        let click_url = img_url.clone();
+                        let on_action_img = Rc::clone(&self.on_action);
+                        att_col = att_col.child(
+                            div()
+                                .id(img_id)
+                                .max_w_full()
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .bg(rgb(crate::theme::active_palette().bg_darker))
+                                .border_1()
+                                .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                .flex()
+                                .flex_col()
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    (on_action_img)(
+                                        MessageAction::OpenLightbox(click_url.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .child(
+                                    div().flex().justify_center().child(fitted_img(
+                                        img_source,
+                                        img_dims,
+                                        360.0,
+                                        300.0,
+                                        window,
+                                        cx,
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .text_xs()
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(att.filename.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .child(format_bytes(att.size)),
+                                        ),
+                                ),
+                        );
+                    }
                 } else {
-                    let resolved = resolve_media_url(&self.base_url, &att.url);
                     att_col = att_col.child(render_file_pill(
                         &att.filename,
                         att.size,
-                        resolved,
+                        open_action,
                         format!("att-file-{msg_id}-{idx}"),
                         Rc::clone(&self.on_action),
                     ));
@@ -609,6 +1075,8 @@ impl RenderOnce for MessageItemView {
                 e_idx,
                 &self.base_url,
                 &self.on_action,
+                window,
+                cx,
             ));
         }
 
@@ -621,6 +1089,8 @@ impl RenderOnce for MessageItemView {
                 &self.base_url,
                 &self.favorite_gif_urls,
                 &self.on_action,
+                window,
+                cx,
             ) {
                 body_col = body_col.child(card);
             }
@@ -648,23 +1118,23 @@ impl RenderOnce for MessageItemView {
                         .bg(if reacted_by_me {
                             rgba(0x5865f233)
                         } else {
-                            rgb(BG_ELEVATED).into()
+                            rgb(crate::theme::active_palette().bg_elevated).into()
                         })
                         .border_1()
                         .border_color(if reacted_by_me {
-                            rgb(BRAND).into()
+                            rgb(crate::theme::active_palette().brand).into()
                         } else {
-                            rgba(BORDER_SUBTLE)
+                            rgba(crate::theme::active_palette().border_subtle)
                         })
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                         .flex()
                         .items_center()
                         .gap(px(4.0))
                         .text_xs()
                         .text_color(if reacted_by_me {
-                            rgb(TEXT_PRIMARY)
+                            rgb(crate::theme::active_palette().text_primary)
                         } else {
-                            rgb(TEXT_SECONDARY)
+                            rgb(crate::theme::active_palette().text_secondary)
                         })
                         .when(reactions_enabled, |el| {
                             el.cursor_pointer().on_click(move |_, window, cx| {
@@ -678,28 +1148,31 @@ impl RenderOnce for MessageItemView {
                                 );
                             })
                         })
-                        .child(
-                            div()
-                                .font_family(crate::theme::emoji_font_family())
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child(reaction.emoji.clone()),
-                        )
+                        .child(render_unicode_emoji(&reaction.emoji, 15.0))
                         .child(reaction.count.to_string()),
                 );
             }
             body_col = body_col.child(react_row);
         }
 
-        // Hover inline action bar
-        let action_bar = build_action_bar(
-            &msg,
-            is_own,
-            self.can_pin,
-            self.can_delete,
-            self.reactions_enabled,
-            group_name.clone(),
-            Rc::clone(&self.on_action),
-        );
+        // Hover inline action bar: only mount when this row is hovered or its quick-react popover is open,
+        // avoiding ~250 hidden SVG/button elements across a 50-message chat on every frame.
+        let show_action_bar = self.is_hovered || self.show_quick_react;
+        let action_bar = if show_action_bar {
+            Some(build_action_bar(
+                &msg,
+                is_own,
+                self.can_pin,
+                self.can_delete,
+                self.reactions_enabled,
+                Rc::clone(&self.on_action),
+            ))
+        } else {
+            None
+        };
+
+        let on_action_hover = Rc::clone(&self.on_action);
+        let msg_id_hover = msg_id.clone();
 
         let mut outer = div()
             .id(row_id)
@@ -714,7 +1187,7 @@ impl RenderOnce for MessageItemView {
             }))
             .when(self.is_highlighted, |el| {
                 el.border_l_2()
-                    .border_color(rgb(BRAND))
+                    .border_color(rgb(crate::theme::active_palette().brand))
                     .bg(rgba(0x5865f226))
             })
             .when(!self.is_highlighted && is_editing, |el| {
@@ -726,6 +1199,16 @@ impl RenderOnce for MessageItemView {
                     .bg(rgba(0xf59e0b18))
             })
             .hover(|s| s.bg(rgba(0xffffff08)))
+            .on_hover(move |hovered, window, cx| {
+                (on_action_hover)(
+                    MessageAction::SetHoveredMessage {
+                        message_id: msg_id_hover.clone(),
+                        hovered: *hovered,
+                    },
+                    window,
+                    cx,
+                );
+            })
             .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                 cx.stop_propagation();
                 (on_action_ctx)(
@@ -760,7 +1243,7 @@ impl RenderOnce for MessageItemView {
                     .get(&reply.author.id.to_ascii_lowercase())
                     .and_then(|u| u.user.avatar_url.as_deref())
             });
-            let reply_color = self.reply_author_role_color.unwrap_or(TEXT_SECONDARY);
+            let reply_color = self.reply_author_role_color.unwrap_or(crate::theme::active_palette().text_secondary);
             let snippet = truncate_chars(&reply.content, 80);
 
             let reply_bar_id: ElementId =
@@ -780,8 +1263,8 @@ impl RenderOnce for MessageItemView {
                     .items_center()
                     .gap(px(6.0))
                     .text_xs()
-                    .text_color(rgb(TEXT_MUTED))
-                    .hover(|s| s.text_color(rgb(TEXT_SECONDARY)))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
+                    .hover(|s| s.text_color(rgb(crate::theme::active_palette().text_secondary)))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         (on_jump)(MessageAction::JumpToMessage(jump_id.clone()), window, cx);
@@ -792,7 +1275,7 @@ impl RenderOnce for MessageItemView {
                             .h(px(8.0))
                             .border_l_2()
                             .border_t_2()
-                            .border_color(rgb(BG_ACTIVE))
+                            .border_color(rgb(crate::theme::active_palette().bg_active))
                             .rounded_tl(px(4.0)),
                     )
                     .child(avatar_circle(
@@ -842,7 +1325,7 @@ impl RenderOnce for MessageItemView {
                     div()
                         .font_family("monospace")
                         .text_size(px(11.0))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child(format!("[{gutter_timestamp}]")),
                 )
                 .child(
@@ -880,7 +1363,7 @@ impl RenderOnce for MessageItemView {
                         .px(px(4.0))
                         .py(px(1.0))
                         .rounded(px(3.0))
-                        .bg(rgb(BRAND))
+                        .bg(rgb(crate::theme::active_palette().brand))
                         .text_size(px(9.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(0xffffff))
@@ -891,7 +1374,7 @@ impl RenderOnce for MessageItemView {
                 prefix_row = prefix_row.child(
                     div()
                         .text_size(px(10.0))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child("(editado)"),
                 );
             }
@@ -899,7 +1382,7 @@ impl RenderOnce for MessageItemView {
                 prefix_row = prefix_row.child(svg_icon("icons/pin.svg", 10.0, rgb(IDLE_YELLOW)));
             }
             if msg.encrypted {
-                prefix_row = prefix_row.child(svg_icon("icons/lock.svg", 10.0, rgb(TEXT_MUTED)));
+                prefix_row = prefix_row.child(svg_icon("icons/lock.svg", 10.0, rgb(crate::theme::active_palette().text_muted)));
             }
 
             outer = outer.child(
@@ -927,7 +1410,7 @@ impl RenderOnce for MessageItemView {
                                 s.opacity(1.0)
                             })
                             .text_size(px(10.0))
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .child(gutter_timestamp),
                     )
                     .into_any_element()
@@ -981,7 +1464,7 @@ impl RenderOnce for MessageItemView {
         }
 
         outer
-            .child(action_bar)
+            .when_some(action_bar, |el, bar| el.child(bar))
             .when(self.show_quick_react && self.reactions_enabled, |el| {
                 el.child(build_quick_react_popover(
                     &msg_id,
@@ -997,23 +1480,20 @@ fn build_action_bar(
     can_pin: bool,
     can_delete: bool,
     reactions_enabled: bool,
-    group_name: SharedString,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 ) -> impl IntoElement {
     let msg_id = msg.id.clone();
 
     let mut bar = div()
-        .opacity(0.0)
-        .group_hover(group_name, |s| s.opacity(1.0))
         .absolute()
         .top(px(-10.0))
         .right(px(16.0))
         .px(px(4.0))
         .py(px(2.0))
         .rounded(px(6.0))
-        .bg(rgb(BG_DARK))
+        .bg(rgb(crate::theme::active_palette().bg_dark))
         .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
+        .border_color(rgba(crate::theme::active_palette().border_subtle))
         .shadow_md()
         .flex()
         .items_center()
@@ -1105,9 +1585,9 @@ fn build_quick_react_popover(
         .px(px(6.0))
         .py(px(4.0))
         .rounded(px(8.0))
-        .bg(rgb(BG_DARK))
+        .bg(rgb(crate::theme::active_palette().bg_dark))
         .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
+        .border_color(rgba(crate::theme::active_palette().border_subtle))
         .shadow_lg()
         .flex()
         .items_center()
@@ -1119,23 +1599,28 @@ fn build_quick_react_popover(
         let em = (*emoji).to_string();
         let cb = Rc::clone(&on_action);
         pop = pop.child(
-            action_btn(
-                SharedString::from(format!("qreact-pop-{msg_id}-{i}")),
-                *emoji,
-                false,
-            )
-            .font_family(emoji_font_family())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                (cb)(
-                    MessageAction::ToggleReaction {
-                        message_id: mid.clone(),
-                        emoji: em.clone(),
-                    },
-                    window,
-                    cx,
-                );
-            }),
+            div()
+                .id(SharedString::from(format!("qreact-pop-{msg_id}-{i}")))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    (cb)(
+                        MessageAction::ToggleReaction {
+                            message_id: mid.clone(),
+                            emoji: em.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                })
+                .child(render_unicode_emoji(*emoji, 16.0)),
         );
     }
 
@@ -1185,18 +1670,18 @@ fn build_inline_edit_box(
                 .px(px(10.0))
                 .py(px(8.0))
                 .rounded(px(6.0))
-                .bg(rgb(BG_DARKEST))
+                .bg(rgb(crate::theme::active_palette().bg_darkest))
                 .border_1()
                 .border_color(if edit.is_focused {
-                    rgb(BRAND)
+                    rgb(crate::theme::active_palette().brand)
                 } else {
-                    rgba(BORDER_SUBTLE)
+                    rgba(crate::theme::active_palette().border_subtle)
                 })
                 .text_sm()
                 .text_color(if edit.draft.is_empty() {
-                    rgb(TEXT_MUTED)
+                    rgb(crate::theme::active_palette().text_muted)
                 } else {
-                    rgb(TEXT_PRIMARY)
+                    rgb(crate::theme::active_palette().text_primary)
                 })
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1254,7 +1739,7 @@ fn build_inline_edit_box(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child("Esc para cancelar • Enter para salvar"),
                 )
                 .child(
@@ -1268,10 +1753,10 @@ fn build_inline_edit_box(
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(4.0))
-                                .bg(rgb(BG_HOVER))
-                                .hover(|s| s.bg(rgb(BG_ACTIVE)))
+                                .bg(rgb(crate::theme::active_palette().bg_hover))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_active)))
                                 .text_xs()
-                                .text_color(rgb(TEXT_SECONDARY))
+                                .text_color(rgb(crate::theme::active_palette().text_secondary))
                                 .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
@@ -1285,8 +1770,8 @@ fn build_inline_edit_box(
                                 .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(4.0))
-                                .bg(rgb(BRAND))
-                                .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                .bg(rgb(crate::theme::active_palette().brand))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(0xffffff))
@@ -1308,36 +1793,13 @@ fn build_inline_edit_box(
         )
 }
 
-fn action_btn(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    danger: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w(px(26.0))
-        .h(px(26.0))
-        .rounded(px(4.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_xs()
-        .text_color(rgb(if danger { DND_RED } else { TEXT_SECONDARY }))
-        .hover(move |s| {
-            s.bg(rgb(BG_HOVER))
-                .text_color(rgb(if danger { DND_RED } else { TEXT_PRIMARY }))
-        })
-        .cursor_pointer()
-        .child(label)
-}
-
 fn action_svg_btn(
     id: impl Into<ElementId>,
     icon_path: &'static str,
     color_override: Option<u32>,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let icon_color = rgb(color_override.unwrap_or(if danger { DND_RED } else { TEXT_SECONDARY }));
+    let icon_color = rgb(color_override.unwrap_or(if danger { DND_RED } else { crate::theme::active_palette().text_secondary }));
     div()
         .id(id)
         .w(px(26.0))
@@ -1346,7 +1808,7 @@ fn action_svg_btn(
         .flex()
         .items_center()
         .justify_center()
-        .hover(|s| s.bg(rgb(BG_HOVER)))
+        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
         .cursor_pointer()
         .child(svg_icon(icon_path, 14.0, icon_color))
 }
@@ -1354,7 +1816,7 @@ fn action_svg_btn(
 fn render_file_pill(
     filename: &str,
     size: u64,
-    resolved_url: String,
+    click_action: MessageAction,
     id_str: String,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 ) -> AnyElement {
@@ -1373,13 +1835,13 @@ fn render_file_pill(
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(8.0))
-        .bg(rgb(BG_DARKER))
+        .bg(rgb(crate::theme::active_palette().bg_darker))
         .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
-        .hover(|s| s.bg(rgb(BG_ELEVATED)))
+        .border_color(rgba(crate::theme::active_palette().border_subtle))
+        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_elevated)))
         .cursor_pointer()
         .on_click(move |_, window, cx| {
-            (on_action)(MessageAction::OpenUrl(resolved_url.clone()), window, cx);
+            (on_action)(click_action.clone(), window, cx);
         })
         .flex()
         .items_center()
@@ -1391,12 +1853,12 @@ fn render_file_pill(
                 .items_center()
                 .gap(px(8.0))
                 .min_w_0()
-                .child(svg_icon("icons/paperclip.svg", 14.0, rgb(TEXT_MUTED)))
+                .child(svg_icon("icons/paperclip.svg", 14.0, rgb(crate::theme::active_palette().text_muted)))
                 .child(
                     div()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .truncate()
                         .child(label),
                 ),
@@ -1408,17 +1870,18 @@ fn render_file_pill(
                 .gap(px(6.0))
                 .flex_shrink_0()
                 .when(!size_str.is_empty(), |el| {
-                    el.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(size_str))
+                    el.child(div().text_xs().text_color(rgb(crate::theme::active_palette().text_muted)).child(size_str))
                 })
-                .child(svg_icon("icons/external-link.svg", 12.0, rgb(TEXT_MUTED))),
+                .child(svg_icon("icons/external-link.svg", 12.0, rgb(crate::theme::active_palette().text_muted))),
         )
         .into_any_element()
 }
 
 fn render_video_card(
+    preview_key: &str,
     filename: &str,
     size: u64,
-    resolved_url: String,
+    click_action: MessageAction,
     id_str: String,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 ) -> AnyElement {
@@ -1429,27 +1892,72 @@ fn render_video_card(
         filename.to_string()
     };
     let size_str = format_bytes(size);
+    let preview_state = get_video_preview_state(preview_key);
 
-    div()
-        .id(vid)
-        .w(px(340.0))
-        .max_w_full()
-        .rounded(px(8.0))
-        .overflow_hidden()
-        .bg(rgb(BG_DARKER))
-        .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
-        .hover(|s| s.bg(rgb(BG_ELEVATED)))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            (on_action)(MessageAction::OpenUrl(resolved_url.clone()), window, cx);
-        })
-        .flex()
-        .flex_col()
-        .child(
-            div()
-                .h(px(110.0))
-                .w_full()
+    let (preview_area, footer_width) = match preview_state {
+        Some(VideoPreviewState::Ready {
+            thumb_path,
+            width,
+            height,
+        }) => {
+            let (fw, fh) = fit_image_size(width as f32, height as f32, 360.0, 300.0);
+            let card_w = fw.max(180.0);
+            let area = div()
+                .w(px(card_w))
+                .h(px(fh))
+                .bg(rgba(0x00000066))
+                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(gpui::ImageSource::from(thumb_path))
+                        .w(px(fw))
+                        .h(px(fh))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(46.0))
+                                .rounded_full()
+                                .bg(rgba(0x000000aa))
+                                .border_1()
+                                .border_color(rgba(0xffffff33))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg_icon("icons/video.svg", 20.0, rgb(crate::theme::active_palette().text_primary))),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(8.0))
+                        .left(px(8.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(rgba(0x00000099))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                        .child("VÍDEO"),
+                );
+            (area, card_w)
+        }
+        other => {
+            let is_loading = matches!(other, Some(VideoPreviewState::Loading));
+            let area = div()
+                .h(px(130.0))
+                .w(px(340.0))
+                .max_w_full()
                 .bg(rgba(0x00000044))
                 .relative()
                 .flex()
@@ -1463,7 +1971,7 @@ fn render_video_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(svg_icon("icons/video.svg", 20.0, rgb(TEXT_PRIMARY))),
+                        .child(svg_icon("icons/video.svg", 20.0, rgb(crate::theme::active_palette().text_primary))),
                 )
                 .child(
                     div()
@@ -1476,10 +1984,45 @@ fn render_video_card(
                         .bg(rgba(0x00000088))
                         .text_size(px(10.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .child("VÍDEO"),
-                ),
-        )
+                )
+                .when(is_loading, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom(px(8.0))
+                            .right(px(8.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgba(0x00000088))
+                            .text_size(px(10.0))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
+                            .child("Carregando preview..."),
+                    )
+                });
+            (area, 340.0)
+        }
+    };
+
+    div()
+        .id(vid)
+        .w(px(footer_width))
+        .max_w_full()
+        .rounded(px(8.0))
+        .overflow_hidden()
+        .bg(rgb(crate::theme::active_palette().bg_darker))
+        .border_1()
+        .border_color(rgba(crate::theme::active_palette().border_subtle))
+        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_elevated)))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| {
+            (on_action)(click_action.clone(), window, cx);
+        })
+        .flex()
+        .flex_col()
+        .child(preview_area)
         .child(
             div()
                 .px(px(10.0))
@@ -1490,9 +2033,10 @@ fn render_video_card(
                 .gap(px(8.0))
                 .child(
                     div()
+                        .min_w_0()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .truncate()
                         .child(label),
                 )
@@ -1503,9 +2047,9 @@ fn render_video_card(
                         .gap(px(6.0))
                         .flex_shrink_0()
                         .when(!size_str.is_empty(), |el| {
-                            el.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(size_str))
+                            el.child(div().text_xs().text_color(rgb(crate::theme::active_palette().text_muted)).child(size_str))
                         })
-                        .child(svg_icon("icons/external-link.svg", 12.0, rgb(TEXT_MUTED))),
+                        .child(svg_icon("icons/external-link.svg", 12.0, rgb(crate::theme::active_palette().text_muted))),
                 ),
         )
         .into_any_element()
@@ -1524,7 +2068,11 @@ fn render_paragraph_segments(
     favorite_gif_urls: &HashSet<String>,
     is_jumboji: bool,
     voice_players: &[(String, Entity<VoiceNotePlayerView>)],
+    video_players: &[(String, Entity<VideoPlayerView>)],
+    text_selection: &Rc<RefCell<MessageTextSelection>>,
     on_action: &Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let mut rows: Vec<AnyElement> = Vec::new();
     let mut inline_items: Vec<AnyElement> = Vec::new();
@@ -1548,6 +2096,7 @@ fn render_paragraph_segments(
             revealed_spoilers,
             censor_usernames,
             is_jumboji,
+            text_selection,
             on_action,
         ));
     };
@@ -1611,51 +2160,84 @@ fn render_paragraph_segments(
                             is_fav,
                             format!("inline-gif-{msg_id}-{block_idx}-{seg_idx}"),
                             Rc::clone(on_action),
+                            window,
+                            cx,
                         ));
                     }
                     Some(MediaUrlKind::DirectImage) => {
                         let click_url = resolved.clone();
+                        let (img_source, img_dims) =
+                            image_source_with_dimensions_for_url(&resolved);
                         let cb = Rc::clone(on_action);
                         let img_id: ElementId =
                             SharedString::from(format!("inline-img-{msg_id}-{block_idx}-{seg_idx}"))
                                 .into();
                         rows.push(
                             div()
-                                .id(img_id)
                                 .mt(px(2.0))
-                                .max_w(px(320.0))
-                                .max_h(px(240.0))
-                                .rounded(px(8.0))
-                                .overflow_hidden()
-                                .bg(rgb(BG_DARKER))
-                                .border_1()
-                                .border_color(rgba(BORDER_SUBTLE))
-                                .cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    (cb)(
-                                        MessageAction::OpenLightbox(click_url.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                })
+                                .flex()
+                                .items_start()
                                 .child(
-                                    img(resolved)
-                                        .max_w(px(320.0))
-                                        .max_h(px(240.0))
-                                        .object_fit(ObjectFit::Contain),
+                                    div()
+                                        .id(img_id)
+                                        .max_w_full()
+                                        .rounded(px(8.0))
+                                        .overflow_hidden()
+                                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                                        .border_1()
+                                        .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            (cb)(
+                                                MessageAction::OpenLightbox(click_url.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        })
+                                        .child(fitted_img(
+                                            img_source,
+                                            img_dims,
+                                            360.0,
+                                            300.0,
+                                            window,
+                                            cx,
+                                        )),
                                 )
                                 .into_any_element(),
                         );
                     }
                     Some(MediaUrlKind::DirectVideo) => {
-                        let name = extract_attachment_filename(&raw_url, "Vídeo");
-                        rows.push(render_video_card(
-                            &name,
-                            0,
-                            resolved,
-                            format!("inline-vid-{msg_id}-{block_idx}-{seg_idx}"),
-                            Rc::clone(on_action),
-                        ));
+                        if let Some((_, player_entity)) = video_players
+                            .iter()
+                            .find(|(u, _)| u == &raw_url || u == &resolved)
+                        {
+                            rows.push(
+                                div()
+                                    .mt(px(2.0))
+                                    .flex()
+                                    .items_start()
+                                    .child(player_entity.clone())
+                                    .into_any_element(),
+                            );
+                        } else {
+                            let name = extract_attachment_filename(&raw_url, "Vídeo");
+                            let preview_key = resolved.clone();
+                            rows.push(
+                                div()
+                                    .mt(px(2.0))
+                                    .flex()
+                                    .items_start()
+                                    .child(render_video_card(
+                                        &preview_key,
+                                        &name,
+                                        0,
+                                        MessageAction::OpenUrl(resolved),
+                                        format!("inline-vid-{msg_id}-{block_idx}-{seg_idx}"),
+                                        Rc::clone(on_action),
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
                     }
                     Some(MediaUrlKind::DirectAudio) => {
                         if let Some((_, player_entity)) = voice_players
@@ -1668,7 +2250,7 @@ fn render_paragraph_segments(
                             rows.push(render_file_pill(
                                 &name,
                                 0,
-                                resolved,
+                                MessageAction::OpenUrl(resolved),
                                 format!("inline-aud-{msg_id}-{block_idx}-{seg_idx}"),
                                 Rc::clone(on_action),
                             ));
@@ -1679,10 +2261,44 @@ fn render_paragraph_segments(
                         rows.push(render_file_pill(
                             &name,
                             0,
-                            resolved,
+                            MessageAction::OpenUrl(resolved),
                             format!("inline-att-{msg_id}-{block_idx}-{seg_idx}"),
                             Rc::clone(on_action),
                         ));
+                    }
+                }
+            }
+            InlineSegment::Text {
+                text,
+                bold,
+                italic,
+                strikethrough,
+                code,
+            } if !code => {
+                let parts = split_text_and_emojis(&text);
+                if parts.len() == 1 && !parts[0].0 {
+                    text_run.push(InlineSegment::Text {
+                        text,
+                        bold,
+                        italic,
+                        strikethrough,
+                        code,
+                    });
+                } else {
+                    let emoji_px = if is_jumboji { 38.0 } else { 18.0 };
+                    for (is_emoji, chunk) in parts {
+                        if is_emoji {
+                            flush_text_run(&mut text_run, &mut inline_items, &mut run_counter);
+                            inline_items.push(render_unicode_emoji(chunk, emoji_px));
+                        } else if !chunk.is_empty() && !(is_jumboji && chunk.trim().is_empty()) {
+                            text_run.push(InlineSegment::Text {
+                                text: chunk.to_string(),
+                                bold,
+                                italic,
+                                strikethrough,
+                                code,
+                            });
+                        }
                     }
                 }
             }
@@ -1714,6 +2330,94 @@ enum InlineClickTarget {
     NavigateChannel(String),
 }
 
+fn word_bounds_at(text: &str, byte_idx: usize) -> Range<usize> {
+    let idx = byte_idx.min(text.len());
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = idx;
+    for (pos, ch) in text[..idx].char_indices().rev() {
+        if is_word(ch) {
+            start = pos;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    for (rel, ch) in text[idx..].char_indices() {
+        if is_word(ch) {
+            end = idx + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    start..end
+}
+
+fn merge_selection_highlight(
+    mut highlights: Vec<(Range<usize>, HighlightStyle)>,
+    sel: Range<usize>,
+    sel_bg: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if sel.start >= sel.end {
+        return highlights;
+    }
+    highlights.sort_by_key(|(r, _)| r.start);
+    let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(highlights.len() + 2);
+    let mut cursor = sel.start;
+
+    for (r, style) in highlights {
+        if r.end <= sel.start || r.start >= sel.end {
+            if r.start >= sel.end && cursor < sel.end {
+                out.push((
+                    cursor..sel.end,
+                    HighlightStyle {
+                        background_color: Some(sel_bg),
+                        ..Default::default()
+                    },
+                ));
+                cursor = sel.end;
+            }
+            out.push((r, style));
+            continue;
+        }
+        if r.start < sel.start {
+            out.push((r.start..sel.start, style));
+        }
+        let ov_start = r.start.max(sel.start);
+        let ov_end = r.end.min(sel.end);
+        if cursor < ov_start {
+            out.push((
+                cursor..ov_start,
+                HighlightStyle {
+                    background_color: Some(sel_bg),
+                    ..Default::default()
+                },
+            ));
+        }
+        if ov_start < ov_end {
+            let mut merged = style;
+            merged.background_color = Some(sel_bg);
+            out.push((ov_start..ov_end, merged));
+            cursor = ov_end;
+        }
+        if r.end > sel.end {
+            out.push((sel.end..r.end, style));
+        }
+    }
+
+    if cursor < sel.end {
+        out.push((
+            cursor..sel.end,
+            HighlightStyle {
+                background_color: Some(sel_bg),
+                ..Default::default()
+            },
+        ));
+    }
+
+    out.sort_by_key(|(r, _)| r.start);
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_styled_text_element(
     segments: Vec<InlineSegment>,
@@ -1723,6 +2427,7 @@ fn build_styled_text_element(
     revealed_spoilers: &HashSet<usize>,
     censor_usernames: bool,
     is_jumboji: bool,
+    text_selection: &Rc<RefCell<MessageTextSelection>>,
     on_action: &Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 ) -> AnyElement {
     let code_style = HighlightStyle {
@@ -1747,7 +2452,7 @@ fn build_styled_text_element(
         ..Default::default()
     };
     let spoiler_revealed_style = HighlightStyle {
-        color: Some(Hsla::from(rgb(TEXT_PRIMARY))),
+        color: Some(Hsla::from(rgb(crate::theme::active_palette().text_primary))),
         background_color: Some(Hsla::from(rgba(0xffffff1a))),
         ..Default::default()
     };
@@ -1773,12 +2478,12 @@ fn build_styled_text_element(
                         highlights.push((start..end, code_style));
                     } else {
                         let style = HighlightStyle {
-                            color: strikethrough.then_some(Hsla::from(rgb(TEXT_MUTED))),
+                            color: strikethrough.then_some(Hsla::from(rgb(crate::theme::active_palette().text_muted))),
                             font_weight: bold.then_some(FontWeight::BOLD),
                             font_style: italic.then_some(FontStyle::Italic),
                             strikethrough: strikethrough.then_some(StrikethroughStyle {
                                 thickness: px(1.0),
-                                color: Some(Hsla::from(rgb(TEXT_MUTED))),
+                                color: Some(Hsla::from(rgb(crate::theme::active_palette().text_muted))),
                             }),
                             ..Default::default()
                         };
@@ -1906,55 +2611,131 @@ fn build_styled_text_element(
         }
     }
 
+    let sel_range = text_selection.borrow().selected_range(&id_str);
+    let final_highlights = if let Some(sr) = sel_range {
+        merge_selection_highlight(highlights, sr, Hsla::from(rgba(0x5865f270)))
+    } else {
+        highlights
+    };
+
+    let styled = if final_highlights.is_empty() {
+        StyledText::new(text_buf.clone())
+    } else {
+        StyledText::new(text_buf.clone()).with_highlights(final_highlights)
+    };
+    let layout = styled.layout().clone();
+
+    let sel_down = Rc::clone(text_selection);
+    let sel_move = Rc::clone(text_selection);
+    let sel_up = Rc::clone(text_selection);
+    let layout_down = layout.clone();
+    let layout_move = layout;
+    let id_down = id_str.clone();
+    let id_move = id_str.clone();
+    let text_down = text_buf.clone();
+    let cb_down = Rc::clone(on_action);
+    let cb_move = Rc::clone(on_action);
+
     let mut container = if is_jumboji {
         div()
             .text_size(px(36.0))
             .line_height(px(44.0))
             .font_family(emoji_font_family())
-            .text_color(rgb(TEXT_PRIMARY))
+            .text_color(rgb(crate::theme::active_palette().text_primary))
     } else {
-        div().min_w_0().text_sm().text_color(rgb(TEXT_PRIMARY))
-    };
+        div().min_w_0().text_sm().text_color(rgb(crate::theme::active_palette().text_primary))
+    }
+    .cursor_text()
+    .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
+        cx.stop_propagation();
+        let idx = layout_down
+            .index_for_position(ev.position)
+            .unwrap_or_else(|i| i)
+            .min(text_down.len());
+        {
+            let mut s = sel_down.borrow_mut();
+            s.text_id = id_down.clone();
+            s.text = text_down.clone();
+            if ev.click_count >= 3 {
+                s.anchor = 0;
+                s.head = text_down.len();
+                s.dragging = false;
+            } else if ev.click_count == 2 {
+                let wb = word_bounds_at(&text_down, idx);
+                s.anchor = wb.start;
+                s.head = wb.end;
+                s.dragging = false;
+            } else {
+                s.anchor = idx;
+                s.head = idx;
+                s.dragging = true;
+            }
+        }
+        (cb_down)(MessageAction::TextSelectionChanged, window, cx);
+    })
+    .on_mouse_move(move |ev: &MouseMoveEvent, window, cx| {
+        let changed = {
+            let mut s = sel_move.borrow_mut();
+            if s.dragging && s.text_id == id_move {
+                let idx = layout_move
+                    .index_for_position(ev.position)
+                    .unwrap_or_else(|i| i)
+                    .min(s.text.len());
+                if s.head != idx {
+                    s.head = idx;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            (cb_move)(MessageAction::TextSelectionChanged, window, cx);
+        }
+    })
+    .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, _| {
+        sel_up.borrow_mut().dragging = false;
+    });
 
-    if highlights.is_empty() {
-        container = container.child(text_buf);
-    } else if click_targets.is_empty() {
-        container = container.child(StyledText::new(text_buf).with_highlights(highlights));
+    if click_targets.is_empty() {
+        container = container.child(styled);
     } else {
         let (ranges, targets): (Vec<Range<usize>>, Vec<InlineClickTarget>) =
             click_targets.into_iter().unzip();
         let text_id: ElementId = SharedString::from(id_str).into();
         let cb = Rc::clone(on_action);
         let msg_id_owned = msg_id.to_string();
-        container = container.child(
-            InteractiveText::new(text_id, StyledText::new(text_buf).with_highlights(highlights))
-                .on_click(ranges, move |range_ix, window, cx| {
-                    if let Some(target) = targets.get(range_ix) {
-                        let action = match target {
-                            InlineClickTarget::OpenUrl(url) => MessageAction::OpenUrl(url.clone()),
-                            InlineClickTarget::ToggleSpoiler(spoiler_id) => {
-                                MessageAction::ToggleSpoiler {
-                                    message_id: msg_id_owned.clone(),
-                                    spoiler_id: *spoiler_id,
-                                }
+        container = container.child(InteractiveText::new(text_id, styled).on_click(
+            ranges,
+            move |range_ix, window, cx| {
+                if let Some(target) = targets.get(range_ix) {
+                    let action = match target {
+                        InlineClickTarget::OpenUrl(url) => MessageAction::OpenUrl(url.clone()),
+                        InlineClickTarget::ToggleSpoiler(spoiler_id) => {
+                            MessageAction::ToggleSpoiler {
+                                message_id: msg_id_owned.clone(),
+                                spoiler_id: *spoiler_id,
                             }
-                            InlineClickTarget::OpenProfile(user) => {
-                                MessageAction::OpenProfile(user.clone())
-                            }
-                            InlineClickTarget::NavigateChannel(channel_id) => {
-                                MessageAction::NavigateChannel(channel_id.clone())
-                            }
-                        };
-                        (cb)(action, window, cx);
-                    }
-                }),
-        );
+                        }
+                        InlineClickTarget::OpenProfile(user) => {
+                            MessageAction::OpenProfile(user.clone())
+                        }
+                        InlineClickTarget::NavigateChannel(channel_id) => {
+                            MessageAction::NavigateChannel(channel_id.clone())
+                        }
+                    };
+                    (cb)(action, window, cx);
+                }
+            },
+        ));
     }
 
     container.into_any_element()
 }
 
-fn extract_attachment_filename(raw_url: &str, fallback: &str) -> String {
+pub(crate) fn extract_attachment_filename(raw_url: &str, fallback: &str) -> String {
     if let Some((_, query)) = raw_url.split_once('?') {
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
@@ -1973,6 +2754,59 @@ fn extract_attachment_filename(raw_url: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// Computes display `(width, height)` preserving the image's aspect ratio
+/// without upscaling past its intrinsic size and without exceeding `(max_w, max_h)`.
+pub(crate) fn fit_image_size(img_w: f32, img_h: f32, max_w: f32, max_h: f32) -> (f32, f32) {
+    if img_w <= 0.0 || img_h <= 0.0 || max_w <= 0.0 || max_h <= 0.0 {
+        return (max_w.max(1.0), max_h.max(1.0));
+    }
+    let scale = (max_w / img_w).min(max_h / img_h).min(1.0);
+    (
+        (img_w * scale).round().max(1.0),
+        (img_h * scale).round().max(1.0),
+    )
+}
+
+/// Builds a GPUI `img` element sized to its intrinsic aspect ratio within `(max_w, max_h)`.
+/// Uses `known_dims` (for decoded `data:` images) or queries GPUI's `ImgResourceLoader` cache.
+fn fitted_img(
+    source: gpui::ImageSource,
+    known_dims: Option<(u32, u32)>,
+    max_w: f32,
+    max_h: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Img {
+    let dims = known_dims.or_else(|| match &source {
+        gpui::ImageSource::Resource(resource) => window
+            .use_asset::<gpui::ImgResourceLoader>(resource, cx)
+            .and_then(|res| res.ok())
+            .map(|render_img| {
+                let sz = render_img.size(0);
+                (u32::from(sz.width), u32::from(sz.height))
+            }),
+        gpui::ImageSource::Render(render_img) => {
+            let sz = render_img.size(0);
+            Some((u32::from(sz.width), u32::from(sz.height)))
+        }
+        _ => None,
+    });
+
+    if let Some((w, h)) = dims {
+        let (fw, fh) = fit_image_size(w as f32, h as f32, max_w, max_h);
+        img(source)
+            .w(px(fw))
+            .h(px(fh))
+            .object_fit(ObjectFit::Contain)
+    } else {
+        img(source)
+            .max_w(px(max_w))
+            .max_h(px(max_h))
+            .object_fit(ObjectFit::Contain)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_gif_card_with_star(
     gif_url: String,
     preview_url: Option<String>,
@@ -1980,70 +2814,72 @@ fn render_gif_card_with_star(
     is_favorite: bool,
     id_str: String,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let container_id: ElementId = SharedString::from(format!("{id_str}-box")).into();
     let star_id: ElementId = SharedString::from(format!("{id_str}-star")).into();
     let click_url = gif_url.clone();
     let star_gif_url = gif_url.clone();
+    let (gif_source, gif_dims) = image_source_with_dimensions_for_url(&gif_url);
     let cb_img = Rc::clone(&on_action);
     let cb_star = Rc::clone(&on_action);
 
     div()
-        .id(container_id)
-        .relative()
         .mt(px(2.0))
-        .max_w(px(320.0))
-        .max_h(px(240.0))
-        .rounded(px(8.0))
-        .overflow_hidden()
-        .bg(rgb(BG_DARKER))
-        .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            (cb_img)(
-                MessageAction::OpenLightbox(click_url.clone()),
-                window,
-                cx,
-            );
-        })
-        .child(
-            img(gif_url)
-                .max_w(px(320.0))
-                .max_h(px(240.0))
-                .object_fit(ObjectFit::Contain),
-        )
+        .flex()
+        .items_start()
         .child(
             div()
-                .id(star_id)
-                .absolute()
-                .top(px(6.0))
-                .right(px(6.0))
-                .size(px(26.0))
-                .rounded(px(6.0))
-                .bg(rgba(0x00000099))
-                .hover(|s| s.bg(rgba(0x000000cc)))
-                .flex()
-                .items_center()
-                .justify_center()
+                .id(container_id)
+                .relative()
+                .max_w_full()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(rgb(crate::theme::active_palette().bg_darker))
+                .border_1()
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    (cb_star)(
-                        MessageAction::ToggleFavoriteGif {
-                            gif_url: star_gif_url.clone(),
-                            preview_url: preview_url.clone(),
-                            title: title.clone(),
-                        },
+                    (cb_img)(
+                        MessageAction::OpenLightbox(click_url.clone()),
                         window,
                         cx,
                     );
                 })
-                .child(svg_icon(
-                    "icons/star.svg",
-                    14.0,
-                    rgb(if is_favorite { 0xfacc15 } else { TEXT_MUTED }),
-                )),
+                .child(fitted_img(gif_source, gif_dims, 360.0, 300.0, window, cx))
+                .child(
+                    div()
+                        .id(star_id)
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .size(px(26.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0x00000099))
+                        .hover(|s| s.bg(rgba(0x000000cc)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            (cb_star)(
+                                MessageAction::ToggleFavoriteGif {
+                                    gif_url: star_gif_url.clone(),
+                                    preview_url: preview_url.clone(),
+                                    title: title.clone(),
+                                },
+                                window,
+                                cx,
+                            );
+                        })
+                        .child(svg_icon(
+                            "icons/star.svg",
+                            14.0,
+                            rgb(if is_favorite { 0xfacc15 } else { crate::theme::active_palette().text_muted }),
+                        )),
+                ),
         )
         .into_any_element()
 }
@@ -2054,12 +2890,14 @@ fn render_embed_card(
     e_idx: usize,
     base_url: &str,
     on_action: &Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let accent_color = embed
         .color
         .as_deref()
         .and_then(parse_hex_color)
-        .unwrap_or(BRAND);
+        .unwrap_or(crate::theme::active_palette().brand);
 
     let mut card = div()
         .mt(px(4.0))
@@ -2069,9 +2907,9 @@ fn render_embed_card(
         .pr(px(14.0))
         .py(px(10.0))
         .rounded(px(8.0))
-        .bg(rgb(BG_DARKER))
+        .bg(rgb(crate::theme::active_palette().bg_darker))
         .border_1()
-        .border_color(rgba(BORDER_SUBTLE))
+        .border_color(rgba(crate::theme::active_palette().border_subtle))
         .border_l(px(4.0))
         .border_color(rgb(accent_color))
         .flex()
@@ -2100,7 +2938,7 @@ fn render_embed_card(
                     .id(aid)
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .hover(|s| s.underline())
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
@@ -2113,7 +2951,7 @@ fn render_embed_card(
                 div()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .child(author.name.clone()),
             );
         }
@@ -2145,7 +2983,7 @@ fn render_embed_card(
                 div()
                     .text_sm()
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .child(title.clone()),
             );
         }
@@ -2155,7 +2993,7 @@ fn render_embed_card(
         left_col = left_col.child(
             div()
                 .text_xs()
-                .text_color(rgb(TEXT_SECONDARY))
+                .text_color(rgb(crate::theme::active_palette().text_secondary))
                 .child(desc.clone()),
         );
     }
@@ -2188,13 +3026,13 @@ fn render_embed_card(
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .child(field.name.clone()),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .child(field.value.clone()),
                     )
                     .into_any_element();
@@ -2244,7 +3082,7 @@ fn render_embed_card(
                     .overflow_hidden()
                     .bg(rgba(0x00000044))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         (cb)(
@@ -2272,26 +3110,26 @@ fn render_embed_card(
             let img_id: ElementId =
                 SharedString::from(format!("emb-img-{msg_id}-{e_idx}")).into();
             card = card.child(
-                div()
-                    .id(img_id)
-                    .rounded(px(6.0))
-                    .overflow_hidden()
-                    .bg(rgba(0x00000033))
-                    .cursor_pointer()
-                    .on_click(move |_, window, cx| {
-                        (cb)(
-                            MessageAction::OpenLightbox(click_url.clone()),
-                            window,
-                            cx,
-                        );
-                    })
-                    .child(
-                        img(img_url)
-                            .max_w(px(400.0))
-                            .max_h(px(280.0))
-                            .rounded(px(6.0))
-                            .object_fit(ObjectFit::Contain),
-                    ),
+                div().flex().items_start().child(
+                    div()
+                        .id(img_id)
+                        .max_w_full()
+                        .rounded(px(6.0))
+                        .overflow_hidden()
+                        .bg(rgba(0x00000033))
+                        .cursor_pointer()
+                        .on_click(move |_, window, cx| {
+                            (cb)(
+                                MessageAction::OpenLightbox(click_url.clone()),
+                                window,
+                                cx,
+                            );
+                        })
+                        .child({
+                            let (src, dims) = image_source_with_dimensions_for_url(&img_url);
+                            fitted_img(src, dims, 400.0, 300.0, window, cx).rounded(px(6.0))
+                        }),
+                ),
             );
         }
     }
@@ -2301,12 +3139,12 @@ fn render_embed_card(
         let mut footer_row = div()
             .pt(px(4.0))
             .border_t_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .gap(px(6.0))
             .text_size(px(11.0))
-            .text_color(rgb(TEXT_MUTED));
+            .text_color(rgb(crate::theme::active_palette().text_muted));
         if let Some(ref footer) = embed.footer {
             if let Some(ref icon_url) = footer.icon_url {
                 if !icon_url.trim().is_empty() {
@@ -2334,6 +3172,7 @@ fn render_embed_card(
     card.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_link_preview_card(
     preview: &LinkPreview,
     msg_id: &str,
@@ -2341,6 +3180,8 @@ fn render_link_preview_card(
     base_url: &str,
     favorite_gif_urls: &HashSet<String>,
     on_action: &Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
+    window: &mut Window,
+    cx: &mut App,
 ) -> Option<AnyElement> {
     let kind = classify_gif_or_video_url(&preview.url);
     match kind {
@@ -2366,6 +3207,8 @@ fn render_link_preview_card(
                 is_fav,
                 format!("smart-gif-{msg_id}-{p_idx}"),
                 Rc::clone(on_action),
+                window,
+                cx,
             ))
         }
         Some(MediaUrlKind::YouTube) => {
@@ -2394,9 +3237,9 @@ fn render_link_preview_card(
                 .pr(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(rgb(BG_DARKER))
+                .bg(rgb(crate::theme::active_palette().bg_darker))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .border_l(px(4.0))
                 .border_color(rgb(0xff0000))
                 .flex()
@@ -2406,7 +3249,7 @@ fn render_link_preview_card(
                     div()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .child(
                             preview
                                 .site_name
@@ -2440,7 +3283,7 @@ fn render_link_preview_card(
                         .h(px(200.0))
                         .rounded(px(6.0))
                         .overflow_hidden()
-                        .bg(rgb(BG_DARKEST))
+                        .bg(rgb(crate::theme::active_palette().bg_darkest))
                         .cursor_pointer()
                         .on_click(move |_, window, cx| {
                             (cb_thumb)(MessageAction::OpenUrl(url_for_thumb.clone()), window, cx);
@@ -2487,7 +3330,7 @@ fn render_link_preview_card(
                 .theme_color
                 .as_deref()
                 .and_then(parse_hex_color)
-                .unwrap_or(BRAND);
+                .unwrap_or(crate::theme::active_palette().brand);
             let mut card = div()
                 .mt(px(4.0))
                 .max_w(px(420.0))
@@ -2495,9 +3338,9 @@ fn render_link_preview_card(
                 .pr(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
-                .bg(rgb(BG_DARKER))
+                .bg(rgb(crate::theme::active_palette().bg_darker))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .border_l(px(4.0))
                 .border_color(rgb(accent))
                 .flex()
@@ -2510,7 +3353,7 @@ fn render_link_preview_card(
                         div()
                             .text_size(px(11.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .child(site.clone()),
                     );
                 }
@@ -2539,7 +3382,7 @@ fn render_link_preview_card(
                     card = card.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .child(desc.clone()),
                     );
                 }
@@ -2552,25 +3395,27 @@ fn render_link_preview_card(
                     let iid: ElementId =
                         SharedString::from(format!("lp-img-{msg_id}-{p_idx}")).into();
                     card = card.child(
-                        div()
-                            .id(iid)
-                            .rounded(px(6.0))
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                (cb)(
-                                    MessageAction::OpenLightbox(click_url.clone()),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .child(
-                                img(img_url)
-                                    .max_w(px(380.0))
-                                    .max_h(px(200.0))
-                                    .rounded(px(6.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                        div().flex().items_start().child(
+                            div()
+                                .id(iid)
+                                .max_w_full()
+                                .rounded(px(6.0))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    (cb)(
+                                        MessageAction::OpenLightbox(click_url.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .child({
+                                    let (src, dims) =
+                                        image_source_with_dimensions_for_url(&img_url);
+                                    fitted_img(src, dims, 380.0, 220.0, window, cx)
+                                        .rounded(px(6.0))
+                                }),
+                        ),
                     );
                 }
             }
@@ -2654,7 +3499,7 @@ fn is_safe_http_url(raw: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://")
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     if bytes == 0 {
         return String::new();
     }
@@ -2732,5 +3577,17 @@ mod tests {
         assert!(is_self_mentioned(&parse_message_blocks("oi @alice"), &ctx));
         assert!(is_self_mentioned(&parse_message_blocks("atenção <@&r1>"), &ctx));
         assert!(!is_self_mentioned(&parse_message_blocks("oi @bob <#c1>"), &ctx));
+    }
+
+    #[test]
+    fn fit_image_size_preserves_aspect_ratio_within_limits_without_upscaling() {
+        // Small image stays at intrinsic size
+        assert_eq!(fit_image_size(120.0, 90.0, 360.0, 300.0), (120.0, 90.0));
+        // Square image larger than max_h scales by max_h
+        assert_eq!(fit_image_size(500.0, 500.0, 360.0, 300.0), (300.0, 300.0));
+        // Wide landscape scales by max_w
+        assert_eq!(fit_image_size(1920.0, 1080.0, 360.0, 300.0), (360.0, 203.0));
+        // Tall portrait scales by max_h
+        assert_eq!(fit_image_size(720.0, 1280.0, 360.0, 300.0), (169.0, 300.0));
     }
 }

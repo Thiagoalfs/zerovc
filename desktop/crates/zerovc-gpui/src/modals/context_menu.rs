@@ -5,13 +5,17 @@ use gpui::{
 use zerovc_core::types::User;
 
 use crate::bridge::AppBridge;
-use crate::theme::{svg_icon, BG_HOVER, DND_RED, TEXT_PRIMARY};
+use crate::theme::{svg_icon, DND_RED};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     CopyText(String),
     OpenUserProfile(User),
     OpenDmWithUser(String),
+    RemoveFriend(String),
+    BlockUser(String),
+    CloseDmRoom(String),
+    LeaveDmGroup(String),
     LeaveGuild(String),
     OpenChannelSettings(String),
     DeleteChannel { guild_id: String, channel_id: String },
@@ -33,6 +37,7 @@ pub enum ContextMenuAction {
     ReplyMessage(String),
     EditMessage(String),
     DeleteMessage { channel_id: String, message_id: String },
+    OpenVoiceVolumePopover { user_id: String, position: (i32, i32) },
 }
 
 #[derive(Clone, Debug)]
@@ -110,12 +115,12 @@ pub fn render_context_menu(
                 let text_color = if *destructive {
                     rgb(DND_RED)
                 } else {
-                    rgb(TEXT_PRIMARY)
+                    rgb(crate::theme::active_palette().text_primary)
                 };
                 let hover_bg = if *destructive {
                     rgba(0xda373c2e)
                 } else {
-                    rgb(BG_HOVER)
+                    rgb(crate::theme::active_palette().bg_hover)
                 };
                 let bridge_item = bridge.clone();
                 let action_clone = action.clone();

@@ -12,10 +12,9 @@ use zerovc_core::types::{ActivityType, CustomActivity, Friendship, Role, User, U
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::theme::{
-    avatar_accent, avatar_circle, handle_text_input_key_with_clipboard, pill_badge,
-    resolve_media_url, svg_icon, BG_ACTIVE, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER,
-    BORDER_SUBTLE, BRAND, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    avatar_accent, avatar_circle, avatar_uri_for_size, banner_uri_for_size,
+    handle_text_input_key_with_clipboard, image_source_with_dimensions_for_url, pill_badge,
+    resolve_media_url, svg_icon, ThemePalette, BRAND, DND_RED, SPEAKING_GREEN,
 };
 
 enum FriendRelation {
@@ -31,7 +30,6 @@ struct DisplayActivity {
     name: String,
     details: Option<String>,
     state: Option<String>,
-    emoji: Option<String>,
     icon_url: Option<String>,
     start_time: Option<i64>,
 }
@@ -89,91 +87,76 @@ impl UserProfileModal {
 
     fn create(
         bridge: Entity<AppBridge>,
-        user: User,
+        mut user: User,
         is_focus: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (core, rt, guild_id) = {
+        let (core, rt, guild_id, cached_entry) = {
             let b = bridge.read(cx);
-            (
-                Arc::clone(&b.core),
-                b.rt.clone(),
-                b.active_guild().map(|g| g.id.clone()),
-            )
+            if let Some(live) = Self::find_live_user(b, &user.id) {
+                user.status = live.status;
+                if live.custom_status.is_some() {
+                    user.custom_status = live.custom_status;
+                }
+                if live.custom_activity.is_some() {
+                    user.custom_activity = live.custom_activity;
+                }
+                if live.show_activity_status.is_some() {
+                    user.show_activity_status = live.show_activity_status;
+                }
+                if live.display_name.is_some() {
+                    user.display_name = live.display_name;
+                }
+                if live.avatar_url.is_some() {
+                    user.avatar_url = live.avatar_url;
+                }
+            }
+            let gid = b.active_guild().map(|g| g.id.clone());
+            let cached = b
+                .user_profile_cache
+                .get(&(user.id.clone(), gid.clone()))
+                .cloned();
+            (Arc::clone(&b.core), b.rt.clone(), gid, cached)
         };
 
-        let uid = user.id.clone();
-        let task = rt.spawn(async move {
-            core.api()
-                .get_user_profile(&uid, guild_id.as_deref())
-                .await
-                .map_err(|e| e.to_string())
-        });
+        let should_fetch = match &cached_entry {
+            Some((_, fetched_at)) => fetched_at.elapsed() >= Duration::from_secs(60),
+            None => true,
+        };
 
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(profile)) = task.await {
-                let _ = this.update(cx, |modal, cx| {
-                    // Merge enriched fields while keeping any fresher presence fields
-                    if profile.user.banner_url.is_some() {
-                        modal.user.banner_url = profile.user.banner_url;
-                    }
-                    if profile.user.bio.is_some() {
-                        modal.user.bio = profile.user.bio;
-                    }
-                    if profile.user.created_at.is_some() {
-                        modal.user.created_at = profile.user.created_at;
-                    }
-                    if profile.user.roles.as_ref().is_some_and(|r| !r.is_empty()) {
-                        modal.user.roles = profile.user.roles;
-                    }
-                    if profile.joined_at.is_some() {
-                        modal.joined_at = profile.joined_at;
-                    }
-                    modal.mutual_guilds = profile
-                        .mutual_guilds
-                        .iter()
-                        .filter_map(|v| {
-                            let id = v.get("id")?.as_str()?.to_string();
-                            let name = v.get("name")?.as_str()?.to_string();
-                            let icon_url = v
-                                .get("icon_url")
-                                .and_then(|i| i.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            Some(MutualGuildItem { id, name, icon_url })
-                        })
-                        .collect();
-                    modal.mutual_friends = profile
-                        .mutual_friends
-                        .iter()
-                        .filter_map(|v| {
-                            let id = v.get("id")?.as_str()?.to_string();
-                            let username = v.get("username")?.as_str()?.to_string();
-                            let display_name = v
-                                .get("display_name")
-                                .and_then(|d| d.as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .map(str::to_string);
-                            let avatar_url = v
-                                .get("avatar_url")
-                                .and_then(|a| a.as_str())
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            Some(MutualFriendItem {
-                                id,
-                                username,
-                                display_name,
-                                avatar_url,
-                            })
-                        })
-                        .collect();
-                    modal.mutual_guilds_count = profile.mutual_guilds.len();
-                    modal.mutual_friends_count = profile.mutual_friends.len();
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        if should_fetch {
+            let uid = user.id.clone();
+            let gid_for_req = guild_id.clone();
+            let cache_key = (user.id.clone(), guild_id);
+            let task = rt.spawn(async move {
+                core.api()
+                    .get_user_profile(&uid, gid_for_req.as_deref())
+                    .await
+                    .map_err(|e| e.to_string())
+            });
+
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(profile)) = task.await {
+                    let _ = this.update(cx, |modal, cx| {
+                        modal.bridge.update(cx, |b, _| {
+                            b.user_profile_cache
+                                .insert(cache_key, (profile.clone(), std::time::Instant::now()));
+                        });
+                        modal.apply_profile_response(profile);
+                        if let Some(act) = modal.user.custom_activity.as_ref() {
+                            if act.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                                let game_name = act.name.clone();
+                                modal.bridge.update(cx, |b, cx| {
+                                    b.ensure_game_icon_resolved(&game_name, cx);
+                                });
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
 
         let sub = cx.observe(&bridge, |this, b, cx| {
             let snap_user = Self::find_live_user(&b.read(cx), &this.user.id);
@@ -191,7 +174,7 @@ impl UserProfileModal {
             cx.notify();
         });
 
-        Self {
+        let mut modal = Self {
             bridge,
             user,
             is_focus,
@@ -210,7 +193,114 @@ impl UserProfileModal {
             dm_input_focus: cx.focus_handle(),
             _copy_reset_task: None,
             _sub: sub,
+        };
+        if let Some((cached, _)) = cached_entry {
+            modal.apply_profile_response(cached);
         }
+        // Trigger on-demand /games/icon lookup if the opened profile has an activity without icon_url
+        let missing_icon_game: Option<String> = {
+            let b = modal.bridge.read(cx);
+            let is_me = b
+                .snapshot
+                .current_user
+                .as_ref()
+                .is_some_and(|me| me.id == modal.user.id);
+            modal
+                .user
+                .custom_activity
+                .as_ref()
+                .filter(|a| a.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty())
+                .map(|a| a.name.clone())
+                .or_else(|| {
+                    if is_me {
+                        b.detected_activity
+                            .as_ref()
+                            .filter(|d| {
+                                d.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty()
+                            })
+                            .map(|d| d.name.clone())
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(game_name) = missing_icon_game {
+            modal.bridge.update(cx, |b, cx| {
+                b.ensure_game_icon_resolved(&game_name, cx);
+            });
+        }
+        modal
+    }
+
+    fn apply_profile_response(&mut self, profile: zerovc_core::api::UserProfileResponse) {
+        // Merge enriched fields while keeping any fresher presence fields
+        if profile.user.banner_url.is_some() {
+            self.user.banner_url = profile.user.banner_url;
+        }
+        if profile.user.bio.is_some() {
+            self.user.bio = profile.user.bio;
+        }
+        if profile.user.created_at.is_some() {
+            self.user.created_at = profile.user.created_at;
+        }
+        if profile.user.roles.as_ref().is_some_and(|r| !r.is_empty()) {
+            self.user.roles = profile.user.roles;
+        }
+        if self.user.status == UserStatus::Offline && profile.user.status != UserStatus::Offline {
+            self.user.status = profile.user.status;
+        }
+        if self.user.custom_status.is_none() && profile.user.custom_status.is_some() {
+            self.user.custom_status = profile.user.custom_status;
+        }
+        if self.user.custom_activity.is_none() && profile.user.custom_activity.is_some() {
+            self.user.custom_activity = profile.user.custom_activity;
+        }
+        if profile.user.show_activity_status.is_some() {
+            self.user.show_activity_status = profile.user.show_activity_status;
+        }
+        if profile.joined_at.is_some() {
+            self.joined_at = profile.joined_at;
+        }
+        self.mutual_guilds = profile
+            .mutual_guilds
+            .iter()
+            .filter_map(|v| {
+                let id = v.get("id")?.as_str()?.to_string();
+                let name = v.get("name")?.as_str()?.to_string();
+                let icon_url = v
+                    .get("icon_url")
+                    .and_then(|i| i.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(MutualGuildItem { id, name, icon_url })
+            })
+            .collect();
+        self.mutual_friends = profile
+            .mutual_friends
+            .iter()
+            .filter_map(|v| {
+                let id = v.get("id")?.as_str()?.to_string();
+                let username = v.get("username")?.as_str()?.to_string();
+                let display_name = v
+                    .get("display_name")
+                    .and_then(|d| d.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let avatar_url = v
+                    .get("avatar_url")
+                    .and_then(|a| a.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(MutualFriendItem {
+                    id,
+                    username,
+                    display_name,
+                    avatar_url,
+                })
+            })
+            .collect();
+        self.mutual_guilds_count = profile.mutual_guilds.len();
+        self.mutual_friends_count = profile.mutual_friends.len();
     }
 
     fn find_live_user(b: &AppBridge, user_id: &str) -> Option<User> {
@@ -219,17 +309,51 @@ impl UserProfileModal {
                 return Some(me.clone());
             }
         }
+        let mut fallback: Option<User> = None;
+        let mut consider = |u: &User| -> Option<User> {
+            if u.id != user_id {
+                return None;
+            }
+            if u.custom_activity.is_some() {
+                return Some(u.clone());
+            }
+            if fallback.is_none() || fallback.as_ref().is_some_and(|f| f.status == UserStatus::Offline && u.status != UserStatus::Offline) {
+                fallback = Some(u.clone());
+            }
+            None
+        };
         for g in &b.snapshot.guilds {
-            if let Some(m) = g.members.iter().find(|m| m.id == user_id) {
-                return Some(m.clone());
+            for m in &g.members {
+                if let Some(found) = consider(m) {
+                    return Some(found);
+                }
             }
         }
         for dm in &b.snapshot.dm_rooms {
-            if dm.recipient.id == user_id {
-                return Some(dm.recipient.clone());
+            if let Some(found) = consider(&dm.recipient) {
+                return Some(found);
             }
         }
-        None
+        for grp in &b.snapshot.dm_groups {
+            for m in &grp.members {
+                if let Some(found) = consider(m) {
+                    return Some(found);
+                }
+            }
+        }
+        for f in &b.snapshot.friends {
+            if let Some(u) = &f.friend {
+                if let Some(found) = consider(u) {
+                    return Some(found);
+                }
+            }
+            if let Some(u) = &f.user {
+                if let Some(found) = consider(u) {
+                    return Some(found);
+                }
+            }
+        }
+        fallback
     }
 
     fn matches_friendship(f: &Friendship, target_id: &str) -> bool {
@@ -364,14 +488,37 @@ impl UserProfileModal {
     }
 
     fn resolve_activity(&self, is_me: bool, cx: &Context<Self>) -> Option<DisplayActivity> {
-        if self.user.status == UserStatus::Offline {
+        let b = self.bridge.read(cx);
+        let live = Self::find_live_user(b, &self.user.id);
+        let status = live.as_ref().map(|u| u.status).unwrap_or(self.user.status);
+        if status == UserStatus::Offline {
             return None;
         }
-        if let Some(act) = &self.user.custom_activity {
-            return Some(Self::from_custom_activity(act));
+        if let Some(act) = live
+            .as_ref()
+            .and_then(|u| u.custom_activity.as_ref())
+            .or(self.user.custom_activity.as_ref())
+        {
+            let mut disp = Self::from_custom_activity(act);
+            if disp.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                let key = disp.name.trim().to_ascii_lowercase();
+                if let Some(Some(cached_icon)) = b.game_icon_cache.get(&key) {
+                    disp.icon_url = Some(cached_icon.clone());
+                } else if is_me {
+                    if let Some(det) = &b.detected_activity {
+                        if det.name.trim().eq_ignore_ascii_case(&disp.name) {
+                            disp.icon_url = det.icon_url.clone();
+                        }
+                    }
+                }
+            }
+            return Some(disp);
         }
-        if is_me && self.user.show_activity_status != Some(false) {
-            let b = self.bridge.read(cx);
+        let show_activity = live
+            .as_ref()
+            .and_then(|u| u.show_activity_status)
+            .or(self.user.show_activity_status);
+        if is_me && show_activity != Some(false) {
             if let Some(det) = &b.detected_activity {
                 let header = match det.activity_type.as_str() {
                     "listening" => "OUVINDO",
@@ -379,13 +526,19 @@ impl UserProfileModal {
                     "streaming" => "TRANSMITINDO",
                     _ => "JOGANDO",
                 };
+                let mut icon_url = det.icon_url.clone();
+                if icon_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    let key = det.name.trim().to_ascii_lowercase();
+                    if let Some(Some(cached)) = b.game_icon_cache.get(&key) {
+                        icon_url = Some(cached.clone());
+                    }
+                }
                 return Some(DisplayActivity {
                     header,
                     name: det.name.clone(),
                     details: det.details.clone(),
                     state: None,
-                    emoji: None,
-                    icon_url: det.icon_url.clone(),
+                    icon_url,
                     start_time: Some(det.start_time as i64),
                 });
             }
@@ -407,7 +560,6 @@ impl UserProfileModal {
             name: act.name.clone(),
             details: act.details.clone(),
             state: act.state.clone(),
-            emoji: act.emoji.clone(),
             icon_url: act.icon_url.clone(),
             start_time: act.start_time,
         }
@@ -460,7 +612,11 @@ impl UserProfileModal {
         }
     }
 
-    fn render_activity_card(act: DisplayActivity, base_url: &str) -> Div {
+    fn render_activity_card(
+        act: DisplayActivity,
+        base_url: &str,
+        palette: ThemePalette,
+    ) -> Div {
         let elapsed = Self::format_elapsed(act.start_time);
 
         let icon_el: Div = if let Some(url) = act
@@ -471,8 +627,9 @@ impl UserProfileModal {
         {
             // Activity icon WITHOUT border/padding box
             let resolved = resolve_media_url(base_url, url);
+            let (icon_src, _) = image_source_with_dimensions_for_url(&resolved);
             div().w(px(44.0)).h(px(44.0)).flex_shrink_0().child(
-                img(resolved)
+                img(icon_src)
                     .size_full()
                     .rounded_xl()
                     .object_fit(ObjectFit::Cover),
@@ -482,13 +639,12 @@ impl UserProfileModal {
                 .w(px(44.0))
                 .h(px(44.0))
                 .rounded_xl()
-                .bg(rgb(BG_ELEVATED))
+                .bg(rgb(palette.bg_elevated))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_base()
-                .child(act.emoji.clone().unwrap_or_else(|| "🎮".to_string()))
+                .child(svg_icon("icons/gamepad-2.svg", 22.0, rgb(palette.text_muted)))
         };
 
         let mut info = div()
@@ -499,7 +655,7 @@ impl UserProfileModal {
             .gap(px(2.0))
             .child(
                 div()
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(palette.text_primary))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .truncate()
@@ -510,7 +666,7 @@ impl UserProfileModal {
             // Gray elapsed game time
             info = info.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_xs()
                     .truncate()
                     .child(el),
@@ -520,7 +676,7 @@ impl UserProfileModal {
         if let Some(details) = act.details.filter(|d| !d.trim().is_empty()) {
             info = info.child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(palette.text_secondary))
                     .text_xs()
                     .truncate()
                     .child(details),
@@ -528,7 +684,7 @@ impl UserProfileModal {
         } else if let Some(state) = act.state.filter(|s| !s.trim().is_empty()) {
             info = info.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_xs()
                     .truncate()
                     .child(state),
@@ -538,15 +694,15 @@ impl UserProfileModal {
         div()
             .p(px(12.0))
             .rounded(px(10.0))
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(palette.bg_darkest))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .child(act.header),
@@ -564,7 +720,7 @@ impl UserProfileModal {
 
 impl Render for UserProfileModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (base_url, is_me, is_speaking) = {
+        let (base_url, is_me, is_speaking, palette) = {
             let b = self.bridge.read(cx);
             let me = b
                 .snapshot
@@ -572,7 +728,7 @@ impl Render for UserProfileModal {
                 .as_ref()
                 .is_some_and(|u| u.id == self.user.id);
             let speaking = b.is_user_speaking(&self.user.id);
-            (b.base_url.clone(), me, speaking)
+            (b.base_url.clone(), me, speaking, b.palette())
         };
 
         let display_name = self
@@ -600,6 +756,7 @@ impl Render for UserProfileModal {
         };
 
         // Banner
+        let banner_w = if self.is_focus { 560.0 } else { 340.0 };
         let banner_h = if self.is_focus { 140.0 } else { 110.0 };
         let banner_raw = self
             .user
@@ -613,18 +770,21 @@ impl Render for UserProfileModal {
             .relative()
             .w_full()
             .h(px(banner_h))
+            .rounded_t(px(15.0))
             .bg(rgb(accent))
             .overflow_hidden()
             .flex_shrink_0();
 
         if let Some(ref banner_url) = banner_raw {
             let resolved = resolve_media_url(&base_url, banner_url);
+            let sized_banner = banner_uri_for_size(&resolved, banner_w, banner_h);
             banner = banner.child(
-                img(resolved)
+                img(sized_banner)
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .object_fit(ObjectFit::Cover),
+                    .rounded_t(px(15.0))
+                    .object_fit(ObjectFit::Fill),
             );
             if self.is_focus {
                 let lightbox_url = banner_url.clone();
@@ -650,7 +810,7 @@ impl Render for UserProfileModal {
                     .h(px(32.0))
                     .rounded_full()
                     .bg(rgba(0x111214b3))
-                    .hover(|s| s.bg(rgb(BG_DARKEST)))
+                    .hover(|s| s.bg(rgb(palette.bg_darkest)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -660,33 +820,41 @@ impl Render for UserProfileModal {
                         cx.stop_propagation();
                         this.bridge.update(cx, |b, cx| b.close_modal(cx));
                     }))
-                    .child(svg_icon("icons/x.svg", 16.0, rgb(TEXT_PRIMARY))),
+                    .child(svg_icon("icons/x.svg", 16.0, rgb(0xffffff))),
             );
         } else {
-            banner = banner.child(
-                div()
-                    .id("profile-modal-expand")
-                    .absolute()
-                    .top(px(10.0))
-                    .right(px(10.0))
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded_full()
-                    .bg(rgba(0x111214b3))
-                    .hover(|s| s.bg(rgb(BG_DARKEST)))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        let u = this.user.clone();
-                        this.bridge
-                            .update(cx, |b, cx| b.open_user_profile_focus(u, cx));
-                    }))
-                    .child(svg_icon("icons/external-link.svg", 14.0, rgb(TEXT_PRIMARY))),
-            );
+            banner = banner
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.95))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let u = this.user.clone();
+                    this.bridge
+                        .update(cx, |b, cx| b.open_user_profile_focus(u, cx));
+                }))
+                .child(
+                    div()
+                        .id("profile-modal-expand")
+                        .absolute()
+                        .top(px(10.0))
+                        .right(px(10.0))
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded_full()
+                        .bg(rgba(0x111214b3))
+                        .hover(|s| s.bg(rgb(palette.bg_darkest)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            let u = this.user.clone();
+                            this.bridge
+                                .update(cx, |b, cx| b.open_user_profile_focus(u, cx));
+                        }))
+                        .child(svg_icon("icons/external-link.svg", 14.0, rgb(0xffffff))),
+                );
         }
 
         let active_guild_meta = {
@@ -704,7 +872,7 @@ impl Render for UserProfileModal {
             .id("profile-avatar-trigger")
             .p(px(5.0))
             .rounded_full()
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(palette.bg_darker))
             .child(avatar_circle(
                 &display_name,
                 self.user.avatar_url.as_deref(),
@@ -756,9 +924,9 @@ impl Render for UserProfileModal {
                         .px(px(14.0))
                         .h(px(34.0))
                         .rounded_full()
-                        .bg(rgb(TEXT_PRIMARY))
+                        .bg(rgb(palette.text_primary))
                         .hover(|s| s.opacity(0.9))
-                        .text_color(rgb(BG_DARKEST))
+                        .text_color(rgb(palette.bg_darkest))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
@@ -772,6 +940,7 @@ impl Render for UserProfileModal {
                         .child("Editar Perfil"),
                 );
             } else {
+                let mut add_dm_btn = true;
                 match &relation {
                     FriendRelation::None => {
                         let uname = self.user.username.clone();
@@ -781,9 +950,9 @@ impl Render for UserProfileModal {
                                 .px(px(14.0))
                                 .h(px(34.0))
                                 .rounded_full()
-                                .bg(rgb(TEXT_PRIMARY))
+                                .bg(rgb(palette.text_primary))
                                 .hover(|s| s.opacity(0.9))
-                                .text_color(rgb(BG_DARKEST))
+                                .text_color(rgb(palette.bg_darkest))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -799,28 +968,54 @@ impl Render for UserProfileModal {
                         );
                     }
                     FriendRelation::Friend { friendship_id } => {
+                        add_dm_btn = false;
+                        let uid_dm = self.user.id.clone();
                         let fid = friendship_id.clone();
-                        top_actions = top_actions.child(
-                            div()
-                                .id("profile-focus-remove-friend")
-                                .px(px(14.0))
-                                .h(px(34.0))
-                                .rounded_full()
-                                .bg(rgb(BG_ELEVATED))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let id = fid.clone();
-                                    this.bridge.update(cx, |b, cx| b.remove_friend(id, cx));
-                                }))
-                                .child("Remover amigo"),
-                        );
+                        top_actions = top_actions
+                            .child(
+                                div()
+                                    .id("profile-focus-send-message")
+                                    .px(px(14.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .bg(rgb(palette.brand))
+                                    .hover(|s| s.bg(rgb(palette.brand_hover)))
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = uid_dm.clone();
+                                        this.bridge.update(cx, |b, cx| b.open_dm_with_user(id, cx));
+                                    }))
+                                    .child("Enviar mensagem"),
+                            )
+                            .child(
+                                div()
+                                    .id("profile-focus-remove-friend")
+                                    .px(px(12.0))
+                                    .h(px(34.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff0a))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = fid.clone();
+                                        this.bridge.update(cx, |b, cx| b.remove_friend(id, cx));
+                                    }))
+                                    .child("Remover amigo"),
+                            );
                     }
                     FriendRelation::IncomingRequest { friendship_id } => {
                         let fid = friendship_id.clone();
@@ -832,7 +1027,7 @@ impl Render for UserProfileModal {
                                 .rounded_full()
                                 .bg(rgb(SPEAKING_GREEN))
                                 .hover(|s| s.opacity(0.9))
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(0xffffff))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -853,8 +1048,8 @@ impl Render for UserProfileModal {
                                 .px(px(14.0))
                                 .h(px(34.0))
                                 .rounded_full()
-                                .bg(rgb(BG_ACTIVE))
-                                .text_color(rgb(TEXT_MUTED))
+                                .bg(rgb(palette.bg_active))
+                                .text_color(rgb(palette.text_muted))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -864,35 +1059,37 @@ impl Render for UserProfileModal {
                         );
                     }
                 }
-                let uid_dm = self.user.id.clone();
-                top_actions = top_actions.child(
-                    div()
-                        .id("profile-focus-dm")
-                        .px(px(10.0))
-                        .h(px(34.0))
-                        .rounded(px(8.0))
-                        .bg(rgba(0xffffff0d))
-                        .border_1()
-                        .border_color(rgba(0xffffff1a))
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let id = uid_dm.clone();
-                            this.bridge.update(cx, |b, cx| b.open_dm_with_user(id, cx));
-                        }))
-                        .child("DM"),
-                );
+                if add_dm_btn {
+                    let uid_dm = self.user.id.clone();
+                    top_actions = top_actions.child(
+                        div()
+                            .id("profile-focus-dm")
+                            .px(px(10.0))
+                            .h(px(34.0))
+                            .rounded(px(8.0))
+                            .bg(rgba(0xffffff0d))
+                            .border_1()
+                            .border_color(rgba(0xffffff1a))
+                            .hover(|s| s.bg(rgb(palette.bg_hover)))
+                            .text_color(rgb(palette.text_primary))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id = uid_dm.clone();
+                                this.bridge.update(cx, |b, cx| b.open_dm_with_user(id, cx));
+                            }))
+                            .child("DM"),
+                    );
+                }
             }
             avatar_row = avatar_row.child(top_actions);
         } else if self.user.is_bot == Some(true) {
             avatar_row = avatar_row
-                .child(div().pb(px(4.0)).child(pill_badge("BOT", BRAND, TEXT_PRIMARY)));
+                .child(div().pb(px(4.0)).child(pill_badge("BOT", palette.brand, 0xffffff)));
         }
 
         let name_block = if self.is_focus {
@@ -904,7 +1101,7 @@ impl Render for UserProfileModal {
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(palette.text_primary))
                         .text_xl()
                         .font_weight(FontWeight::BOLD)
                         .child(display_name),
@@ -928,7 +1125,7 @@ impl Render for UserProfileModal {
                                 .text_color(if copied {
                                     rgb(SPEAKING_GREEN)
                                 } else {
-                                    rgb(TEXT_MUTED)
+                                    rgb(palette.text_muted)
                                 })
                                 .text_sm()
                                 .child(if copied {
@@ -947,7 +1144,7 @@ impl Render for UserProfileModal {
                             if copied {
                                 rgb(SPEAKING_GREEN)
                             } else {
-                                rgb(TEXT_MUTED)
+                                rgb(palette.text_muted)
                             },
                         )),
                 )
@@ -958,14 +1155,14 @@ impl Render for UserProfileModal {
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(palette.text_primary))
                         .text_lg()
                         .font_weight(FontWeight::BOLD)
                         .child(display_name),
                 )
                 .child(
                     div()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette.text_muted))
                         .text_xs()
                         .child(format!("@{}", self.user.username)),
                 )
@@ -987,14 +1184,14 @@ impl Render for UserProfileModal {
         if let Some(cs) = visible_custom_status {
             scroll_body = scroll_body.child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(palette.text_secondary))
                     .text_xs()
                     .child(cs),
             );
         }
 
         if let Some(act) = activity {
-            scroll_body = scroll_body.child(Self::render_activity_card(act, &base_url));
+            scroll_body = scroll_body.child(Self::render_activity_card(act, &base_url, palette));
         }
 
         // Bio (only shown when non-empty)
@@ -1012,14 +1209,14 @@ impl Render for UserProfileModal {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .child("SOBRE MIM"),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .child(bio_text.to_string()),
                     ),
@@ -1056,7 +1253,7 @@ impl Render for UserProfileModal {
                         )
                         .child(
                             div()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(palette.text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(r.name),
@@ -1071,7 +1268,7 @@ impl Render for UserProfileModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .child(format!("CARGOS ({role_count})")),
@@ -1099,14 +1296,19 @@ impl Render for UserProfileModal {
                 let mut mutual_guild_icons = div().flex().items_center().gap(px(4.0));
                 for g in self.mutual_guilds.iter().take(5) {
                     if let Some(icon_url) = &g.icon_url {
-                        let resolved = resolve_media_url(&base_url, icon_url);
+                        let resolved = avatar_uri_for_size(&resolve_media_url(&base_url, icon_url), 22.0);
                         mutual_guild_icons = mutual_guild_icons.child(
                             div()
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded_full()
                                 .overflow_hidden()
-                                .child(img(resolved).size_full().object_fit(ObjectFit::Cover)),
+                                .child(
+                                    img(resolved)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Fill),
+                                ),
                         );
                     } else {
                         mutual_guild_icons = mutual_guild_icons.child(avatar_circle(
@@ -1121,7 +1323,7 @@ impl Render for UserProfileModal {
                 if self.mutual_guilds.is_empty() {
                     mutual_guild_icons = mutual_guild_icons.child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .text_xs()
                             .child(self.mutual_guilds_count.to_string()),
                     );
@@ -1131,14 +1333,19 @@ impl Render for UserProfileModal {
                 for f in self.mutual_friends.iter().take(5) {
                     let f_label = f.display_name.as_deref().unwrap_or(&f.username);
                     if let Some(av_url) = &f.avatar_url {
-                        let resolved = resolve_media_url(&base_url, av_url);
+                        let resolved = avatar_uri_for_size(&resolve_media_url(&base_url, av_url), 22.0);
                         mutual_friend_icons = mutual_friend_icons.child(
                             div()
                                 .w(px(22.0))
                                 .h(px(22.0))
                                 .rounded_full()
                                 .overflow_hidden()
-                                .child(img(resolved).size_full().object_fit(ObjectFit::Cover)),
+                                .child(
+                                    img(resolved)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Fill),
+                                ),
                         );
                     } else {
                         mutual_friend_icons = mutual_friend_icons.child(avatar_circle(
@@ -1153,7 +1360,7 @@ impl Render for UserProfileModal {
                 if self.mutual_friends.is_empty() {
                     mutual_friend_icons = mutual_friend_icons.child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .text_xs()
                             .child(self.mutual_friends_count.to_string()),
                     );
@@ -1176,7 +1383,7 @@ impl Render for UserProfileModal {
                         }))
                         .child(
                             div()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(palette.text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child("Servidores em comum"),
@@ -1188,7 +1395,7 @@ impl Render for UserProfileModal {
                                 "icons/chevron-right.svg"
                             },
                             14.0,
-                            rgb(TEXT_MUTED),
+                            rgb(palette.text_muted),
                         ))
                         .child(mutual_guild_icons),
                 );
@@ -1206,7 +1413,7 @@ impl Render for UserProfileModal {
                         list = list.child(
                             div()
                                 .py(px(4.0))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette.text_muted))
                                 .text_xs()
                                 .child("Nenhum servidor em comum"),
                         );
@@ -1248,7 +1455,7 @@ impl Render for UserProfileModal {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(palette.text_primary))
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
                                             .truncate()
@@ -1277,7 +1484,7 @@ impl Render for UserProfileModal {
                         }))
                         .child(
                             div()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(palette.text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .child("Amigos em comum"),
@@ -1289,7 +1496,7 @@ impl Render for UserProfileModal {
                                 "icons/chevron-right.svg"
                             },
                             14.0,
-                            rgb(TEXT_MUTED),
+                            rgb(palette.text_muted),
                         ))
                         .child(mutual_friend_icons),
                 );
@@ -1307,7 +1514,7 @@ impl Render for UserProfileModal {
                         list = list.child(
                             div()
                                 .py(px(4.0))
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette.text_muted))
                                 .text_xs()
                                 .child("Nenhum amigo em comum"),
                         );
@@ -1359,7 +1566,7 @@ impl Render for UserProfileModal {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .text_color(rgb(palette.text_primary))
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .truncate()
@@ -1367,7 +1574,7 @@ impl Render for UserProfileModal {
                                             )
                                             .child(
                                                 div()
-                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .text_color(rgb(palette.text_muted))
                                                     .text_size(px(11.0))
                                                     .truncate()
                                                     .child(format!("@{}", f.username)),
@@ -1380,7 +1587,7 @@ impl Render for UserProfileModal {
                 }
 
                 scroll_body = scroll_body
-                    .child(div().w_full().h(px(1.0)).bg(rgba(BORDER_SUBTLE)))
+                    .child(div().w_full().h(px(1.0)).bg(rgba(palette.border_subtle)))
                     .child(guilds_section)
                     .child(friends_section);
             }
@@ -1395,14 +1602,14 @@ impl Render for UserProfileModal {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette.text_muted))
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::BOLD)
                                     .child("NO ZEROVC"),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(c),
@@ -1414,14 +1621,19 @@ impl Render for UserProfileModal {
                         .unwrap_or_else(|| ("SERVIDOR".to_string(), None));
                     let mut guild_col = div().flex().items_center().gap(px(8.0));
                     if let Some(icon_url) = g_icon.as_deref().filter(|s| !s.is_empty()) {
-                        let resolved = resolve_media_url(&base_url, icon_url);
+                        let resolved = avatar_uri_for_size(&resolve_media_url(&base_url, icon_url), 24.0);
                         guild_col = guild_col.child(
                             div()
                                 .w(px(24.0))
                                 .h(px(24.0))
                                 .rounded(px(6.0))
                                 .overflow_hidden()
-                                .child(img(resolved).size_full().object_fit(ObjectFit::Cover)),
+                                .child(
+                                    img(resolved)
+                                        .size_full()
+                                        .rounded(px(6.0))
+                                        .object_fit(ObjectFit::Fill),
+                                ),
                         );
                     }
                     guild_col = guild_col.child(
@@ -1431,14 +1643,14 @@ impl Render for UserProfileModal {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette.text_muted))
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::BOLD)
                                     .child(g_name.to_uppercase()),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(j),
@@ -1455,7 +1667,7 @@ impl Render for UserProfileModal {
                         .gap(px(6.0))
                         .child(
                             div()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(palette.text_muted))
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .child("MEMBRO DESDE"),
@@ -1468,7 +1680,7 @@ impl Render for UserProfileModal {
                 scroll_body = scroll_body.child(
                     div()
                         .pt(px(4.0))
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette.text_muted))
                         .text_xs()
                         .child(format!("Membro desde {c}")),
                 );
@@ -1477,7 +1689,7 @@ impl Render for UserProfileModal {
             if !is_me && (self.mutual_guilds_count > 0 || self.mutual_friends_count > 0) {
                 scroll_body = scroll_body.child(
                     div()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette.text_muted))
                         .text_xs()
                         .child(format!(
                             "{} servidor(es) em comum • {} amigo(s) em comum",
@@ -1508,9 +1720,9 @@ impl Render for UserProfileModal {
             .w(px(card_w))
             .max_h(px(card_max_h))
             .rounded(px(16.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(palette.bg_darker))
             .border_1()
-            .border_color(rgba(0xffffff1a))
+            .border_color(rgba(palette.border_subtle))
             .shadow_lg()
             .overflow_hidden()
             .flex()
@@ -1525,7 +1737,7 @@ impl Render for UserProfileModal {
             .child(avatar_row)
             .child(scroll_body);
 
-        if !self.is_focus && !is_me {
+        if !self.is_focus && !is_me && self.user.is_bot != Some(true) {
             let dm_focused = self.dm_input_focus.is_focused(window);
             let is_empty = self.quick_dm_input.is_empty();
             let placeholder = format!("Enviar mensagem para @{}...", self.user.username);
@@ -1544,7 +1756,7 @@ impl Render for UserProfileModal {
                     .pt(px(8.0))
                     .pb(px(14.0))
                     .border_t_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(palette.border_subtle))
                     .flex_shrink_0()
                     .child(
                         div()
@@ -1553,12 +1765,12 @@ impl Render for UserProfileModal {
                             .h(px(36.0))
                             .px(px(10.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
                             .border_color(if dm_focused {
-                                rgb(BRAND)
+                                rgb(palette.brand)
                             } else {
-                                rgba(0xffffff1a)
+                                rgba(palette.border_subtle)
                             })
                             .flex()
                             .items_center()
@@ -1599,9 +1811,9 @@ impl Render for UserProfileModal {
                                     .min_w_0()
                                     .text_xs()
                                     .text_color(if is_empty || self.is_sending_dm {
-                                        rgb(TEXT_MUTED)
+                                        rgb(palette.text_muted)
                                     } else {
-                                        rgb(TEXT_PRIMARY)
+                                        rgb(palette.text_primary)
                                     })
                                     .truncate()
                                     .child(input_text),
@@ -1617,7 +1829,7 @@ impl Render for UserProfileModal {
                                     .justify_center()
                                     .when(has_text, |d| {
                                         d.cursor_pointer()
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .hover(|s| s.bg(rgb(palette.bg_hover)))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.send_quick_dm(cx);
                                             }))
@@ -1626,9 +1838,9 @@ impl Render for UserProfileModal {
                                         "icons/send.svg",
                                         13.0,
                                         if has_text {
-                                            rgb(BRAND)
+                                            rgb(palette.brand)
                                         } else {
-                                            rgb(TEXT_MUTED)
+                                            rgb(palette.text_muted)
                                         },
                                     )),
                             ),

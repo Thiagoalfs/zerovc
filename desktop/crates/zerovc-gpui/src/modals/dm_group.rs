@@ -9,13 +9,9 @@ use gpui::{
 use zerovc_core::types::{Friendship, FriendshipStatus, User};
 
 use crate::bridge::{ActiveView, AppBridge};
-use crate::theme::{
-    avatar_circle, handle_text_input_key_with_clipboard, svg_icon, BG_DARK, BG_DARKER, BG_DARKEST,
-    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
-};
+use crate::theme::{avatar_circle, handle_text_input_key_with_clipboard, svg_icon, DND_RED};
 
-const MAX_GROUP_MEMBERS: usize = 15;
+const MAX_GROUP_MEMBERS: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
@@ -120,6 +116,7 @@ impl CreateDMGroupModal {
                 .create_dm_group(group_name.as_deref(), &member_ids)
                 .await
                 .map_err(|e| e.to_string())?;
+            let _ = core.api().e2ee_enable_dm_group(&group.id).await;
             let _ = core.hydrate().await;
             Ok::<String, String>(group.id)
         });
@@ -195,7 +192,7 @@ impl Render for CreateDMGroupModal {
             .px(px(20.0))
             .py(px(16.0))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -204,10 +201,10 @@ impl Render for CreateDMGroupModal {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(svg_icon("icons/users.svg", 18.0, rgb(TEXT_SECONDARY)))
+                    .child(svg_icon("icons/users.svg", 18.0, rgb(crate::theme::active_palette().text_secondary)))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child("Criar Grupo de DM"),
@@ -223,9 +220,9 @@ impl Render for CreateDMGroupModal {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                    .child(svg_icon("icons/x.svg", 16.0, rgb(TEXT_MUTED))),
+                    .child(svg_icon("icons/x.svg", 16.0, rgb(crate::theme::active_palette().text_muted))),
             );
 
         let name_display = if self.name_input.is_empty() {
@@ -245,9 +242,9 @@ impl Render for CreateDMGroupModal {
             .h(px(230.0))
             .overflow_y_scroll()
             .rounded(px(8.0))
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(crate::theme::active_palette().bg_darkest))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .p(px(6.0))
             .flex()
             .flex_col()
@@ -260,7 +257,7 @@ impl Render for CreateDMGroupModal {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child(if total_friends == 0 {
                         "Você ainda não tem amigos adicionados."
@@ -293,7 +290,7 @@ impl Render for CreateDMGroupModal {
                         .when(is_selected, |d| d.bg(rgba(0x5865f226)))
                         .when(!at_limit, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.toggle_friend(fid.clone(), cx);
                                 }))
@@ -321,7 +318,7 @@ impl Render for CreateDMGroupModal {
                                         .flex_col()
                                         .child(
                                             div()
-                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .truncate()
@@ -329,7 +326,7 @@ impl Render for CreateDMGroupModal {
                                         )
                                         .child(
                                             div()
-                                                .text_color(rgb(TEXT_MUTED))
+                                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                                 .text_size(px(11.0))
                                                 .truncate()
                                                 .child(format!("@{}", friend.username)),
@@ -343,21 +340,21 @@ impl Render for CreateDMGroupModal {
                                 .rounded(px(4.0))
                                 .border_1()
                                 .border_color(if is_selected {
-                                    rgb(BRAND)
+                                    rgb(crate::theme::active_palette().brand)
                                 } else {
                                     rgba(0xffffff33)
                                 })
                                 .bg(if is_selected {
-                                    rgb(BRAND)
+                                    rgb(crate::theme::active_palette().brand)
                                 } else {
-                                    rgb(BG_DARKER)
+                                    rgb(crate::theme::active_palette().bg_darker)
                                 })
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .flex_shrink_0()
                                 .when(is_selected, |d| {
-                                    d.child(svg_icon("icons/check.svg", 12.0, rgb(TEXT_PRIMARY)))
+                                    d.child(svg_icon("icons/check.svg", 12.0, rgb(crate::theme::active_palette().text_primary)))
                                 }),
                         ),
                 );
@@ -376,7 +373,7 @@ impl Render for CreateDMGroupModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .child("NOME DO GRUPO"),
@@ -388,20 +385,20 @@ impl Render for CreateDMGroupModal {
                             .h(px(36.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(crate::theme::active_palette().bg_darkest))
                             .border_1()
                             .border_color(if name_focused {
-                                rgb(BRAND)
+                                rgb(crate::theme::active_palette().brand)
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(crate::theme::active_palette().border_subtle)
                             })
                             .flex()
                             .items_center()
                             .text_sm()
                             .text_color(if self.name_input.is_empty() {
-                                rgb(TEXT_MUTED)
+                                rgb(crate::theme::active_palette().text_muted)
                             } else {
-                                rgb(TEXT_PRIMARY)
+                                rgb(crate::theme::active_palette().text_primary)
                             })
                             .overflow_hidden()
                             .cursor_text()
@@ -442,14 +439,14 @@ impl Render for CreateDMGroupModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .child("SELECIONAR AMIGOS"),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!("{selected_count}/{MAX_GROUP_MEMBERS} selecionados")),
@@ -462,12 +459,12 @@ impl Render for CreateDMGroupModal {
                     .h(px(34.0))
                     .px(px(10.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKEST))
+                    .bg(rgb(crate::theme::active_palette().bg_darkest))
                     .border_1()
                     .border_color(if search_focused {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
                     .flex()
                     .items_center()
@@ -497,16 +494,16 @@ impl Render for CreateDMGroupModal {
                         );
                         cx.notify();
                     }))
-                    .child(svg_icon("icons/search.svg", 14.0, rgb(TEXT_MUTED)))
+                    .child(svg_icon("icons/search.svg", 14.0, rgb(crate::theme::active_palette().text_muted)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .text_xs()
                             .text_color(if self.search_input.is_empty() {
-                                rgb(TEXT_MUTED)
+                                rgb(crate::theme::active_palette().text_muted)
                             } else {
-                                rgb(TEXT_PRIMARY)
+                                rgb(crate::theme::active_palette().text_primary)
                             })
                             .truncate()
                             .child(search_display),
@@ -529,9 +526,9 @@ impl Render for CreateDMGroupModal {
         let footer = div()
             .px(px(20.0))
             .py(px(14.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_t_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .justify_end()
@@ -542,9 +539,9 @@ impl Render for CreateDMGroupModal {
                     .h(px(34.0))
                     .px(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_ELEVATED))
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .bg(rgb(crate::theme::active_palette().bg_elevated))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
@@ -560,8 +557,8 @@ impl Render for CreateDMGroupModal {
                     .h(px(34.0))
                     .px(px(16.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .bg(rgb(crate::theme::active_palette().brand))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
@@ -569,7 +566,7 @@ impl Render for CreateDMGroupModal {
                     .justify_center()
                     .when(can_create, |d| {
                         d.cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
                     })
                     .when(!can_create, |d| d.opacity(0.5))
@@ -584,7 +581,7 @@ impl Render for CreateDMGroupModal {
             .id("dm-group-modal-card")
             .track_focus(&self.card_focus)
             .w(px(460.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .rounded(px(12.0))
             .border_1()
             .border_color(rgba(0xffffff18))

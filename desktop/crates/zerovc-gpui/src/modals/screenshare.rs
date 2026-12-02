@@ -1,20 +1,19 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, rgb, rgba, App, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ObjectFit, ParentElement, Render, RenderImage, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
+    div, img, px, rgb, rgba, App, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
+    RenderImage, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Window,
 };
 use smallvec::{smallvec, SmallVec};
 use zerovc_media::screenshare::{get_screen_sources, NativeScreenShareOptions, ScreenSource};
 
 use crate::bridge::AppBridge;
 use crate::theme::{
-    pill_badge, svg_icon, svg_icon_button, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST,
-    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    pill_badge, svg_icon, svg_icon_button, ThemePalette, DND_RED, SPEAKING_GREEN,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +45,40 @@ impl ShareResolution {
             Self::P720 => (1280, 720, 3_500_000),
             Self::P1080 => (1920, 1080, 6_000_000),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SavedSharePrefs {
+    resolution: ShareResolution,
+    fps: u32,
+    include_audio: bool,
+}
+
+static LAST_SHARE_PREFS: Mutex<SavedSharePrefs> = Mutex::new(SavedSharePrefs {
+    resolution: ShareResolution::P720,
+    fps: 30,
+    include_audio: true,
+});
+
+fn load_share_prefs() -> SavedSharePrefs {
+    LAST_SHARE_PREFS
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(SavedSharePrefs {
+            resolution: ShareResolution::P720,
+            fps: 30,
+            include_audio: true,
+        })
+}
+
+fn save_share_prefs(resolution: ShareResolution, fps: u32, include_audio: bool) {
+    if let Ok(mut g) = LAST_SHARE_PREFS.lock() {
+        *g = SavedSharePrefs {
+            resolution,
+            fps,
+            include_audio,
+        };
     }
 }
 
@@ -212,6 +245,7 @@ fn decode_thumbnail_data_url(data_url: &str) -> Option<Arc<RenderImage>> {
 
 pub struct ScreenShareModal {
     bridge: Entity<AppBridge>,
+    modal_focus: FocusHandle,
     sources: Vec<ScreenSource>,
     thumbnails: HashMap<String, Arc<RenderImage>>,
     stale_thumbnails: Vec<Arc<RenderImage>>,
@@ -226,22 +260,30 @@ pub struct ScreenShareModal {
     _release_sub: Subscription,
 }
 
+impl Focusable for ScreenShareModal {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.modal_focus.clone()
+    }
+}
+
 impl ScreenShareModal {
     pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
         let release_sub = cx.on_release(|this, cx| {
             this.drop_all_thumbnails_in_app(cx);
         });
+        let prefs = load_share_prefs();
 
         let mut modal = Self {
             bridge,
+            modal_focus: cx.focus_handle(),
             sources: Vec::new(),
             thumbnails: HashMap::new(),
             stale_thumbnails: Vec::new(),
             active_tab: SourceTab::All,
             selected_source_id: None,
-            resolution: ShareResolution::P720,
-            fps: 30,
-            include_audio: true,
+            resolution: prefs.resolution,
+            fps: prefs.fps,
+            include_audio: prefs.include_audio,
             is_loading: true,
             is_starting: false,
             error_message: None,
@@ -249,6 +291,14 @@ impl ScreenShareModal {
         };
         modal.reload_sources(cx);
         modal
+    }
+
+    fn is_wayland_portal_mode(&self) -> bool {
+        !self.is_loading
+            && self
+                .sources
+                .iter()
+                .any(|s| s.id == "screen:wayland-portal" || s.id.contains("wayland-portal"))
     }
 
     fn drop_all_thumbnails_in_app(&mut self, cx: &mut App) {
@@ -332,13 +382,12 @@ impl ScreenShareModal {
             return;
         };
 
+        let is_wayland_portal =
+            source_id == "screen:wayland-portal" || source_id.contains("wayland-portal");
         let (width, height, bitrate) = self.resolution.dimensions_and_bitrate();
         let fps = self.fps;
         let include_audio = self.include_audio;
-
-        self.is_starting = true;
-        self.error_message = None;
-        cx.notify();
+        save_share_prefs(self.resolution, fps, include_audio);
 
         let (media, rt) = {
             let b = self.bridge.read(cx);
@@ -360,6 +409,23 @@ impl ScreenShareModal {
                 })
                 .await
         });
+
+        if is_wayland_portal {
+            let bridge = self.bridge.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = task.await;
+                let _ = bridge.update(cx, |b, cx| {
+                    b.refresh_snapshot(cx);
+                });
+            })
+            .detach();
+            self.bridge.update(cx, |b, cx| b.close_modal(cx));
+            return;
+        }
+
+        self.is_starting = true;
+        self.error_message = None;
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -389,23 +455,40 @@ impl ScreenShareModal {
         .detach();
     }
 
-    fn render_tab_btn(&self, id: &'static str, label: &'static str, tab: SourceTab, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_btn(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: SourceTab,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.active_tab == tab;
         div()
             .id(id)
             .px(px(12.0))
             .py(px(6.0))
             .rounded(px(6.0))
-            .bg(if active { rgb(BRAND) } else { rgb(BG_ELEVATED) })
-            .text_color(if active {
-                rgb(TEXT_PRIMARY)
+            .bg(if active {
+                rgb(palette.brand)
             } else {
-                rgb(TEXT_SECONDARY)
+                rgb(palette.bg_elevated)
+            })
+            .text_color(if active {
+                rgb(0xffffff)
+            } else {
+                rgb(palette.text_secondary)
             })
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .hover(|s| s.bg(if active { rgb(BRAND_HOVER) } else { rgb(BG_HOVER) }))
+            .hover(|s| {
+                s.bg(if active {
+                    rgb(palette.brand_hover)
+                } else {
+                    rgb(palette.bg_hover)
+                })
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_tab = tab;
                 let filtered = this.filtered_sources();
@@ -422,53 +505,95 @@ impl ScreenShareModal {
             .child(label)
     }
 
-    fn render_resolution_btn(&self, id: &'static str, res: ShareResolution, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_resolution_btn(
+        &self,
+        id: &'static str,
+        res: ShareResolution,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.resolution == res;
         div()
             .id(id)
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(if active { rgb(BRAND) } else { rgb(BG_DARKEST) })
+            .bg(if active {
+                rgb(palette.brand)
+            } else {
+                rgb(palette.bg_darkest)
+            })
             .border_1()
             .border_color(if active {
-                rgb(BRAND)
+                rgb(palette.brand)
             } else {
-                rgba(BORDER_SUBTLE)
+                rgba(palette.border_subtle)
             })
-            .text_color(rgb(TEXT_PRIMARY))
+            .text_color(if active {
+                rgb(0xffffff)
+            } else {
+                rgb(palette.text_primary)
+            })
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .hover(|s| s.bg(if active { rgb(BRAND_HOVER) } else { rgb(BG_HOVER) }))
+            .hover(|s| {
+                s.bg(if active {
+                    rgb(palette.brand_hover)
+                } else {
+                    rgb(palette.bg_hover)
+                })
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.resolution = res;
+                save_share_prefs(this.resolution, this.fps, this.include_audio);
                 cx.notify();
             }))
             .child(res.label())
     }
 
-    fn render_fps_btn(&self, id: &'static str, fps_val: u32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_fps_btn(
+        &self,
+        id: &'static str,
+        fps_val: u32,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active = self.fps == fps_val;
         div()
             .id(id)
             .px(px(10.0))
             .py(px(5.0))
             .rounded(px(6.0))
-            .bg(if active { rgb(BRAND) } else { rgb(BG_DARKEST) })
+            .bg(if active {
+                rgb(palette.brand)
+            } else {
+                rgb(palette.bg_darkest)
+            })
             .border_1()
             .border_color(if active {
-                rgb(BRAND)
+                rgb(palette.brand)
             } else {
-                rgba(BORDER_SUBTLE)
+                rgba(palette.border_subtle)
             })
-            .text_color(rgb(TEXT_PRIMARY))
+            .text_color(if active {
+                rgb(0xffffff)
+            } else {
+                rgb(palette.text_primary)
+            })
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .cursor_pointer()
-            .hover(|s| s.bg(if active { rgb(BRAND_HOVER) } else { rgb(BG_HOVER) }))
+            .hover(|s| {
+                s.bg(if active {
+                    rgb(palette.brand_hover)
+                } else {
+                    rgb(palette.bg_hover)
+                })
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.fps = fps_val;
+                save_share_prefs(this.resolution, this.fps, this.include_audio);
                 cx.notify();
             }))
             .child(format!("{fps_val} FPS"))
@@ -481,172 +606,37 @@ impl Render for ScreenShareModal {
             let _ = window.drop_image(stale);
         }
 
+        let palette = self.bridge.read(cx).palette();
+        let wayland_portal = self.is_wayland_portal_mode();
         let filtered = self.filtered_sources();
         let bridge_close = self.bridge.clone();
         let bridge_cancel = self.bridge.clone();
 
-        let mut sources_grid = div()
-            .id("screenshare-sources-scroll")
-            .w_full()
-            .h(px(276.0))
-            .p(px(10.0))
-            .rounded(px(10.0))
-            .bg(rgb(BG_DARKEST))
-            .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
-            .overflow_y_scroll()
-            .flex()
-            .flex_wrap()
-            .gap(px(10.0));
-
-        if self.is_loading {
-            sources_grid = sources_grid.items_center().justify_center().child(
-                div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_sm()
-                    .child("Carregando telas e janelas..."),
-            );
-        } else if filtered.is_empty() {
-            sources_grid = sources_grid.items_center().justify_center().child(
-                div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_sm()
-                    .child("Nenhuma fonte encontrada nesta categoria."),
-            );
-        } else {
-            for src in filtered {
-                let is_selected = self.selected_source_id.as_deref() == Some(src.id.as_str());
-                let is_screen = src.id.starts_with("screen:");
-                let sid = src.id.clone();
-                let thumb = self.thumbnails.get(&src.id).cloned();
-
-                let preview = if let Some(render_img) = thumb {
-                    div()
-                        .w_full()
-                        .h(px(92.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(BG_DARKEST))
-                        .overflow_hidden()
-                        .child(
-                            img(render_img)
-                                .w_full()
-                                .h_full()
-                                .object_fit(ObjectFit::Contain),
-                        )
-                } else {
-                    div()
-                        .w_full()
-                        .h(px(92.0))
-                        .rounded(px(6.0))
-                        .bg(rgb(BG_DARKER))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(4.0))
-                        .child(svg_icon(
-                            if is_screen {
-                                "icons/monitor.svg"
-                            } else {
-                                "icons/square.svg"
-                            },
-                            24.0,
-                            rgb(TEXT_MUTED),
-                        ))
-                        .child(pill_badge(
-                            if is_screen { "Tela" } else { "Janela" },
-                            BG_ACTIVE,
-                            TEXT_SECONDARY,
-                        ))
-                }
-                .relative()
-                .when(is_selected, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(6.0))
-                            .right(px(6.0))
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded_full()
-                            .bg(rgb(BRAND))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(svg_icon("icons/check.svg", 12.0, rgb(TEXT_PRIMARY))),
-                    )
-                });
-
-                sources_grid = sources_grid.child(
-                    div()
-                        .id(SharedString::from(format!("screenshare-src-{}", src.id)))
-                        .w(px(184.0))
-                        .p(px(8.0))
-                        .rounded(px(8.0))
-                        .bg(if is_selected {
-                            rgb(BG_ACTIVE)
-                        } else {
-                            rgb(BG_DARK)
-                        })
-                        .border_2()
-                        .border_color(if is_selected {
-                            rgb(BRAND)
-                        } else {
-                            rgba(BORDER_SUBTLE)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_source_id = Some(sid.clone());
-                            this.error_message = None;
-                            cx.notify();
-                        }))
-                        .child(preview)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(svg_icon(
-                                    if is_screen {
-                                        "icons/monitor.svg"
-                                    } else {
-                                        "icons/square.svg"
-                                    },
-                                    13.0,
-                                    rgb(TEXT_SECONDARY),
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .text_ellipsis()
-                                        .whitespace_nowrap()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(src.name.clone()),
-                                ),
-                        ),
-                );
-            }
-        }
-
         let mut modal = div()
             .id("screenshare-modal-card")
-            .w(px(640.0))
+            .track_focus(&self.modal_focus)
+            .w(px(if wayland_portal { 560.0 } else { 640.0 }))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(palette.bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.modal_focus);
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -657,13 +647,17 @@ impl Render for ScreenShareModal {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(svg_icon("icons/monitor.svg", 18.0, rgb(TEXT_PRIMARY)))
+                            .child(svg_icon("icons/monitor.svg", 18.0, rgb(palette.text_primary)))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
-                                    .child("Compartilhar Tela"),
+                                    .child(if wayland_portal {
+                                        "Configurar transmissão (Portal do Sistema)"
+                                    } else {
+                                        "Compartilhar Tela"
+                                    }),
                             ),
                     )
                     .child(
@@ -672,174 +666,402 @@ impl Render for ScreenShareModal {
                                 bridge_close.update(cx, |b, cx| b.close_modal(cx));
                             }),
                     ),
-            )
-            .child(
+            );
+
+        if wayland_portal {
+            modal = modal.child(
                 div()
+                    .w_full()
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(palette.bg_darker))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(self.render_tab_btn("ss-tab-all", "Todas", SourceTab::All, cx))
-                            .child(self.render_tab_btn(
-                                "ss-tab-screens",
-                                "Telas",
-                                SourceTab::Screens,
-                                cx,
-                            ))
-                            .child(self.render_tab_btn(
-                                "ss-tab-windows",
-                                "Janelas",
-                                SourceTab::Windows,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("ss-refresh-sources")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_sources(cx);
-                            }))
-                            .child(svg_icon("icons/refresh-cw.svg", 13.0, rgb(TEXT_SECONDARY)))
-                            .child("Atualizar"),
-                    ),
-            )
-            .child(sources_grid)
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_SECONDARY))
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("Resolução:"),
-                                    )
-                                    .child(self.render_resolution_btn(
-                                        "ss-res-480",
-                                        ShareResolution::P480,
-                                        cx,
-                                    ))
-                                    .child(self.render_resolution_btn(
-                                        "ss-res-720",
-                                        ShareResolution::P720,
-                                        cx,
-                                    ))
-                                    .child(self.render_resolution_btn(
-                                        "ss-res-1080",
-                                        ShareResolution::P1080,
-                                        cx,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_SECONDARY))
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child("FPS:"),
-                                    )
-                                    .child(self.render_fps_btn("ss-fps-15", 15, cx))
-                                    .child(self.render_fps_btn("ss-fps-30", 30, cx))
-                                    .child(self.render_fps_btn("ss-fps-60", 60, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("ss-include-audio-toggle")
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(8.0))
+                            .w(px(38.0))
+                            .h(px(38.0))
+                            .flex_shrink_0()
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.include_audio = !this.include_audio;
-                                cx.notify();
-                            }))
+                            .bg(rgb(palette.bg_elevated))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon("icons/monitor.svg", 18.0, rgb(palette.brand))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_PRIMARY))
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .child("Compartilhar Áudio"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(rgb(TEXT_MUTED))
-                                            .text_size(px(11.0))
-                                            .child("Capturar áudio do sistema ou aplicativo selecionado"),
-                                    ),
+                                    .w_full()
+                                    .text_color(rgb(palette.text_primary))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Seleção via Portal do Sistema (Wayland)"),
                             )
                             .child(
                                 div()
-                                    .w(px(38.0))
-                                    .h(px(22.0))
-                                    .p(px(2.0))
-                                    .rounded_full()
-                                    .bg(if self.include_audio {
-                                        rgb(SPEAKING_GREEN)
-                                    } else {
-                                        rgb(BG_ACTIVE)
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .when(!self.include_audio, |d| d.justify_start())
-                                    .child(
-                                        div()
-                                            .w(px(18.0))
-                                            .h(px(18.0))
-                                            .rounded_full()
-                                            .bg(rgb(TEXT_PRIMARY)),
-                                    ),
+                                    .w_full()
+                                    .text_color(rgb(palette.text_muted))
+                                    .text_size(px(11.0))
+                                    .child("Ajuste resolução, FPS e áudio abaixo. Ao confirmar, o seletor nativo do sistema será aberto."),
                             ),
                     ),
             );
+        } else {
+            let mut sources_grid = div()
+                .id("screenshare-sources-scroll")
+                .w_full()
+                .h(px(276.0))
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(rgb(palette.bg_darkest))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.0));
+
+            if self.is_loading {
+                sources_grid = sources_grid.items_center().justify_center().child(
+                    div()
+                        .text_color(rgb(palette.text_muted))
+                        .text_sm()
+                        .child("Carregando telas e janelas..."),
+                );
+            } else if filtered.is_empty() {
+                sources_grid = sources_grid.items_center().justify_center().child(
+                    div()
+                        .text_color(rgb(palette.text_muted))
+                        .text_sm()
+                        .child("Nenhuma fonte encontrada nesta categoria."),
+                );
+            } else {
+                for src in filtered {
+                    let is_selected = self.selected_source_id.as_deref() == Some(src.id.as_str());
+                    let is_screen = src.id.starts_with("screen:");
+                    let sid = src.id.clone();
+                    let thumb = self.thumbnails.get(&src.id).cloned();
+
+                    let preview = if let Some(render_img) = thumb {
+                        div()
+                            .w_full()
+                            .h(px(92.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette.bg_darkest))
+                            .overflow_hidden()
+                            .child(
+                                img(render_img)
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                    } else {
+                        div()
+                            .w_full()
+                            .h(px(92.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(palette.bg_darker))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .child(svg_icon(
+                                if is_screen {
+                                    "icons/monitor.svg"
+                                } else {
+                                    "icons/square.svg"
+                                },
+                                24.0,
+                                rgb(palette.text_muted),
+                            ))
+                            .child(pill_badge(
+                                if is_screen { "Tela" } else { "Janela" },
+                                palette.bg_active,
+                                palette.text_secondary,
+                            ))
+                    }
+                    .relative()
+                    .when(is_selected, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(6.0))
+                                .right(px(6.0))
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded_full()
+                                .bg(rgb(palette.brand))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg_icon("icons/check.svg", 12.0, rgb(0xffffff))),
+                        )
+                    });
+
+                    sources_grid = sources_grid.child(
+                        div()
+                            .id(SharedString::from(format!("screenshare-src-{}", src.id)))
+                            .w(px(184.0))
+                            .p(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(if is_selected {
+                                rgb(palette.bg_active)
+                            } else {
+                                rgb(palette.bg_dark)
+                            })
+                            .border_2()
+                            .border_color(if is_selected {
+                                rgb(palette.brand)
+                            } else {
+                                rgba(palette.border_subtle)
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(palette.bg_hover)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_source_id = Some(sid.clone());
+                                this.error_message = None;
+                                cx.notify();
+                            }))
+                            .child(preview)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(svg_icon(
+                                        if is_screen {
+                                            "icons/monitor.svg"
+                                        } else {
+                                            "icons/square.svg"
+                                        },
+                                        13.0,
+                                        rgb(palette.text_secondary),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(rgb(palette.text_primary))
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(src.name.clone()),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            modal = modal
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(self.render_tab_btn(
+                                    "ss-tab-all",
+                                    "Todas",
+                                    SourceTab::All,
+                                    palette,
+                                    cx,
+                                ))
+                                .child(self.render_tab_btn(
+                                    "ss-tab-screens",
+                                    "Telas",
+                                    SourceTab::Screens,
+                                    palette,
+                                    cx,
+                                ))
+                                .child(self.render_tab_btn(
+                                    "ss-tab-windows",
+                                    "Janelas",
+                                    SourceTab::Windows,
+                                    palette,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("ss-refresh-sources")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(palette.bg_elevated))
+                                .text_color(rgb(palette.text_secondary))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| {
+                                    s.bg(rgb(palette.bg_hover))
+                                        .text_color(rgb(palette.text_primary))
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.reload_sources(cx);
+                                }))
+                                .child(svg_icon(
+                                    "icons/refresh-cw.svg",
+                                    13.0,
+                                    rgb(palette.text_secondary),
+                                ))
+                                .child("Atualizar"),
+                        ),
+                )
+                .child(sources_grid);
+        }
+
+        modal = modal.child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(rgb(palette.bg_darker))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.text_secondary))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("Resolução:"),
+                                )
+                                .child(self.render_resolution_btn(
+                                    "ss-res-480",
+                                    ShareResolution::P480,
+                                    palette,
+                                    cx,
+                                ))
+                                .child(self.render_resolution_btn(
+                                    "ss-res-720",
+                                    ShareResolution::P720,
+                                    palette,
+                                    cx,
+                                ))
+                                .child(self.render_resolution_btn(
+                                    "ss-res-1080",
+                                    ShareResolution::P1080,
+                                    palette,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.text_secondary))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child("FPS:"),
+                                )
+                                .child(self.render_fps_btn("ss-fps-15", 15, palette, cx))
+                                .child(self.render_fps_btn("ss-fps-30", 30, palette, cx))
+                                .child(self.render_fps_btn("ss-fps-60", 60, palette, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("ss-include-audio-toggle")
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(palette.bg_darkest))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(palette.bg_hover)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.include_audio = !this.include_audio;
+                            save_share_prefs(this.resolution, this.fps, this.include_audio);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.text_primary))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Compartilhar Áudio"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.text_muted))
+                                        .text_size(px(11.0))
+                                        .child("Capturar áudio do sistema ou aplicativo selecionado"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(38.0))
+                                .h(px(22.0))
+                                .flex_shrink_0()
+                                .p(px(2.0))
+                                .rounded_full()
+                                .bg(if self.include_audio {
+                                    rgb(SPEAKING_GREEN)
+                                } else {
+                                    rgb(palette.bg_active)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .when(!self.include_audio, |d| d.justify_start())
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded_full()
+                                        .bg(rgb(0xffffff)),
+                                ),
+                        ),
+                ),
+        );
 
         if let Some(ref err) = self.error_message {
             modal = modal.child(
@@ -855,6 +1077,37 @@ impl Render for ScreenShareModal {
 
         let start_disabled = self.is_starting || self.selected_source_id.is_none();
 
+        let mut start_btn = div()
+            .id("ss-start-btn")
+            .h(px(36.0))
+            .px(px(18.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette.brand))
+            .text_color(rgb(0xffffff))
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if self.is_starting {
+                "Iniciando..."
+            } else if wayland_portal {
+                "Abrir Portal do Sistema"
+            } else {
+                "Iniciar transmissão"
+            });
+
+        if start_disabled {
+            start_btn = start_btn.opacity(0.55).cursor_default();
+        } else {
+            start_btn = start_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.brand_hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.start_share(cx);
+                }));
+        }
+
         modal.child(
             div()
                 .flex()
@@ -867,45 +1120,21 @@ impl Render for ScreenShareModal {
                         .h(px(36.0))
                         .px(px(16.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BG_ELEVATED))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(palette.bg_elevated))
+                        .text_color(rgb(palette.text_primary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                        .hover(|s| s.bg(rgb(palette.bg_hover)))
                         .on_click(move |_, _, cx| {
                             bridge_cancel.update(cx, |b, cx| b.close_modal(cx));
                         })
                         .child("Cancelar"),
                 )
-                .child(
-                    div()
-                        .id("ss-start-btn")
-                        .h(px(36.0))
-                        .px(px(18.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(BRAND))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .opacity(if start_disabled { 0.55 } else { 1.0 })
-                        .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_share(cx);
-                        }))
-                        .child(if self.is_starting {
-                            "Iniciando..."
-                        } else {
-                            "Iniciar transmissão"
-                        }),
-                ),
+                .child(start_btn),
         )
     }
 }

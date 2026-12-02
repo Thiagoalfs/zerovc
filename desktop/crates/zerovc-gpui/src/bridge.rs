@@ -3,16 +3,87 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::{ClipboardItem, Context};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use zerovc_core::api::{FriendsListResponse, KeyRequestPayload, DEFAULT_SERVER_URL};
 use zerovc_core::events::CoreEvent;
 use zerovc_core::state::{CoreEngine, CoreSnapshot};
-use zerovc_core::types::{ChannelType, FavoriteGif, LinkPreview, Message, User};
+use zerovc_core::types::{
+    ChannelType, FavoriteGif, LinkPreview, Message, RegisteredGame, User, UserSettings,
+};
 use zerovc_core::updater::{self, AvailableUpdate, UpdateProgress};
 use zerovc_media::{AudioInputConfig, DetectedActivity, MediaBridge, MediaEvent};
 use zeroize::Zeroizing;
 
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry, ContextMenuState};
+use crate::theme::ThemePalette;
+
+pub const STREAMER_SETTINGS_KEY: &str = "zerovc_streamer_mode_settings";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamerModeConfig {
+    pub enabled: bool,
+    pub auto_detect: bool,
+    pub censor_usernames: bool,
+    pub hide_personal_data: bool,
+    pub hide_invite_links: bool,
+    pub disable_sounds: bool,
+    pub disable_notifications: bool,
+}
+
+impl StreamerModeConfig {
+    pub fn from_value(v: &Value) -> Self {
+        let mut cfg = Self::default();
+        if let Some(b) = v.get("enabled").and_then(Value::as_bool) {
+            cfg.enabled = b;
+        }
+        if let Some(b) = v.get("autoDetect").and_then(Value::as_bool) {
+            cfg.auto_detect = b;
+        }
+        if let Some(b) = v.get("censorUsernames").and_then(Value::as_bool) {
+            cfg.censor_usernames = b;
+        }
+        if let Some(b) = v.get("hidePersonalData").and_then(Value::as_bool) {
+            cfg.hide_personal_data = b;
+        }
+        if let Some(b) = v.get("hideInviteLinks").and_then(Value::as_bool) {
+            cfg.hide_invite_links = b;
+        }
+        if let Some(b) = v.get("disableSounds").and_then(Value::as_bool) {
+            cfg.disable_sounds = b;
+        }
+        if let Some(b) = v.get("disableNotifications").and_then(Value::as_bool) {
+            cfg.disable_notifications = b;
+        }
+        cfg
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({
+            "enabled": self.enabled,
+            "autoDetect": self.auto_detect,
+            "censorUsernames": self.censor_usernames,
+            "hidePersonalData": self.hide_personal_data,
+            "hideInviteLinks": self.hide_invite_links,
+            "disableSounds": self.disable_sounds,
+            "disableNotifications": self.disable_notifications,
+        })
+    }
+}
+
+impl Default for StreamerModeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_detect: true,
+            censor_usernames: true,
+            hide_personal_data: true,
+            hide_invite_links: true,
+            disable_sounds: true,
+            disable_notifications: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveView {
@@ -42,6 +113,7 @@ pub enum ActiveModal {
     CreateChannel,
     Invite,
     ImageLightbox(String),
+    VideoFullscreen(gpui::Entity<crate::views::chat::VideoPlayerView>),
     ChannelSettings(String),
     CreateDMGroup,
     GlobalConfirm {
@@ -84,22 +156,35 @@ pub struct AppBridge {
     pub selected_guild_id: Option<String>,
     pub streamer_apps: Vec<String>,
     pub streamer_dismissed: bool,
+    pub streamer_cfg: StreamerModeConfig,
     pub detected_activity: Option<DetectedActivity>,
+    pub game_icon_cache: HashMap<String, Option<String>>,
+    game_icon_inflight: HashSet<String>,
+    last_synced_activity_sig: Option<(String, Option<String>)>,
     pub blocked_users: Vec<User>,
     pub friend_action_error: Option<String>,
     pub friend_action_status: Option<String>,
     pub modal_error: Option<String>,
     pub invite_code_preview: Option<String>,
     pub voice_camera_on: bool,
+    pub voice_connecting: bool,
+    pub voice_connecting_channel_id: Option<String>,
+    pub voice_fullscreen: bool,
+    pub voice_joined_at: Option<std::time::Instant>,
+    pub active_dm_call_room_id: Option<String>,
+    pub pending_volume_popover: Option<(String, (f32, f32))>,
     pub context_menu: Option<ContextMenuState>,
     pub show_member_list: bool,
     pub link_previews: HashMap<String, Option<LinkPreview>>,
     link_preview_inflight: HashSet<String>,
+    pub user_profile_cache:
+        HashMap<(String, Option<String>), (zerovc_core::api::UserProfileResponse, std::time::Instant)>,
     pub key_request_feedback: HashMap<String, String>,
     pub favorite_gifs: Vec<FavoriteGif>,
     pub pending_reply_message_id: Option<String>,
     pub pending_edit_message_id: Option<String>,
     friends_override: Option<FriendsListResponse>,
+    games_override: Option<Vec<RegisteredGame>>,
     voice_join_seq: Arc<AtomicU64>,
 }
 
@@ -218,9 +303,12 @@ impl AppBridge {
                                     bridge.friends_override = None;
                                 }
                                 bridge.apply_snapshot(snap);
+                                if let Some(det) = bridge.detected_activity.clone() {
+                                    bridge.handle_detected_activity(Some(det), cx);
+                                }
                             }
                             BridgeSignal::Media(ev) => {
-                                bridge.apply_media_event(ev);
+                                bridge.apply_media_event(ev, cx);
                             }
                             BridgeSignal::BlockedUsers(users) => {
                                 bridge.blocked_users = users;
@@ -239,6 +327,14 @@ impl AppBridge {
             }
         })
         .detach();
+
+        let streamer_cfg = core
+            .store()
+            .get_setting(STREAMER_SETTINGS_KEY)
+            .ok()
+            .flatten()
+            .map(|v| StreamerModeConfig::from_value(&v))
+            .unwrap_or_default();
 
         Self {
             core,
@@ -260,22 +356,34 @@ impl AppBridge {
             selected_guild_id: None,
             streamer_apps: Vec::new(),
             streamer_dismissed: false,
+            streamer_cfg,
             detected_activity: None,
+            game_icon_cache: HashMap::new(),
+            game_icon_inflight: HashSet::new(),
+            last_synced_activity_sig: None,
             blocked_users: Vec::new(),
             friend_action_error: None,
             friend_action_status: None,
             modal_error: None,
             invite_code_preview: None,
             voice_camera_on: false,
+            voice_connecting: false,
+            voice_connecting_channel_id: None,
+            voice_fullscreen: false,
+            voice_joined_at: None,
+            active_dm_call_room_id: None,
+            pending_volume_popover: None,
             context_menu: None,
             show_member_list: true,
             link_previews: HashMap::new(),
             link_preview_inflight: HashSet::new(),
+            user_profile_cache: HashMap::new(),
             key_request_feedback: HashMap::new(),
             favorite_gifs: Vec::new(),
             pending_reply_message_id: None,
             pending_edit_message_id: None,
             friends_override: None,
+            games_override: None,
             voice_join_seq: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -287,12 +395,21 @@ impl AppBridge {
             self.speaking_user_ids.clear();
             self.blocked_users.clear();
             self.voice_error = None;
+            self.voice_connecting = false;
+            self.voice_connecting_channel_id = None;
+            self.voice_fullscreen = false;
+            self.voice_joined_at = None;
+            self.active_dm_call_room_id = None;
             self.context_menu = None;
             self.friends_override = None;
+            self.user_profile_cache.clear();
         } else if let Some(ref f) = self.friends_override {
             snap.friends = f.friends.clone();
             snap.pending_friends = f.pending.clone();
             snap.incoming_friends = f.incoming.clone();
+        }
+        if let Some(ref games) = self.games_override {
+            snap.registered_games = games.clone();
         }
         // Keep selected_guild_id valid if current guild was deleted.
         if let Some(ref gid) = self.selected_guild_id {
@@ -304,6 +421,17 @@ impl AppBridge {
             }
         }
         self.snapshot = snap;
+        crate::theme::set_active_palette(self.palette());
+    }
+
+    pub fn palette(&self) -> ThemePalette {
+        let p = ThemePalette::from_settings(
+            &self.snapshot.settings.theme,
+            &self.snapshot.settings.accent_color,
+            self.snapshot.settings.high_contrast,
+        );
+        crate::theme::set_active_palette(p);
+        p
     }
 
     pub fn set_available_update(
@@ -386,7 +514,7 @@ impl AppBridge {
         .detach();
     }
 
-    fn apply_media_event(&mut self, ev: MediaEvent) {
+    fn apply_media_event(&mut self, ev: MediaEvent, cx: &mut Context<Self>) {
         match ev {
             MediaEvent::SpeakingChanged(ids) => {
                 self.speaking_user_ids = ids;
@@ -397,7 +525,7 @@ impl AppBridge {
                 }
             }
             MediaEvent::ActivityDetected(activity) => {
-                self.detected_activity = activity;
+                self.handle_detected_activity(activity, cx);
             }
             MediaEvent::StreamerAppsChanged(apps) => {
                 if apps.is_empty() {
@@ -413,12 +541,170 @@ impl AppBridge {
         }
     }
 
+    pub fn ensure_game_icon_resolved(&mut self, game_name: &str, cx: &mut Context<Self>) {
+        let trimmed = game_name.trim();
+        if trimmed.is_empty() || self.snapshot.current_user.is_none() {
+            return;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if self.game_icon_cache.contains_key(&key) || !self.game_icon_inflight.insert(key.clone()) {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let rt = self.rt.clone();
+        let name_owned = trimmed.to_string();
+        let key_done = key;
+        let task = rt.spawn(async move { core.api().resolve_game_icon(&name_owned).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.game_icon_inflight.remove(&key_done);
+                if let Ok(Ok(g)) = res {
+                    let resolved_icon = g
+                        .icon_url
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    bridge
+                        .game_icon_cache
+                        .insert(key_done.clone(), resolved_icon.clone());
+                    if let Some(ref mut cur) = bridge.detected_activity {
+                        if cur.name.trim().to_ascii_lowercase() == key_done {
+                            if resolved_icon.is_some() {
+                                cur.icon_url = resolved_icon;
+                            }
+                            let cur_clone = cur.clone();
+                            bridge.sync_detected_activity_to_profile(&cur_clone, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn handle_detected_activity(
+        &mut self,
+        activity: Option<DetectedActivity>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut det) = activity else {
+            self.detected_activity = None;
+            if self.last_synced_activity_sig.take().is_some() {
+                self.push_custom_activity_to_profile(None, cx);
+            }
+            return;
+        };
+
+        let key = det.name.trim().to_ascii_lowercase();
+        if det.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if let Some(cached) = self.game_icon_cache.get(&key) {
+                det.icon_url = cached.clone();
+            }
+        }
+
+        let needs_lookup = det.icon_url.as_deref().map(str::trim).unwrap_or("").is_empty()
+            && !self.game_icon_cache.contains_key(&key)
+            && self.snapshot.current_user.is_some();
+
+        self.detected_activity = Some(det.clone());
+
+        if needs_lookup {
+            self.ensure_game_icon_resolved(&det.name, cx);
+        } else {
+            self.sync_detected_activity_to_profile(&det, cx);
+        }
+    }
+
+    fn sync_detected_activity_to_profile(
+        &mut self,
+        det: &DetectedActivity,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(me) = self.snapshot.current_user.as_ref() else {
+            return;
+        };
+        if me.auto_detect_activity == Some(false) {
+            return;
+        }
+        let sig = (det.name.clone(), det.icon_url.clone());
+        if self.last_synced_activity_sig.as_ref() == Some(&sig) {
+            return;
+        }
+        self.last_synced_activity_sig = Some(sig);
+
+        let activity_type = match det.activity_type.as_str() {
+            "listening" => zerovc_core::types::ActivityType::Listening,
+            "watching" => zerovc_core::types::ActivityType::Watching,
+            "streaming" => zerovc_core::types::ActivityType::Streaming,
+            "competing" => zerovc_core::types::ActivityType::Competing,
+            "custom" => zerovc_core::types::ActivityType::Custom,
+            _ => zerovc_core::types::ActivityType::Playing,
+        };
+        let act = zerovc_core::types::CustomActivity {
+            activity_type,
+            name: det.name.clone(),
+            details: det.details.clone(),
+            state: None,
+            emoji: None,
+            icon_url: det.icon_url.clone(),
+            start_time: Some(det.start_time as i64),
+        };
+        self.push_custom_activity_to_profile(Some(act), cx);
+    }
+
+    fn push_custom_activity_to_profile(
+        &mut self,
+        activity: Option<zerovc_core::types::CustomActivity>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(me) = self.snapshot.current_user.as_mut() else {
+            return;
+        };
+        me.custom_activity = activity.clone();
+        let core = Arc::clone(&self.core);
+        let rt = self.rt.clone();
+        let req = zerovc_core::api::UpdateProfileRequest {
+            custom_activity: Some(activity),
+            ..Default::default()
+        };
+        let task = rt.spawn(async move { core.api().update_profile(&req).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(_)) = task.await {
+                let _ = this.update(cx, |bridge, cx| bridge.refresh_snapshot(cx));
+            }
+        })
+        .detach();
+    }
+
     pub fn is_streamer_mode(&self) -> bool {
-        !self.streamer_apps.is_empty() && !self.streamer_dismissed
+        self.streamer_cfg.enabled
+            || (self.streamer_cfg.auto_detect
+                && !self.streamer_apps.is_empty()
+                && !self.streamer_dismissed)
+    }
+
+    pub fn set_streamer_cfg(&mut self, cfg: StreamerModeConfig, cx: &mut Context<Self>) {
+        self.streamer_cfg = cfg;
+        cx.notify();
+    }
+
+    pub fn set_registered_games(&mut self, games: Vec<RegisteredGame>, cx: &mut Context<Self>) {
+        self.games_override = Some(games.clone());
+        self.snapshot.registered_games = games;
+        cx.notify();
     }
 
     pub fn dismiss_streamer_mode(&mut self, cx: &mut Context<Self>) {
         self.streamer_dismissed = true;
+        if self.streamer_cfg.enabled {
+            self.streamer_cfg.enabled = false;
+            let val = self.streamer_cfg.to_value();
+            let core = Arc::clone(&self.core);
+            self.rt.spawn(async move {
+                let _ = core.store().set_setting(STREAMER_SETTINGS_KEY, &val);
+            });
+        }
         cx.notify();
     }
 
@@ -578,6 +864,18 @@ impl AppBridge {
             }
             ContextMenuAction::OpenDmWithUser(user_id) => {
                 self.open_dm_with_user(user_id, cx);
+            }
+            ContextMenuAction::RemoveFriend(friendship_id) => {
+                self.remove_friend(friendship_id, cx);
+            }
+            ContextMenuAction::BlockUser(user_id) => {
+                self.block_user(user_id, cx);
+            }
+            ContextMenuAction::CloseDmRoom(room_id) => {
+                self.close_dm_room(room_id, cx);
+            }
+            ContextMenuAction::LeaveDmGroup(group_id) => {
+                self.leave_dm_group(group_id, cx);
             }
             ContextMenuAction::LeaveGuild(guild_id) => {
                 if self.selected_guild_id.as_deref() == Some(guild_id.as_str()) {
@@ -766,6 +1064,11 @@ impl AppBridge {
                 self.pending_edit_message_id = Some(message_id);
                 cx.notify();
             }
+            ContextMenuAction::OpenVoiceVolumePopover { user_id, position } => {
+                self.pending_volume_popover =
+                    Some((user_id, (position.0 as f32, position.1 as f32)));
+                cx.notify();
+            }
             ContextMenuAction::DeleteMessage {
                 channel_id,
                 message_id,
@@ -844,6 +1147,7 @@ impl AppBridge {
     }
 
     pub fn logout(&mut self, cx: &mut Context<Self>) {
+        self.active_dm_call_room_id = None;
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
         let task = self.rt.spawn(async move {
@@ -870,7 +1174,10 @@ impl AppBridge {
             return;
         }
         self.voice_error = None;
+        self.voice_connecting = true;
+        self.voice_connecting_channel_id = Some(channel_id.clone());
         self.active_view = ActiveView::VoiceStage;
+        let prev_dm_room_id = self.active_dm_call_room_id.take();
         cx.notify();
 
         let seq = self.voice_join_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -883,6 +1190,9 @@ impl AppBridge {
         let settings = self.snapshot.settings.clone();
 
         let task = self.rt.spawn(async move {
+            if let Some(dm_room_id) = prev_dm_room_id {
+                let _ = core.api().leave_dm_call(&dm_room_id).await;
+            }
             let join_resp = core
                 .join_voice(&channel_id, is_muted, is_deafened)
                 .await
@@ -953,9 +1263,12 @@ impl AppBridge {
                     bridge.refresh_snapshot(cx);
                     return;
                 }
+                bridge.voice_connecting = false;
+                bridge.voice_connecting_channel_id = None;
                 match res {
                     Ok(Ok(true)) => {
                         bridge.voice_error = None;
+                        bridge.voice_joined_at = Some(std::time::Instant::now());
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => {
@@ -973,9 +1286,21 @@ impl AppBridge {
         .detach();
     }
 
+    pub fn set_voice_fullscreen(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.voice_fullscreen != active {
+            self.voice_fullscreen = active;
+            cx.notify();
+        }
+    }
+
     pub fn leave_voice(&mut self, cx: &mut Context<Self>) {
         self.voice_join_seq.fetch_add(1, Ordering::SeqCst);
         self.voice_error = None;
+        self.voice_connecting = false;
+        self.voice_connecting_channel_id = None;
+        self.voice_fullscreen = false;
+        self.voice_joined_at = None;
+        let dm_call_room_id = self.active_dm_call_room_id.take();
         if matches!(self.active_view, ActiveView::VoiceStage) {
             if let Some(gid) = self.selected_guild_id.clone() {
                 self.select_guild(gid, cx);
@@ -988,7 +1313,11 @@ impl AppBridge {
         let media = Arc::clone(&self.media);
         let task = self.rt.spawn(async move {
             media.disconnect().await;
-            let _ = core.leave_voice().await;
+            if let Some(room_id) = dm_call_room_id {
+                let _ = core.api().leave_dm_call(&room_id).await;
+            } else {
+                let _ = core.leave_voice().await;
+            }
         });
 
         cx.spawn(async move |this, cx| {
@@ -1004,19 +1333,24 @@ impl AppBridge {
     }
 
     pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        let was_deafened = self.snapshot.voice_deafened;
         let next_muted = !self.snapshot.voice_muted;
+        let next_deaf = if next_muted { was_deafened } else { false };
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
-        let in_call = self.snapshot.active_voice_channel_id.is_some();
 
         let task = self.rt.spawn(async move {
-            if in_call {
-                let _ = media.set_muted(next_muted).await;
-                let _ = core.update_voice_state(Some(next_muted), None, None).await;
+            let _ = media.set_muted(next_muted).await;
+            if !next_muted && was_deafened {
+                let _ = media.set_deafened(false).await;
             }
+            let _ = core
+                .update_voice_state(Some(next_muted), Some(next_deaf), None)
+                .await;
         });
 
         self.snapshot.voice_muted = next_muted;
+        self.snapshot.voice_deafened = next_deaf;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1031,27 +1365,25 @@ impl AppBridge {
     pub fn toggle_deafen(&mut self, cx: &mut Context<Self>) {
         let next_deaf = !self.snapshot.voice_deafened;
         let next_muted = if next_deaf {
-            Some(true)
+            true
         } else {
-            None
+            self.snapshot.voice_muted
         };
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
-        let in_call = self.snapshot.active_voice_channel_id.is_some();
 
         let task = self.rt.spawn(async move {
-            if in_call {
-                let _ = media.set_deafened(next_deaf).await;
-                let _ = core
-                    .update_voice_state(next_muted, Some(next_deaf), None)
-                    .await;
+            let _ = media.set_deafened(next_deaf).await;
+            if !next_deaf {
+                let _ = media.set_muted(next_muted).await;
             }
+            let _ = core
+                .update_voice_state(Some(next_muted), Some(next_deaf), None)
+                .await;
         });
 
         self.snapshot.voice_deafened = next_deaf;
-        if next_deaf {
-            self.snapshot.voice_muted = true;
-        }
+        self.snapshot.voice_muted = next_muted;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1228,6 +1560,114 @@ impl AppBridge {
         .detach();
     }
 
+    pub fn block_user(&mut self, user_id: String, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .block_user(&user_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<Vec<User>, String>(core.api().list_blocks().await.unwrap_or_default())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                match res {
+                    Ok(Ok(blocks)) => {
+                        bridge.blocked_users = blocks;
+                        bridge.friend_action_error = None;
+                        bridge.refresh_snapshot(cx);
+                    }
+                    Ok(Err(err)) => {
+                        bridge.friend_action_error = Some(err);
+                    }
+                    Err(err) => {
+                        bridge.friend_action_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_dm_room(&mut self, room_id: String, cx: &mut Context<Self>) {
+        if matches!(&self.active_view, ActiveView::Dm { room_id: rid } if rid == &room_id) {
+            self.active_view = ActiveView::Home;
+        }
+        self.snapshot.dm_rooms.retain(|r| r.id != room_id);
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .close_dm_room(&room_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(())) => {
+                let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+            }
+            Ok(Err(err)) => tracing::warn!("close_dm_room failed: {err}"),
+            Err(err) => tracing::warn!("close_dm_room join failed: {err}"),
+        })
+        .detach();
+    }
+
+    pub fn leave_dm_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        let Some(self_id) = self.snapshot.current_user.as_ref().map(|u| u.id.clone()) else {
+            return;
+        };
+        if matches!(&self.active_view, ActiveView::DmGroup { group_id: gid } if gid == &group_id) {
+            self.active_view = ActiveView::Home;
+        }
+        self.snapshot.dm_groups.retain(|g| g.id != group_id);
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .remove_dm_group_member(&group_id, &self_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(())) => {
+                let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+            }
+            Ok(Err(err)) => tracing::warn!("leave_dm_group failed: {err}"),
+            Err(err) => tracing::warn!("leave_dm_group join failed: {err}"),
+        })
+        .detach();
+    }
+
+    pub fn update_settings(&mut self, next: UserSettings, cx: &mut Context<Self>) {
+        self.snapshot.settings = next.clone();
+        crate::theme::set_active_palette(self.palette());
+        cx.notify();
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.update_settings(next)
+                .await
+                .map_err(|e| e.to_string())
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(())) => {
+                let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+            }
+            Ok(Err(err)) => tracing::warn!("update_settings failed: {err}"),
+            Err(err) => tracing::warn!("update_settings join failed: {err}"),
+        })
+        .detach();
+    }
+
     pub fn unblock_user(&mut self, user_id: String, cx: &mut Context<Self>) {
         let core = Arc::clone(&self.core);
         let task = self.rt.spawn(async move {
@@ -1385,7 +1825,7 @@ impl AppBridge {
         let core = Arc::clone(&self.core);
         let task = self.rt.spawn(async move {
             core.api()
-                .create_invite(&guild_id, false, None, None)
+                .create_invite(&guild_id, true, None, None)
                 .await
                 .map_err(|e| e.to_string())
         });
@@ -1412,16 +1852,9 @@ impl AppBridge {
     }
 
     pub fn should_censor_usernames(&self) -> bool {
-        if !self.is_streamer_mode() {
-            return false;
-        }
-        self.core
-            .store()
-            .get_setting("streamerMode")
-            .ok()
-            .flatten()
-            .and_then(|v| v.get("censorUsernames").and_then(|b| b.as_bool()))
-            .unwrap_or(self.snapshot.settings.censor_usernames)
+        self.is_streamer_mode()
+            && self.streamer_cfg.censor_usernames
+            && self.snapshot.settings.censor_usernames
     }
 
     pub fn fetch_link_preview(&mut self, url: String, cx: &mut Context<Self>) {
@@ -1510,7 +1943,14 @@ impl AppBridge {
                     if item.session_id == session_id {
                         found_in_sync = true;
                     }
-                    if let Ok(bytes) = serde_json::to_vec(item).map(Zeroizing::new) {
+                    let backup_item = zerovc_core::crypto::BackupSessionItem {
+                        conversation_id: item.conversation_id.clone(),
+                        session_id: item.session_id.clone(),
+                        session_key: item.session_key.clone(),
+                        sender_device_id: item.sender_device_id.clone(),
+                        epoch: Some(item.epoch.max(1) as u64),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&backup_item).map(Zeroizing::new) {
                         let _ = core
                             .store()
                             .e2ee_set("megolm_inbound", &item.session_id, &bytes);
@@ -1523,7 +1963,14 @@ impl AppBridge {
                         if item.session_id == session_id {
                             found_in_sync = true;
                         }
-                        if let Ok(bytes) = serde_json::to_vec(item).map(Zeroizing::new) {
+                        let backup_item = zerovc_core::crypto::BackupSessionItem {
+                            conversation_id: item.conversation_id.clone(),
+                            session_id: item.session_id.clone(),
+                            session_key: item.session_key.clone(),
+                            sender_device_id: item.sender_device_id.clone(),
+                            epoch: Some(item.epoch.max(1) as u64),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&backup_item).map(Zeroizing::new) {
                             let _ = core
                                 .store()
                                 .e2ee_set("megolm_inbound", &item.session_id, &bytes);
@@ -1532,16 +1979,24 @@ impl AppBridge {
                 }
             }
             if found_in_sync {
+                let _ = core.redecrypt_cached_messages().await;
                 return Ok::<_, String>("Chave recuperada!".to_string());
             }
 
             // 2. Dispatch key request to other active devices in the conversation.
             let requester_device_id = core
                 .store()
-                .get_setting("zerovc_device_id")
+                .e2ee_get("device", "zerovc_device_id")
                 .ok()
                 .flatten()
-                .and_then(|v| v.as_str().map(str::to_string))
+                .and_then(|b| String::from_utf8(b).ok())
+                .or_else(|| {
+                    core.store()
+                        .get_setting("zerovc_device_id")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.as_str().map(str::to_string))
+                })
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "Dispositivo E2EE não registrado".to_string())?;
 

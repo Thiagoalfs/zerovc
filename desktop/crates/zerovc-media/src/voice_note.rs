@@ -342,6 +342,7 @@ pub struct VoiceNotePlayer {
     stop_flag: Arc<AtomicBool>,
     is_playing: Arc<AtomicBool>,
     cursor_frame: Arc<AtomicUsize>,
+    gain_bits: Arc<AtomicU32>,
     total_frames: usize,
     output_sample_rate: u32,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
@@ -400,11 +401,13 @@ impl VoiceNotePlayer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let is_playing = Arc::new(AtomicBool::new(true));
         let cursor_frame = Arc::new(AtomicUsize::new(0));
+        let gain_bits = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
 
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let t_stop = Arc::clone(&stop_flag);
         let t_play = Arc::clone(&is_playing);
         let t_cursor = Arc::clone(&cursor_frame);
+        let t_gain = Arc::clone(&gain_bits);
         let t_samples = Arc::clone(&samples);
 
         let worker_thread = std::thread::Builder::new()
@@ -418,10 +421,13 @@ impl VoiceNotePlayer {
                     SampleFormat::F32 => {
                         let p = Arc::clone(&t_play);
                         let c = Arc::clone(&t_cursor);
+                        let g = Arc::clone(&t_gain);
                         let s = Arc::clone(&t_samples);
                         device.build_output_stream(
                             &stream_config,
-                            move |data: &mut [f32], _| write_playback(data, out_channels, &s, &c, &p),
+                            move |data: &mut [f32], _| {
+                                write_playback(data, out_channels, &s, &c, &p, &g)
+                            },
                             err_cb,
                             None,
                         )
@@ -429,10 +435,13 @@ impl VoiceNotePlayer {
                     SampleFormat::I16 => {
                         let p = Arc::clone(&t_play);
                         let c = Arc::clone(&t_cursor);
+                        let g = Arc::clone(&t_gain);
                         let s = Arc::clone(&t_samples);
                         device.build_output_stream(
                             &stream_config,
-                            move |data: &mut [i16], _| write_playback(data, out_channels, &s, &c, &p),
+                            move |data: &mut [i16], _| {
+                                write_playback(data, out_channels, &s, &c, &p, &g)
+                            },
                             err_cb,
                             None,
                         )
@@ -440,10 +449,13 @@ impl VoiceNotePlayer {
                     SampleFormat::U16 => {
                         let p = Arc::clone(&t_play);
                         let c = Arc::clone(&t_cursor);
+                        let g = Arc::clone(&t_gain);
                         let s = Arc::clone(&t_samples);
                         device.build_output_stream(
                             &stream_config,
-                            move |data: &mut [u16], _| write_playback(data, out_channels, &s, &c, &p),
+                            move |data: &mut [u16], _| {
+                                write_playback(data, out_channels, &s, &c, &p, &g)
+                            },
                             err_cb,
                             None,
                         )
@@ -481,6 +493,7 @@ impl VoiceNotePlayer {
                 stop_flag,
                 is_playing,
                 cursor_frame,
+                gain_bits,
                 total_frames,
                 output_sample_rate: out_rate,
                 worker_thread: Mutex::new(Some(worker_thread)),
@@ -527,6 +540,15 @@ impl VoiceNotePlayer {
             .store(target.min(self.total_frames), Ordering::Relaxed);
     }
 
+    pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.gain_bits.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
     pub fn is_playing(&self) -> bool {
         self.is_playing.load(Ordering::Relaxed)
     }
@@ -565,6 +587,7 @@ fn write_playback<T>(
     samples: &[f32],
     cursor_frame: &AtomicUsize,
     is_playing: &AtomicBool,
+    gain_bits: &AtomicU32,
 ) where
     T: Sample + FromSample<f32>,
 {
@@ -576,10 +599,11 @@ fn write_playback<T>(
         return;
     }
 
+    let gain = f32::from_bits(gain_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let mut pos = cursor_frame.load(Ordering::Relaxed);
     for frame in out.chunks_exact_mut(ch) {
         let sample = if pos < samples.len() {
-            let s = samples[pos];
+            let s = samples[pos] * gain;
             pos += 1;
             s
         } else {

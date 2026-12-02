@@ -9,22 +9,23 @@ use gpui::{
     PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Task, Window,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use tokio::task::AbortHandle;
 use zerovc_core::api::UpdateProfileRequest;
+use zerovc_core::storage::LocalStore;
 use zerovc_core::types::{RegisteredGame, UserSettings, UserStatus};
 use zerovc_media::{AudioDeviceInfo, AudioInputConfig, MediaBridge};
 
-use crate::bridge::{ActiveModal, AppBridge};
-use crate::theme::{
-    avatar_circle, handle_text_input_key_with_clipboard, pill_badge, resolve_media_url,
-    status_color, status_label, svg_icon, svg_icon_button, BG_ACTIVE, BG_DARK, BG_DARKER,
-    BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED,
-    SPEAKING_GREEN, STREAMER_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+use crate::bridge::{ActiveModal, AppBridge, StreamerModeConfig, STREAMER_SETTINGS_KEY};
+use crate::dropdown::{DropdownOption, SelectDropdown};
+use crate::modals::image_crop::{
+    render_image_crop_overlay, CropKind, ImageCropResult, ImageCropState,
 };
+use crate::modals::unsaved_bar::{render_unsaved_changes_bar, UnsavedGuard};
+use crate::theme::{avatar_circle, banner_uri_for_size, handle_text_input_key_with_clipboard, pill_badge, resolve_media_url, status_color, status_label, svg_icon, svg_icon_button, ThemePalette, DND_RED, SPEAKING_GREEN, STREAMER_PURPLE};
 
-const STREAMER_SETTINGS_KEY: &str = "zerovc_streamer_mode_settings";
 const DEVICE_ID_STORAGE_KEY: &str = "zerovc_device_id";
+const VIDEO_DEVICE_STORAGE_KEY: &str = "zerovc_video_device";
 const MAX_BIO_CHARS: usize = 255;
 const MAX_PROFILE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 
@@ -141,71 +142,6 @@ impl SettingsTab {
             Self::Sessions => "sessions",
             Self::StreamerMode => "streamer",
             Self::RegisteredGames => "games",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StreamerModeConfig {
-    enabled: bool,
-    auto_detect: bool,
-    censor_usernames: bool,
-    hide_personal_data: bool,
-    hide_invite_links: bool,
-    disable_sounds: bool,
-    disable_notifications: bool,
-}
-
-impl StreamerModeConfig {
-    fn from_value(v: &Value) -> Self {
-        let mut cfg = Self::default();
-        if let Some(b) = v.get("enabled").and_then(Value::as_bool) {
-            cfg.enabled = b;
-        }
-        if let Some(b) = v.get("autoDetect").and_then(Value::as_bool) {
-            cfg.auto_detect = b;
-        }
-        if let Some(b) = v.get("censorUsernames").and_then(Value::as_bool) {
-            cfg.censor_usernames = b;
-        }
-        if let Some(b) = v.get("hidePersonalData").and_then(Value::as_bool) {
-            cfg.hide_personal_data = b;
-        }
-        if let Some(b) = v.get("hideInviteLinks").and_then(Value::as_bool) {
-            cfg.hide_invite_links = b;
-        }
-        if let Some(b) = v.get("disableSounds").and_then(Value::as_bool) {
-            cfg.disable_sounds = b;
-        }
-        if let Some(b) = v.get("disableNotifications").and_then(Value::as_bool) {
-            cfg.disable_notifications = b;
-        }
-        cfg
-    }
-
-    fn to_value(&self) -> Value {
-        json!({
-            "enabled": self.enabled,
-            "autoDetect": self.auto_detect,
-            "censorUsernames": self.censor_usernames,
-            "hidePersonalData": self.hide_personal_data,
-            "hideInviteLinks": self.hide_invite_links,
-            "disableSounds": self.disable_sounds,
-            "disableNotifications": self.disable_notifications,
-        })
-    }
-}
-
-impl Default for StreamerModeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            auto_detect: true,
-            censor_usernames: true,
-            hide_personal_data: true,
-            hide_invite_links: true,
-            disable_sounds: true,
-            disable_notifications: true,
         }
     }
 }
@@ -327,15 +263,27 @@ pub struct SettingsModal {
     bio_focus: FocusHandle,
     custom_status_focus: FocusHandle,
     is_saving_profile: bool,
-    is_uploading_image: bool,
     profile_feedback: Option<(bool, String)>,
+    unsaved_guard: UnsavedGuard,
+    pending_avatar: Option<ImageCropResult>,
+    pending_banner: Option<ImageCropResult>,
+    remove_avatar: bool,
+    remove_banner: bool,
+    crop_state: Option<(bool, ImageCropState)>,
 
     // Media devices & local video device choice
     devices: Vec<AudioDeviceInfo>,
     selected_video_device_id: String,
+    open_device_dropdown: Option<&'static str>,
 
     // Streamer mode local config
     streamer_cfg: StreamerModeConfig,
+
+    // Registered games add form
+    game_name_input: String,
+    game_exe_input: String,
+    game_name_focus: FocusHandle,
+    game_exe_focus: FocusHandle,
 
     // Keybinds
     keybinds: HashMap<&'static str, String>,
@@ -383,9 +331,13 @@ impl Focusable for SettingsModal {
 
 impl SettingsModal {
     pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
-        let (user_opt, core) = {
+        let (user_opt, core, streamer_cfg) = {
             let b = bridge.read(cx);
-            (b.snapshot.current_user.clone(), Arc::clone(&b.core))
+            (
+                b.snapshot.current_user.clone(),
+                Arc::clone(&b.core),
+                b.streamer_cfg.clone(),
+            )
         };
 
         let display_name_input = user_opt
@@ -405,12 +357,12 @@ impl SettingsModal {
             .map(|u| u.status)
             .unwrap_or(UserStatus::Online);
 
-        let streamer_cfg = core
+        let selected_video_device_id = core
             .store()
-            .get_setting(STREAMER_SETTINGS_KEY)
+            .get_setting(VIDEO_DEVICE_STORAGE_KEY)
             .ok()
             .flatten()
-            .map(|v| StreamerModeConfig::from_value(&v))
+            .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default();
 
         let mut keybinds = HashMap::new();
@@ -448,11 +400,21 @@ impl SettingsModal {
             bio_focus: cx.focus_handle(),
             custom_status_focus: cx.focus_handle(),
             is_saving_profile: false,
-            is_uploading_image: false,
             profile_feedback: None,
+            unsaved_guard: UnsavedGuard::new(),
+            pending_avatar: None,
+            pending_banner: None,
+            remove_avatar: false,
+            remove_banner: false,
+            crop_state: None,
             devices: Vec::new(),
-            selected_video_device_id: String::new(),
+            selected_video_device_id,
+            open_device_dropdown: None,
             streamer_cfg,
+            game_name_input: String::new(),
+            game_exe_input: String::new(),
+            game_name_focus: cx.focus_handle(),
+            game_exe_focus: cx.focus_handle(),
             keybinds,
             recording_shortcut: None,
             keybinds_feedback: None,
@@ -515,6 +477,7 @@ impl SettingsModal {
         // Optimistically reflect in bridge snapshot for snappy UI feedback
         self.bridge.update(cx, |b, cx| {
             b.snapshot.settings = next.clone();
+            crate::theme::set_active_palette(b.palette());
             cx.notify();
         });
 
@@ -554,6 +517,69 @@ impl SettingsModal {
         }));
     }
 
+    pub fn has_unsaved_changes(&self, cx: &Context<Self>) -> bool {
+        let user = self.bridge.read(cx).snapshot.current_user.as_ref();
+        let orig_display = user
+            .and_then(|u| u.display_name.as_deref())
+            .unwrap_or("")
+            .trim();
+        let orig_bio = user.and_then(|u| u.bio.as_deref()).unwrap_or("").trim();
+        let orig_custom_status = user
+            .and_then(|u| u.custom_status.as_deref())
+            .unwrap_or("")
+            .trim();
+        let orig_status = user.map(|u| u.status).unwrap_or(UserStatus::Online);
+
+        self.display_name_input.trim() != orig_display
+            || self.bio_input.trim() != orig_bio
+            || self.custom_status_input.trim() != orig_custom_status
+            || self.selected_status != orig_status
+            || self.pending_avatar.is_some()
+            || self.pending_banner.is_some()
+            || self.remove_avatar
+            || self.remove_banner
+    }
+
+    pub fn reset_profile_drafts(&mut self, cx: &mut Context<Self>) {
+        let user = self.bridge.read(cx).snapshot.current_user.clone();
+        self.display_name_input = user
+            .as_ref()
+            .and_then(|u| u.display_name.clone())
+            .unwrap_or_default();
+        self.bio_input = user
+            .as_ref()
+            .and_then(|u| u.bio.clone())
+            .unwrap_or_default();
+        self.custom_status_input = user
+            .as_ref()
+            .and_then(|u| u.custom_status.clone())
+            .unwrap_or_default();
+        self.selected_status = user
+            .as_ref()
+            .map(|u| u.status)
+            .unwrap_or(UserStatus::Online);
+        self.pending_avatar = None;
+        self.pending_banner = None;
+        self.remove_avatar = false;
+        self.remove_banner = false;
+        self.profile_feedback = None;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn attempt_close(&mut self, cx: &mut Context<Self>) {
+        if self.crop_state.is_some() {
+            self.crop_state = None;
+            cx.notify();
+            return;
+        }
+        if self.has_unsaved_changes(cx) {
+            self.unsaved_guard.trigger_shake(cx);
+            return;
+        }
+        self.bridge.update(cx, |b, cx| b.close_modal(cx));
+    }
+
     fn save_profile(&mut self, cx: &mut Context<Self>) {
         if self.is_saving_profile {
             return;
@@ -567,7 +593,12 @@ impl SettingsModal {
             (Arc::clone(&b.core), b.rt.clone())
         };
 
-        let req = UpdateProfileRequest {
+        let pending_avatar = self.pending_avatar.clone();
+        let pending_banner = self.pending_banner.clone();
+        let remove_avatar = self.remove_avatar && pending_avatar.is_none();
+        let remove_banner = self.remove_banner && pending_banner.is_none();
+
+        let mut req = UpdateProfileRequest {
             display_name: Some(self.display_name_input.trim().to_string()),
             bio: Some(self.bio_input.trim().to_string()),
             custom_status: Some(self.custom_status_input.trim().to_string()),
@@ -576,6 +607,29 @@ impl SettingsModal {
         };
 
         let task = rt.spawn(async move {
+            if let Some(av) = pending_avatar {
+                let filename = av.filename("avatar");
+                let uploaded = core
+                    .api()
+                    .upload_avatar(av.png_bytes, &filename, av.mime_type)
+                    .await
+                    .map_err(|e| format!("Falha no upload do avatar: {e}"))?;
+                req.avatar_url = Some(uploaded.url);
+            } else if remove_avatar {
+                req.avatar_url = Some(String::new());
+            }
+            if let Some(bn) = pending_banner {
+                let filename = bn.filename("banner");
+                let uploaded = core
+                    .api()
+                    .upload_banner(bn.png_bytes, &filename, bn.mime_type)
+                    .await
+                    .map_err(|e| format!("Falha no upload do banner: {e}"))?;
+                req.banner_url = Some(uploaded.url);
+            } else if remove_banner {
+                req.banner_url = Some(String::new());
+            }
+
             core.api()
                 .update_profile(&req)
                 .await
@@ -594,6 +648,10 @@ impl SettingsModal {
                 modal.is_saving_profile = false;
                 match res {
                     Ok(Ok(())) => {
+                        modal.pending_avatar = None;
+                        modal.pending_banner = None;
+                        modal.remove_avatar = false;
+                        modal.remove_banner = false;
                         modal.profile_feedback =
                             Some((true, "Perfil atualizado com sucesso.".to_string()));
                         modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
@@ -610,10 +668,7 @@ impl SettingsModal {
         }));
     }
 
-    fn pick_and_upload_profile_image(&mut self, is_banner: bool, cx: &mut Context<Self>) {
-        if self.is_uploading_image {
-            return;
-        }
+    fn pick_profile_image(&mut self, is_banner: bool, cx: &mut Context<Self>) {
         self.profile_feedback = None;
         let prompt = if is_banner {
             "Selecionar banner do perfil"
@@ -627,66 +682,32 @@ impl SettingsModal {
             prompt: Some(prompt.into()),
         });
 
-        let (core, rt) = {
-            let b = self.bridge.read(cx);
-            (Arc::clone(&b.core), b.rt.clone())
-        };
-
+        let rt = self.bridge.read(cx).rt.clone();
         let task = rt.spawn(async move {
             let paths = rx
                 .await
                 .map_err(|_| "Seleção de arquivo cancelada.".to_string())?
                 .map_err(|e| format!("Falha ao abrir seletor de arquivos: {e}"))?;
             let Some(path) = paths.and_then(|v| v.into_iter().next()) else {
-                return Ok::<bool, String>(false);
+                return Ok::<Option<std::path::PathBuf>, String>(None);
             };
-            let mime = guess_image_mime(&path)?;
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("image.png")
-                .to_string();
-            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path))
-                .await
-                .map_err(|e| format!("Erro ao ler arquivo: {e}"))?
-                .map_err(|e| format!("Não foi possível ler a imagem: {e}"))?;
+            let _ = guess_image_mime(&path)?;
+            let meta = tokio::task::spawn_blocking({
+                let p = path.clone();
+                move || std::fs::metadata(&p)
+            })
+            .await
+            .map_err(|e| format!("Erro ao verificar arquivo: {e}"))?
+            .map_err(|e| format!("Não foi possível ler a imagem: {e}"))?;
 
-            if bytes.is_empty() {
+            if meta.len() == 0 {
                 return Err("O arquivo selecionado está vazio.".to_string());
             }
-            if bytes.len() > MAX_PROFILE_IMAGE_BYTES {
+            if meta.len() > MAX_PROFILE_IMAGE_BYTES as u64 {
                 return Err("A imagem excede o limite de 10 MB.".to_string());
             }
-
-            let uploaded = if is_banner {
-                core.api().upload_banner(bytes, &filename, mime).await
-            } else {
-                core.api().upload_avatar(bytes, &filename, mime).await
-            }
-            .map_err(|e| format!("Falha no upload: {e}"))?;
-
-            let req = if is_banner {
-                UpdateProfileRequest {
-                    banner_url: Some(uploaded.url),
-                    ..Default::default()
-                }
-            } else {
-                UpdateProfileRequest {
-                    avatar_url: Some(uploaded.url),
-                    ..Default::default()
-                }
-            };
-            core.api()
-                .update_profile(&req)
-                .await
-                .map_err(|e| format!("Falha ao atualizar perfil: {e}"))?;
-            let _ = core.hydrate().await;
-            Ok(true)
+            Ok(Some(path))
         });
-
-        self.is_uploading_image = true;
-        cx.notify();
 
         let gen = self.upload_slot.begin(Some(task.abort_handle()));
         self.upload_slot.task = Some(cx.spawn(async move |this, cx| {
@@ -695,15 +716,17 @@ impl SettingsModal {
                 if !modal.upload_slot.finish(gen) {
                     return;
                 }
-                modal.is_uploading_image = false;
                 match res {
-                    Ok(Ok(true)) => {
-                        let label = if is_banner { "Banner" } else { "Avatar" };
-                        modal.profile_feedback =
-                            Some((true, format!("{label} atualizado com sucesso.")));
-                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    Ok(Ok(Some(path))) => {
+                        let kind = if is_banner {
+                            CropKind::Banner
+                        } else {
+                            CropKind::Avatar
+                        };
+                        let crop = ImageCropState::for_kind(path, kind);
+                        modal.crop_state = Some((is_banner, crop));
                     }
-                    Ok(Ok(false)) => {}
+                    Ok(Ok(None)) => {}
                     Ok(Err(err)) => {
                         modal.profile_feedback = Some((false, err));
                     }
@@ -958,6 +981,9 @@ impl SettingsModal {
     fn save_streamer_cfg(&mut self, cfg: StreamerModeConfig, cx: &mut Context<Self>) {
         self.streamer_cfg = cfg.clone();
         self.settings_error = None;
+        self.bridge.update(cx, |b, cx| {
+            b.set_streamer_cfg(cfg.clone(), cx);
+        });
         cx.notify();
 
         let (core, rt) = {
@@ -987,30 +1013,17 @@ impl SettingsModal {
         }));
     }
 
-    fn toggle_registered_game(&mut self, game_id: String, enabled: bool, cx: &mut Context<Self>) {
-        self.settings_error = None;
+    fn run_games_store_op<F>(&mut self, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&LocalStore) -> Result<(), String> + Send + 'static,
+    {
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
         };
 
-        // Optimistic update on snapshot list
-        self.bridge.update(cx, |b, cx| {
-            if let Some(game) = b
-                .snapshot
-                .registered_games
-                .iter_mut()
-                .find(|g| g.id == game_id)
-            {
-                game.enabled = enabled;
-            }
-            cx.notify();
-        });
-
         let task = rt.spawn(async move {
-            core.store()
-                .set_game_enabled(&game_id, enabled)
-                .map_err(|e| e.to_string())?;
+            op(core.store())?;
             core.store().list_games().map_err(|e| e.to_string())
         });
 
@@ -1025,8 +1038,7 @@ impl SettingsModal {
                 match res {
                     Ok(Ok(games)) => {
                         modal.bridge.update(cx, |b, cx| {
-                            b.snapshot.registered_games = games;
-                            cx.notify();
+                            b.set_registered_games(games, cx);
                         });
                         cx.notify();
                     }
@@ -1041,6 +1053,71 @@ impl SettingsModal {
                 }
             });
         }));
+    }
+
+    fn toggle_registered_game(&mut self, game_id: String, enabled: bool, cx: &mut Context<Self>) {
+        self.settings_error = None;
+        self.bridge.update(cx, |b, cx| {
+            let mut next = b.snapshot.registered_games.clone();
+            if let Some(game) = next.iter_mut().find(|g| g.id == game_id) {
+                game.enabled = enabled;
+            }
+            b.set_registered_games(next, cx);
+        });
+
+        self.run_games_store_op(
+            move |store| store.set_game_enabled(&game_id, enabled).map_err(|e| e.to_string()),
+            cx,
+        );
+    }
+
+    fn add_registered_game(&mut self, cx: &mut Context<Self>) {
+        let name = self.game_name_input.trim().to_string();
+        if name.is_empty() {
+            self.settings_error = Some("Informe o nome do jogo.".to_string());
+            cx.notify();
+            return;
+        }
+        let exe = self.game_exe_input.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let game = RegisteredGame {
+            id: format!("custom-{now_ms}"),
+            name,
+            executable: if exe.is_empty() { None } else { Some(exe) },
+            last_played: now_ms,
+            enabled: true,
+            is_verified: false,
+            icon_url: None,
+        };
+
+        self.settings_error = None;
+        self.game_name_input.clear();
+        self.game_exe_input.clear();
+        let optimistic = game.clone();
+        self.bridge.update(cx, |b, cx| {
+            let mut next = b.snapshot.registered_games.clone();
+            next.insert(0, optimistic);
+            b.set_registered_games(next, cx);
+        });
+
+        self.run_games_store_op(
+            move |store| store.upsert_game(&game).map_err(|e| e.to_string()),
+            cx,
+        );
+    }
+
+    fn remove_registered_game(&mut self, game_id: String, cx: &mut Context<Self>) {
+        self.settings_error = None;
+        self.bridge.update(cx, |b, cx| {
+            let mut next = b.snapshot.registered_games.clone();
+            next.retain(|g| g.id != game_id);
+            b.set_registered_games(next, cx);
+        });
+
+        self.run_games_store_op(
+            move |store| store.remove_game(&game_id).map_err(|e| e.to_string()),
+            cx,
+        );
     }
 
     fn select_audio_device(&mut self, kind: &str, device_id: String, cx: &mut Context<Self>) {
@@ -1068,10 +1145,16 @@ impl SettingsModal {
             }
             "videoinput" => {
                 self.selected_video_device_id = device_id;
+                let core = Arc::clone(&self.bridge.read(cx).core);
                 cx.notify();
                 (
                     2,
-                    rt.spawn(async move { media.set_video_device(dev_clone).await }),
+                    rt.spawn(async move {
+                        core.store()
+                            .set_setting(VIDEO_DEVICE_STORAGE_KEY, &Value::String(dev_clone.clone()))
+                            .map_err(|e| e.to_string())?;
+                        media.set_video_device(dev_clone).await
+                    }),
                 )
             }
             _ => return,
@@ -1096,7 +1179,7 @@ impl SettingsModal {
 
     fn section_title(title: impl Into<SharedString>) -> Div {
         div()
-            .text_color(rgb(TEXT_MUTED))
+            .text_color(rgb(crate::theme::active_palette().text_muted))
             .text_xs()
             .font_weight(FontWeight::BOLD)
             .child(title.into())
@@ -1113,9 +1196,9 @@ impl SettingsModal {
         div()
             .p(px(12.0))
             .rounded(px(8.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -1128,14 +1211,14 @@ impl SettingsModal {
                     .gap(px(2.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_sm()
                             .font_weight(FontWeight::MEDIUM)
                             .child(title.into()),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .child(subtitle.into()),
                     ),
@@ -1151,7 +1234,7 @@ impl SettingsModal {
                     .bg(if checked {
                         rgb(SPEAKING_GREEN)
                     } else {
-                        rgb(BG_ACTIVE)
+                        rgb(crate::theme::active_palette().bg_active)
                     })
                     .flex()
                     .items_center()
@@ -1161,7 +1244,7 @@ impl SettingsModal {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         on_toggle(this, cx);
                     }))
-                    .child(div().w(px(20.0)).h(px(20.0)).rounded_full().bg(rgb(TEXT_PRIMARY))),
+                    .child(div().w(px(20.0)).h(px(20.0)).rounded_full().bg(rgb(crate::theme::active_palette().text_primary))),
             )
     }
 
@@ -1179,16 +1262,16 @@ impl SettingsModal {
         div()
             .p(px(12.0))
             .rounded(px(8.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(12.0))
             .child(
                 div()
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .child(title.into()),
@@ -1204,21 +1287,21 @@ impl SettingsModal {
                             .w(px(28.0))
                             .h(px(28.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| on_dec(this, cx)))
-                            .child(svg_icon("icons/minus.svg", 14.0, rgb(TEXT_PRIMARY))),
+                            .child(svg_icon("icons/minus.svg", 14.0, rgb(crate::theme::active_palette().text_primary))),
                     )
                     .child(
                         div()
                             .min_w(px(56.0))
                             .text_center()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(value_label.into()),
@@ -1229,15 +1312,15 @@ impl SettingsModal {
                             .w(px(28.0))
                             .h(px(28.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| on_inc(this, cx)))
-                            .child(svg_icon("icons/plus.svg", 14.0, rgb(TEXT_PRIMARY))),
+                            .child(svg_icon("icons/plus.svg", 14.0, rgb(crate::theme::active_palette().text_primary))),
                     ),
             )
     }
@@ -1273,21 +1356,21 @@ impl SettingsModal {
                     .h(px(38.0))
                     .px(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKEST))
+                    .bg(rgb(crate::theme::active_palette().bg_darkest))
                     .border_1()
                     .border_color(if is_focused {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
                     .overflow_hidden()
                     .flex()
                     .items_center()
                     .text_sm()
                     .text_color(if is_empty {
-                        rgb(TEXT_MUTED)
+                        rgb(crate::theme::active_palette().text_muted)
                     } else {
-                        rgb(TEXT_PRIMARY)
+                        rgb(crate::theme::active_palette().text_primary)
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -1319,24 +1402,28 @@ impl SettingsModal {
                     .py(px(7.0))
                     .rounded(px(6.0))
                     .bg(if is_active {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgb(BG_DARKER)
+                        rgb(crate::theme::active_palette().bg_darker)
                     })
                     .border_1()
                     .border_color(if is_active {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
                     .hover(|s| {
                         if is_active {
-                            s.bg(rgb(BRAND_HOVER))
+                            s.bg(rgb(crate::theme::active_palette().brand_hover))
                         } else {
-                            s.bg(rgb(BG_HOVER))
+                            s.bg(rgb(crate::theme::active_palette().bg_hover))
                         }
                     })
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(if is_active {
+                        rgb(0xffffff)
+                    } else {
+                        rgb(crate::theme::active_palette().text_primary)
+                    })
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
@@ -1357,98 +1444,65 @@ impl SettingsModal {
         selected_id: &str,
         cx: &mut Context<Self>,
     ) -> Div {
-        let filtered: Vec<&AudioDeviceInfo> =
-            self.devices.iter().filter(|d| d.kind == kind).collect();
-
-        let mut list = div().flex().flex_col().gap(px(6.0)).child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(Self::section_title(title)),
-        );
-
-        let is_default = selected_id.is_empty() || selected_id == "default";
-        let default_id: SharedString = format!("{id_prefix}-default").into();
-        list = list.child(
-            div()
-                .id(default_id)
-                .px(px(12.0))
-                .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(if is_default {
-                    rgb(BG_ACTIVE)
-                } else {
-                    rgb(BG_DARKER)
-                })
-                .border_1()
-                .border_color(if is_default {
-                    rgb(BRAND)
-                } else {
-                    rgba(BORDER_SUBTLE)
-                })
-                .hover(|s| s.bg(rgb(BG_HOVER)))
-                .text_color(rgb(TEXT_PRIMARY))
-                .text_xs()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_audio_device(kind, String::new(), cx);
-                }))
-                .child("Padrão do Sistema"),
-        );
-
-        for (idx, dev) in filtered.iter().enumerate() {
-            let active = dev.device_id == selected_id;
-            let dev_id = dev.device_id.clone();
-            let row_id: SharedString = format!("{id_prefix}-{idx}").into();
-            list = list.child(
-                div()
-                    .id(row_id)
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(if active {
-                        rgb(BG_ACTIVE)
-                    } else {
-                        rgb(BG_DARKER)
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        rgb(BRAND)
-                    } else {
-                        rgba(BORDER_SUBTLE)
-                    })
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
-                    .truncate()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_audio_device(kind, dev_id.clone(), cx);
-                    }))
-                    .child(dev.label.clone()),
-            );
+        let palette = self.bridge.read(cx).palette();
+        let mut options = vec![DropdownOption::new("", "Padrão do Sistema")];
+        for dev in self.devices.iter().filter(|d| d.kind == kind) {
+            options.push(DropdownOption::new(dev.device_id.clone(), dev.label.clone()));
         }
 
-        if filtered.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_xs()
-                    .child("Nenhum dispositivo adicional detectado."),
-            );
-        }
+        let is_open = self.open_device_dropdown == Some(id_prefix);
+        let entity = cx.entity().clone();
+        let entity_open = entity.clone();
+        let entity_close = entity.clone();
+        let entity_select = entity;
 
-        list
+        let dropdown = SelectDropdown::new(id_prefix, options, selected_id, is_open, palette)
+            .placeholder("Padrão do Sistema")
+            .menu_width(480.0)
+            .on_open(move |_, cx| {
+                entity_open.update(cx, |this, cx| {
+                    this.open_device_dropdown = Some(id_prefix);
+                    cx.notify();
+                });
+            })
+            .on_close(move |_, cx| {
+                entity_close.update(cx, |this, cx| {
+                    if this.open_device_dropdown == Some(id_prefix) {
+                        this.open_device_dropdown = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .on_select(move |dev_id, _, cx| {
+                entity_select.update(cx, |this, cx| {
+                    this.open_device_dropdown = None;
+                    this.select_audio_device(kind, dev_id, cx);
+                });
+            })
+            .render();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(Self::section_title(title))
+            .child(dropdown)
     }
 
     // ---- Tab Renderers ----
 
     fn render_account_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let user = self.bridge.read(cx).snapshot.current_user.clone();
-        let streamer_hide =
-            (self.bridge.read(cx).is_streamer_mode() || self.streamer_cfg.enabled)
-                && self.streamer_cfg.hide_personal_data;
+        let (user, palette, base_url, is_streamer) = {
+            let b = self.bridge.read(cx);
+            (
+                b.snapshot.current_user.clone(),
+                b.palette(),
+                b.base_url.clone(),
+                b.is_streamer_mode(),
+            )
+        };
+        let streamer_hide = is_streamer && self.streamer_cfg.hide_personal_data;
 
         let display_name_preview = if !self.display_name_input.trim().is_empty() {
             self.display_name_input.trim().to_string()
@@ -1473,125 +1527,190 @@ impl SettingsModal {
                 }
             })
             .unwrap_or_else(|| "Sem e-mail vinculado".to_string());
-        let avatar_url = user.as_ref().and_then(|u| u.avatar_url.clone());
+        let avatar_url = user
+            .as_ref()
+            .and_then(|u| u.avatar_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let banner_url = user
             .as_ref()
             .and_then(|u| u.banner_url.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(|raw| resolve_media_url(&self.bridge.read(cx).base_url, raw));
+            .map(|raw| resolve_media_url(&base_url, raw));
         let bio_len = self.bio_input.chars().count();
 
-        let mut profile_card = div()
-            .rounded(px(10.0))
-            .bg(rgb(BG_DARKER))
-            .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+        let mut banner_box = div()
+            .id("settings-account-banner-trigger")
+            .group("account-banner")
+            .relative()
+            .w_full()
+            .h(px(96.0))
+            .rounded_t(px(9.0))
+            .bg(rgb(palette.brand))
             .overflow_hidden()
-            .flex()
-            .flex_col();
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pick_profile_image(true, cx);
+            }));
 
-        if let Some(banner_src) = banner_url {
-            profile_card = profile_card.child(
-                div().w_full().h(px(84.0)).bg(rgb(BG_DARKEST)).child(
-                    img(banner_src)
-                        .size_full()
-                        .object_fit(ObjectFit::Cover),
-                ),
+        if let Some(ref pending) = self.pending_banner {
+            banner_box = banner_box.child(
+                img(pending.temp_path.clone())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded_t(px(9.0))
+                    .object_fit(ObjectFit::Fill),
             );
+        } else if !self.remove_banner {
+            if let Some(banner_src) = banner_url {
+                let sized_banner = banner_uri_for_size(&banner_src, 520.0, 96.0);
+                banner_box = banner_box.child(
+                    img(sized_banner)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded_t(px(9.0))
+                        .object_fit(ObjectFit::Fill),
+                );
+            }
         }
 
-        profile_card = profile_card.child(
+        banner_box = banner_box.child(
             div()
-                .p(px(14.0))
+                .absolute()
+                .inset_0()
+                .rounded_t(px(9.0))
+                .bg(rgba(0x00000055))
+                .opacity(0.0)
+                .group_hover("account-banner", |s| s.opacity(1.0))
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(12.0))
+                .justify_center()
                 .child(
                     div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(999.0))
+                        .bg(rgba(0x00000088))
                         .flex()
                         .items_center()
-                        .gap(px(14.0))
-                        .min_w_0()
-                        .flex_1()
-                        .child(avatar_circle(
-                            &display_name_preview,
-                            avatar_url.as_deref(),
-                            56.0,
-                            false,
-                            Some(self.selected_status),
-                        ))
+                        .gap(px(6.0))
+                        .child(svg_icon("icons/pencil.svg", 14.0, rgb(0xffffff)))
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .child(
-                                    div()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .text_base()
-                                        .font_weight(FontWeight::BOLD)
-                                        .truncate()
-                                        .child(display_name_preview),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .text_xs()
-                                        .truncate()
-                                        .child(format!("@{username} • {email_text}")),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .id("settings-change-avatar")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(BG_ELEVATED))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(0xffffff))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_and_upload_profile_image(false, cx);
-                                }))
-                                .child(if self.is_uploading_image {
-                                    "Enviando..."
-                                } else {
-                                    "Alterar Avatar"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("settings-change-banner")
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(BG_ELEVATED))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.pick_and_upload_profile_image(true, cx);
-                                }))
                                 .child("Alterar Banner"),
                         ),
                 ),
         );
+
+        let mut avatar_trigger = div()
+            .id("settings-account-avatar-trigger")
+            .group("account-avatar")
+            .relative()
+            .w(px(72.0))
+            .h(px(72.0))
+            .rounded_full()
+            .p(px(4.0))
+            .bg(rgb(palette.bg_darker))
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.pick_profile_image(false, cx);
+            }));
+
+        if let Some(ref pending) = self.pending_avatar {
+            avatar_trigger = avatar_trigger.child(
+                div()
+                    .size_full()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .child(
+                        img(pending.temp_path.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            );
+        } else {
+            let effective_avatar = if self.remove_avatar {
+                None
+            } else {
+                avatar_url.as_deref()
+            };
+            avatar_trigger = avatar_trigger.child(avatar_circle(
+                &display_name_preview,
+                effective_avatar,
+                64.0,
+                false,
+                Some(self.selected_status),
+            ));
+        }
+
+        avatar_trigger = avatar_trigger.child(
+            div()
+                .absolute()
+                .inset(px(4.0))
+                .rounded_full()
+                .bg(rgba(0x00000077))
+                .opacity(0.0)
+                .group_hover("account-avatar", |s| s.opacity(1.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(svg_icon("icons/pencil.svg", 18.0, rgb(0xffffff))),
+        );
+
+        let profile_card = div()
+            .w_full()
+            .rounded(px(10.0))
+            .bg(rgb(palette.bg_darker))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(banner_box)
+            .child(
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .pb(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .mt(px(-40.0))
+                            .flex()
+                            .items_end()
+                            .child(avatar_trigger),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.text_primary))
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(display_name_preview),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.text_muted))
+                                    .text_xs()
+                                    .child(format!("@{username} • {email_text}")),
+                            ),
+                    ),
+            );
 
         let mut col = div()
             .flex()
@@ -1624,20 +1743,20 @@ impl SettingsModal {
                                     .py(px(6.0))
                                     .rounded(px(6.0))
                                     .bg(if active {
-                                        rgb(BG_ACTIVE)
+                                        rgb(crate::theme::active_palette().bg_active)
                                     } else {
-                                        rgb(BG_DARKER)
+                                        rgb(crate::theme::active_palette().bg_darker)
                                     })
                                     .border_1()
                                     .border_color(if active {
-                                        rgb(BRAND)
+                                        rgb(crate::theme::active_palette().brand)
                                     } else {
-                                        rgba(BORDER_SUBTLE)
+                                        rgba(crate::theme::active_palette().border_subtle)
                                     })
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_xs()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1746,7 +1865,7 @@ impl SettingsModal {
                             .text_color(if bio_len >= MAX_BIO_CHARS {
                                 rgb(DND_RED)
                             } else {
-                                rgb(TEXT_MUTED)
+                                rgb(crate::theme::active_palette().text_muted)
                             })
                             .child(format!("{bio_len}/{MAX_BIO_CHARS}")),
                     ),
@@ -1785,9 +1904,9 @@ impl SettingsModal {
                         .px(px(16.0))
                         .h(px(36.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BRAND))
-                        .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(crate::theme::active_palette().brand))
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
@@ -1811,7 +1930,7 @@ impl SettingsModal {
                         .rounded(px(8.0))
                         .bg(rgb(DND_RED))
                         .hover(|s| s.opacity(0.9))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
@@ -1853,9 +1972,9 @@ impl SettingsModal {
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|st| st.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .text_xs()
                             .flex()
                             .items_center()
@@ -1864,7 +1983,7 @@ impl SettingsModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_devices(cx);
                             }))
-                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(crate::theme::active_palette().text_secondary)))
                             .child("Atualizar Dispositivos"),
                     ),
             )
@@ -2033,7 +2152,9 @@ impl SettingsModal {
 
     fn render_appearance_tab(&mut self, cx: &mut Context<Self>) -> Div {
         let s = self.current_settings(cx);
+        let palette = self.bridge.read(cx).palette();
         let is_compact = s.chat_density == "compact";
+        let font_px = s.chat_font_size.clamp(11, 22) as f32;
         let animations_enabled = !s.reduced_motion;
         let zoom_pct = s.ui_zoom.round() as i32;
         let theme_idx = match s.theme.as_str() {
@@ -2061,17 +2182,17 @@ impl SettingsModal {
                     .py(px(7.0))
                     .rounded(px(8.0))
                     .bg(if is_selected {
-                        rgb(BG_ACTIVE)
+                        rgb(crate::theme::active_palette().bg_active)
                     } else {
-                        rgb(BG_DARKER)
+                        rgb(crate::theme::active_palette().bg_darker)
                     })
                     .border_1()
                     .border_color(if is_selected {
                         rgb(hex)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
-                    .hover(|st| st.bg(rgb(BG_HOVER)))
+                    .hover(|st| st.bg(rgb(crate::theme::active_palette().bg_hover)))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -2091,12 +2212,12 @@ impl SettingsModal {
                             .items_center()
                             .justify_center()
                             .when(is_selected, |d| {
-                                d.child(svg_icon("icons/check.svg", 11.0, rgb(TEXT_PRIMARY)))
+                                d.child(svg_icon("icons/check.svg", 11.0, rgb(0xffffff)))
                             }),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(if is_selected {
                                 FontWeight::SEMIBOLD
@@ -2218,6 +2339,117 @@ impl SettingsModal {
                 },
                 cx,
             ))
+            .child(Self::section_title("PRÉVIA DE APARÊNCIA"))
+            .child(Self::render_appearance_preview(palette, is_compact, font_px))
+    }
+
+    fn render_appearance_preview(palette: ThemePalette, is_compact: bool, font_px: f32) -> Div {
+        let render_msg = |author: &'static str, time: &'static str, body: &'static str, highlight: bool| -> Div {
+            if is_compact {
+                div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .hover(|st| st.bg(rgb(palette.bg_hover)))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.text_muted))
+                            .text_size(px((font_px - 3.0).max(10.0)))
+                            .child(time),
+                    )
+                    .child(
+                        div()
+                            .text_color(if highlight {
+                                rgb(palette.brand)
+                            } else {
+                                rgb(palette.text_primary)
+                            })
+                            .text_size(px(font_px))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{author}:")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(rgb(palette.text_primary))
+                            .text_size(px(font_px))
+                            .child(body),
+                    )
+            } else {
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .hover(|st| st.bg(rgb(palette.bg_hover)))
+                    .flex()
+                    .items_start()
+                    .gap(px(10.0))
+                    .child(avatar_circle(author, None, 34.0, false, None))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_color(if highlight {
+                                                rgb(palette.brand)
+                                            } else {
+                                                rgb(palette.text_primary)
+                                            })
+                                            .text_size(px(font_px))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(author),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(palette.text_muted))
+                                            .text_size(px((font_px - 3.0).max(10.0)))
+                                            .child(format!("Hoje às {time}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.text_primary))
+                                    .text_size(px(font_px))
+                                    .child(body),
+                            ),
+                    )
+            }
+        };
+
+        div()
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(rgb(palette.bg_dark))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(if is_compact { 2.0 } else { 8.0 }))
+            .child(render_msg(
+                "Ana",
+                "10:24",
+                "Oi! Esse é o visual do chat com o tema e densidade atuais.",
+                false,
+            ))
+            .child(render_msg(
+                "ZeroVC",
+                "10:25",
+                "Fonte, cor de destaque e espaçamento atualizam em tempo real!",
+                true,
+            ))
     }
 
     fn render_privacy_tab(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2238,7 +2470,7 @@ impl SettingsModal {
             .and_then(|u| u.e2ee_backup_enabled)
             .unwrap_or(false);
         let dm_idx = match settings.dm_privacy.as_str() {
-            "friends" => 1u8,
+            "friends_only" | "friends" => 1u8,
             "none" => 2u8,
             _ => 0u8,
         };
@@ -2296,7 +2528,7 @@ impl SettingsModal {
                 |this, idx, cx| {
                     let mut next = this.current_settings(cx);
                     next.dm_privacy = match idx {
-                        1 => "friends",
+                        1 => "friends_only",
                         2 => "none",
                         _ => "everyone",
                     }
@@ -2310,9 +2542,9 @@ impl SettingsModal {
                 div()
                     .p(px(14.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -2323,20 +2555,20 @@ impl SettingsModal {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Chave de Recuperação & Backup E2EE"),
                             )
                             .child(if backup_enabled {
-                                pill_badge("Backup Ativo", SPEAKING_GREEN, TEXT_PRIMARY)
+                                pill_badge("Backup Ativo", SPEAKING_GREEN, crate::theme::active_palette().text_primary)
                             } else {
-                                pill_badge("Configurar", BG_ACTIVE, TEXT_SECONDARY)
+                                pill_badge("Configurar", crate::theme::active_palette().bg_active, crate::theme::active_palette().text_secondary)
                             }),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .child("Gere uma nova chave de recuperação (ZVC-...) ou restaure seu histórico criptografado a partir do backup na nuvem."),
                     )
@@ -2346,9 +2578,9 @@ impl SettingsModal {
                             .h(px(36.0))
                             .px(px(14.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -2487,7 +2719,7 @@ impl SettingsModal {
                     .p(px(12.0))
                     .rounded(px(8.0))
                     .bg(rgb(STREAMER_PURPLE))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .child(format!(
@@ -2584,7 +2816,7 @@ impl SettingsModal {
             ))
     }
 
-    fn render_registered_games_tab(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_registered_games_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let (games, detected): (Vec<RegisteredGame>, Option<String>) = {
             let b = self.bridge.read(cx);
             (
@@ -2600,7 +2832,7 @@ impl SettingsModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
                     .border_color(rgb(SPEAKING_GREEN))
                     .flex()
@@ -2620,15 +2852,109 @@ impl SettingsModal {
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(active_name),
                             ),
                     )
-                    .child(pill_badge("Detectado", SPEAKING_GREEN, TEXT_PRIMARY)),
+                    .child(pill_badge("Detectado", SPEAKING_GREEN, crate::theme::active_palette().text_primary)),
             );
         }
+
+        col = col.child(
+            div()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(rgb(crate::theme::active_palette().bg_darker))
+                .border_1()
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(Self::section_title("ADICIONAR JOGO"))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(10.0))
+                        .child(
+                            div().flex_1().child(Self::text_field(
+                                "reg-game-name",
+                                "NOME DO JOGO",
+                                "Ex: Valorant",
+                                &self.game_name_input,
+                                &self.game_name_focus.clone(),
+                                window,
+                                |this, ev, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        return;
+                                    }
+                                    let clipboard =
+                                        cx.read_from_clipboard().and_then(|item| item.text());
+                                    if handle_text_input_key_with_clipboard(
+                                        &mut this.game_name_input,
+                                        ev,
+                                        64,
+                                        clipboard.as_deref(),
+                                    ) {
+                                        this.add_registered_game(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
+                        )
+                        .child(
+                            div().flex_1().child(Self::text_field(
+                                "reg-game-exe",
+                                "EXECUTÁVEL / PROCESSO",
+                                "Ex: valorant.exe",
+                                &self.game_exe_input,
+                                &self.game_exe_focus.clone(),
+                                window,
+                                |this, ev, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        return;
+                                    }
+                                    let clipboard =
+                                        cx.read_from_clipboard().and_then(|item| item.text());
+                                    if handle_text_input_key_with_clipboard(
+                                        &mut this.game_exe_input,
+                                        ev,
+                                        96,
+                                        clipboard.as_deref(),
+                                    ) {
+                                        this.add_registered_game(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
+                        ),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        div()
+                            .id("reg-game-add-btn")
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.add_registered_game(cx);
+                            }))
+                            .child("Adicionar jogo"),
+                    ),
+                ),
+        );
 
         col = col.child(Self::section_title("JOGOS REGISTRADOS"));
 
@@ -2637,10 +2963,10 @@ impl SettingsModal {
                 div()
                     .p(px(16.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .text_color(rgb(TEXT_MUTED))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Nenhum jogo registrado ainda. Os jogos detectados automaticamente aparecerão aqui."),
             );
@@ -2648,8 +2974,10 @@ impl SettingsModal {
 
         for (idx, game) in games.into_iter().enumerate() {
             let gid = game.id.clone();
+            let gid_remove = game.id.clone();
             let next_enabled = !game.enabled;
             let row_id: SharedString = format!("reg-game-toggle-{idx}").into();
+            let remove_id: SharedString = format!("reg-game-remove-{idx}").into();
             let exe_text = game
                 .executable
                 .as_deref()
@@ -2661,9 +2989,9 @@ impl SettingsModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2681,42 +3009,56 @@ impl SettingsModal {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_primary))
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(game.name),
                                     )
                                     .when(game.is_verified, |d| {
-                                        d.child(pill_badge("Verificado", BRAND, TEXT_PRIMARY))
+                                        d.child(pill_badge("Verificado", crate::theme::active_palette().brand, crate::theme::active_palette().text_primary))
                                     }),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .text_xs()
                                     .child(exe_text),
                             ),
                     )
                     .child(
                         div()
-                            .id(row_id)
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(if game.enabled {
-                                rgb(SPEAKING_GREEN)
-                            } else {
-                                rgb(BG_ACTIVE)
-                            })
-                            .hover(|s| s.opacity(0.9))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_registered_game(gid.clone(), next_enabled, cx);
-                            }))
-                            .child(if game.enabled { "Ativado" } else { "Desativado" }),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id(row_id)
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if game.enabled {
+                                        rgb(SPEAKING_GREEN)
+                                    } else {
+                                        rgb(crate::theme::active_palette().bg_active)
+                                    })
+                                    .hover(|s| s.opacity(0.9))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_registered_game(gid.clone(), next_enabled, cx);
+                                    }))
+                                    .child(if game.enabled { "Ativado" } else { "Desativado" }),
+                            )
+                            .child(
+                                svg_icon_button(remove_id, "icons/x.svg", false, true).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.remove_registered_game(gid_remove.clone(), cx);
+                                    }),
+                                ),
+                            ),
                     ),
             );
         }
@@ -2732,7 +3074,7 @@ impl SettingsModal {
             .child(Self::section_title("ATALHOS DE TECLADO & PUSH-TO-TALK"))
             .child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Clique em um atalho para gravar uma nova combinação de teclas. Pressione Esc para cancelar a gravação."),
             );
@@ -2769,8 +3111,8 @@ impl SettingsModal {
                             .px(px(12.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Pressione uma tecla..."),
@@ -2790,11 +3132,11 @@ impl SettingsModal {
                         .px(px(12.0))
                         .py(px(6.0))
                         .rounded(px(6.0))
-                        .bg(rgb(BG_DARKEST))
+                        .bg(rgb(crate::theme::active_palette().bg_darkest))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .hover(|s| s.bg(rgb(BG_HOVER)).border_color(rgb(BRAND)))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).border_color(rgb(crate::theme::active_palette().brand)))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .cursor_pointer()
@@ -2813,8 +3155,8 @@ impl SettingsModal {
                             .w(px(30.0))
                             .h(px(30.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2827,7 +3169,7 @@ impl SettingsModal {
                                     cx,
                                 );
                             }))
-                            .child(svg_icon("icons/refresh-cw.svg", 14.0, rgb(TEXT_SECONDARY))),
+                            .child(svg_icon("icons/refresh-cw.svg", 14.0, rgb(crate::theme::active_palette().text_secondary))),
                     );
                 }
             }
@@ -2836,12 +3178,12 @@ impl SettingsModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
                     .border_color(if is_recording {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
                     .flex()
                     .items_center()
@@ -2855,14 +3197,14 @@ impl SettingsModal {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(def.title),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .text_xs()
                                     .child(def.description),
                             ),
@@ -2961,9 +3303,9 @@ impl SettingsModal {
                 div()
                     .p(px(14.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -2980,27 +3322,27 @@ impl SettingsModal {
                                     .child(svg_icon("icons/lock.svg", 14.0, rgb(SPEAKING_GREEN)))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_primary))
                                             .text_sm()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("ZeroVC Desktop (GPUI)"),
                                     ),
                             )
                             .child(if ws_connected {
-                                pill_badge("Conectado", SPEAKING_GREEN, TEXT_PRIMARY)
+                                pill_badge("Conectado", SPEAKING_GREEN, crate::theme::active_palette().text_primary)
                             } else {
-                                pill_badge("Desconectado", BG_ACTIVE, TEXT_SECONDARY)
+                                pill_badge("Desconectado", crate::theme::active_palette().bg_active, crate::theme::active_palette().text_secondary)
                             }),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .child(format!("ID do Dispositivo E2EE: {current_dev_label}")),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .text_xs()
                             .child(format!(
                                 "Servidor: {base_url} • Backup E2EE: {}",
@@ -3020,9 +3362,9 @@ impl SettingsModal {
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|st| st.bg(rgb(BG_HOVER)))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|st| st.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .text_xs()
                             .flex()
                             .items_center()
@@ -3031,7 +3373,7 @@ impl SettingsModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_sessions(cx);
                             }))
-                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(crate::theme::active_palette().text_secondary)))
                             .child(if self.sessions_loading {
                                 "Atualizando..."
                             } else {
@@ -3057,10 +3399,10 @@ impl SettingsModal {
                 div()
                     .p(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .text_color(rgb(TEXT_MUTED))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Carregando dispositivos E2EE..."),
             );
@@ -3071,10 +3413,10 @@ impl SettingsModal {
                 div()
                     .p(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .text_color(rgb(TEXT_MUTED))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Nenhum dispositivo E2EE adicional encontrado para esta conta."),
             );
@@ -3098,12 +3440,12 @@ impl SettingsModal {
             let mut row = div()
                 .p(px(12.0))
                 .rounded(px(8.0))
-                .bg(rgb(BG_DARKER))
+                .bg(rgb(crate::theme::active_palette().bg_darker))
                 .border_1()
                 .border_color(if is_current {
-                    rgb(BRAND)
+                    rgb(crate::theme::active_palette().brand)
                 } else {
-                    rgba(BORDER_SUBTLE)
+                    rgba(crate::theme::active_palette().border_subtle)
                 })
                 .flex()
                 .items_center()
@@ -3123,22 +3465,22 @@ impl SettingsModal {
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .truncate()
                                         .child(dev.id.clone()),
                                 )
                                 .when(is_current, |d| {
-                                    d.child(pill_badge("Este Dispositivo", BRAND, TEXT_PRIMARY))
+                                    d.child(pill_badge("Este Dispositivo", crate::theme::active_palette().brand, crate::theme::active_palette().text_primary))
                                 })
                                 .when(is_revoked, |d| {
-                                    d.child(pill_badge("Revogado", DND_RED, TEXT_PRIMARY))
+                                    d.child(pill_badge("Revogado", DND_RED, crate::theme::active_palette().text_primary))
                                 }),
                         )
                         .child(
                             div()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                 .text_xs()
                                 .truncate()
                                 .child(if dev.created_at.is_empty() {
@@ -3157,7 +3499,7 @@ impl SettingsModal {
                         .py(px(6.0))
                         .rounded(px(6.0))
                         .bg(rgba(0xda373c22))
-                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(crate::theme::active_palette().text_primary)))
                         .text_color(rgb(DND_RED))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -3186,12 +3528,15 @@ impl SettingsModal {
 
 impl Render for SettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.bridge.read(cx).palette();
+        let has_unsaved = self.has_unsaved_changes(cx);
+
         let mut nav = div()
             .w(px(220.0))
             .h_full()
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(palette.bg_darker))
             .border_r_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -3201,7 +3546,7 @@ impl Render for SettingsModal {
                 div()
                     .px(px(10.0))
                     .pb(px(8.0))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .child("CONFIGURAÇÕES"),
@@ -3218,21 +3563,21 @@ impl Render for SettingsModal {
                     .py(px(8.0))
                     .rounded(px(6.0))
                     .bg(if is_active {
-                        rgb(BG_ACTIVE)
+                        rgb(palette.bg_active)
                     } else {
                         rgba(0x00000000)
                     })
                     .hover(|s| {
                         if is_active {
-                            s.bg(rgb(BG_ACTIVE))
+                            s.bg(rgb(palette.bg_active))
                         } else {
-                            s.bg(rgb(BG_HOVER))
+                            s.bg(rgb(palette.bg_hover))
                         }
                     })
                     .text_color(if is_active {
-                        rgb(TEXT_PRIMARY)
+                        rgb(palette.text_primary)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgb(palette.text_secondary)
                     })
                     .text_xs()
                     .font_weight(if is_active {
@@ -3267,21 +3612,21 @@ impl Render for SettingsModal {
             SettingsTab::Preferences => self.render_preferences_tab(cx),
             SettingsTab::Sessions => self.render_sessions_tab(cx),
             SettingsTab::StreamerMode => self.render_streamer_mode_tab(cx),
-            SettingsTab::RegisteredGames => self.render_registered_games_tab(cx),
+            SettingsTab::RegisteredGames => self.render_registered_games_tab(window, cx),
         };
 
         let right_header = div()
             .h(px(54.0))
             .px(px(20.0))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
             .flex_shrink_0()
             .child(
                 div()
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_color(rgb(palette.text_primary))
                     .text_base()
                     .font_weight(FontWeight::BOLD)
                     .child(self.active_tab.label()),
@@ -3289,7 +3634,7 @@ impl Render for SettingsModal {
             .child(
                 svg_icon_button("settings-modal-close", "icons/x.svg", false, false).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                        this.attempt_close(cx);
                     }),
                 ),
             );
@@ -3299,7 +3644,8 @@ impl Render for SettingsModal {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.0));
+            .p(px(20.0))
+            .when(has_unsaved, |d| d.pb(px(80.0)));
 
         if let Some(err) = &self.settings_error {
             right_scroll = right_scroll.child(
@@ -3317,23 +3663,34 @@ impl Render for SettingsModal {
         right_scroll = right_scroll.child(body_content);
 
         let right_col = div()
+            .relative()
             .flex_1()
             .h_full()
             .min_w_0()
             .flex()
             .flex_col()
             .child(right_header)
-            .child(right_scroll);
+            .child(right_scroll)
+            .when(has_unsaved, |d| {
+                d.child(render_unsaved_changes_bar(
+                    &self.unsaved_guard,
+                    self.is_saving_profile,
+                    |this, _, cx| this.reset_profile_drafts(cx),
+                    |this, _, cx| this.save_profile(cx),
+                    cx,
+                ))
+            });
 
-        div()
+        let mut modal_card = div()
             .id("settings-modal-card")
+            .relative()
             .track_focus(&self.modal_focus)
             .w(px(800.0))
             .h(px(580.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(palette.bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .overflow_hidden()
             .flex()
             .flex_row()
@@ -3361,10 +3718,45 @@ impl Render for SettingsModal {
                 }
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                    if this.crop_state.is_some() {
+                        this.crop_state = None;
+                        cx.notify();
+                    } else if this.open_device_dropdown.is_some() {
+                        this.open_device_dropdown = None;
+                        cx.notify();
+                    } else {
+                        this.attempt_close(cx);
+                    }
                 }
             }))
             .child(nav)
-            .child(right_col)
+            .child(right_col);
+
+        if let Some((is_banner, ref crop_state)) = self.crop_state {
+            let crop_overlay = render_image_crop_overlay(
+                crop_state,
+                |this: &mut Self| this.crop_state.as_mut().map(|(_, s)| s),
+                |this, _, cx| {
+                    this.crop_state = None;
+                    cx.notify();
+                },
+                move |this, result, _, cx| {
+                    if is_banner {
+                        this.pending_banner = Some(result);
+                        this.remove_banner = false;
+                    } else {
+                        this.pending_avatar = Some(result);
+                        this.remove_avatar = false;
+                    }
+                    this.crop_state = None;
+                    this.profile_feedback = None;
+                    cx.notify();
+                },
+                cx,
+            );
+            modal_card = modal_card.child(crop_overlay);
+        }
+
+        modal_card
     }
 }

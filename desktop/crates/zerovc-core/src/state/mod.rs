@@ -1,13 +1,16 @@
+mod e2ee;
+
 use crate::api::{
-    ApiClient, ApiError, SendMessageRequest, UpdateProfileRequest, UpdateVoiceStateRequest,
-    DEFAULT_SERVER_URL,
+    ApiClient, ApiError, ChannelPositionUpdate, SendMessageRequest, UpdateProfileRequest,
+    UpdateVoiceStateRequest, DEFAULT_SERVER_URL,
 };
 use crate::auth::oauth;
 use crate::events::CoreEvent;
 use crate::storage::{LocalStore, TokenVault};
 use crate::types::{
     ChannelReadState, CustomActivity, DMGroup, DMRoom, Friendship, Guild, LinkPreview, Message,
-    RegisteredGame, User, UserSettings, UserStatus, VoiceJoinResponse, VoiceSession,
+    MessageReaction, RegisteredGame, Role, ServerEmoji, User, UserSettings, UserStatus,
+    VoiceJoinResponse, VoiceSession,
 };
 use crate::ws::{GatewaySignal, WsEvent, WsGateway};
 use serde_json::Value;
@@ -186,6 +189,40 @@ impl CoreEngine {
         });
         self.emit(CoreEvent::Hydrated);
         self.start_gateway().await;
+
+        // Best-effort sync of persisted DB room keys into SQLite without blocking startup.
+        let api_sync = self.api.clone();
+        let store_sync = self.store.clone();
+        let snapshot_sync = Arc::clone(&self.snapshot);
+        let events_sync = self.events_tx.clone();
+        tokio::spawn(async move {
+            if e2ee::sync_room_keys(&api_sync, &store_sync, None).await > 0 {
+                let mut decrypted = 0usize;
+                {
+                    let mut snap_guard = snapshot_sync.write().await;
+                    let snap = &mut *snap_guard;
+                    for list in snap
+                        .messages_by_channel
+                        .values_mut()
+                        .chain(snap.dm_messages_by_room.values_mut())
+                        .chain(snap.group_messages_by_group.values_mut())
+                    {
+                        for msg in list.iter_mut() {
+                            if msg.encrypted
+                                && msg.decryption_status.as_deref() != Some("decrypted")
+                                && e2ee::decrypt_message_local(&store_sync, msg)
+                            {
+                                decrypted += 1;
+                            }
+                        }
+                    }
+                }
+                if decrypted > 0 {
+                    let _ = events_sync.send(CoreEvent::Hydrated);
+                }
+            }
+        });
+
         Ok(())
     }
 
@@ -205,11 +242,43 @@ impl CoreEngine {
         Ok(full)
     }
 
+    pub async fn reorder_channels(
+        &self,
+        guild_id: &str,
+        updates: &[ChannelPositionUpdate],
+    ) -> Result<(), ApiError> {
+        self.api.reorder_channels(guild_id, updates).await?;
+        let updated_guild = {
+            let mut snap = self.snapshot.write().await;
+            if let Some(g) = snap.guilds.iter_mut().find(|g| g.id == guild_id) {
+                for u in updates {
+                    if let Some(ch) = g.channels.iter_mut().find(|c| c.id == u.id) {
+                        ch.position = u.position;
+                        if u.clear_category {
+                            ch.category_id = None;
+                        } else if u.category_id.is_some() {
+                            ch.category_id = u.category_id.clone();
+                        }
+                    }
+                }
+                Some(g.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(g) = updated_guild {
+            self.emit(CoreEvent::GuildUpdated(g));
+        }
+        Ok(())
+    }
+
     pub async fn start_gateway(&self) {
         self.stop_gateway().await;
         let mut rx = self.gateway.connect().await;
         let snapshot = Arc::clone(&self.snapshot);
         let events_tx = self.events_tx.clone();
+        let api = self.api.clone();
+        let store = self.store.clone();
 
         let handle = tokio::spawn(async move {
             while let Some(signal) = rx.recv().await {
@@ -223,7 +292,7 @@ impl CoreEngine {
                         let _ = events_tx.send(CoreEvent::GatewayDisconnected);
                     }
                     GatewaySignal::Event(ev) => {
-                        apply_ws_event_to_state(&snapshot, &events_tx, ev).await;
+                        apply_ws_event_to_state(&snapshot, &events_tx, &api, &store, ev).await;
                     }
                 }
             }
@@ -264,9 +333,13 @@ impl CoreEngine {
             let _ = self.api.leave_voice(&cid).await;
         }
         self.stop_gateway().await;
+        self.gateway.set_device_id(None).await;
         let _ = self.api.logout().await;
         self.api.set_csrf_token(None).await;
         self.vault.set_token(None).await?;
+        self.store
+            .clear_e2ee_state()
+            .map_err(|e| format!("Failed to clear E2EE state: {e}"))?;
 
         {
             let mut snap = self.snapshot.write().await;
@@ -292,10 +365,11 @@ impl CoreEngine {
         limit: u32,
         before: Option<&str>,
     ) -> Result<Vec<Message>, ApiError> {
-        let msgs = self
+        let mut msgs = self
             .api
             .get_channel_messages(channel_id, limit, before)
             .await?;
+        e2ee::decrypt_messages_with_sync(&self.api, &self.store, channel_id, &mut msgs).await;
         let mut snap = self.snapshot.write().await;
         if before.is_none() {
             snap.messages_by_channel
@@ -316,6 +390,241 @@ impl CoreEngine {
         Ok(msgs)
     }
 
+    pub async fn load_dm_messages(
+        &self,
+        room_id: &str,
+        limit: u32,
+        before: Option<&str>,
+    ) -> Result<Vec<Message>, ApiError> {
+        let mut msgs = self.api.get_dm_messages(room_id, limit, before).await?;
+        e2ee::decrypt_messages_with_sync(&self.api, &self.store, room_id, &mut msgs).await;
+        let mut snap = self.snapshot.write().await;
+        if before.is_none() {
+            snap.dm_messages_by_room
+                .insert(room_id.to_string(), msgs.clone());
+        } else {
+            let entry = snap
+                .dm_messages_by_room
+                .entry(room_id.to_string())
+                .or_default();
+            let mut combined = msgs.clone();
+            for m in entry.drain(..) {
+                if !combined.iter().any(|x| x.id == m.id) {
+                    combined.push(m);
+                }
+            }
+            *entry = combined;
+        }
+        Ok(msgs)
+    }
+
+    pub async fn load_group_messages(
+        &self,
+        group_id: &str,
+        limit: u32,
+        before: Option<&str>,
+    ) -> Result<Vec<Message>, ApiError> {
+        let mut msgs = self
+            .api
+            .get_dm_group_messages(group_id, limit, before)
+            .await?;
+        e2ee::decrypt_messages_with_sync(&self.api, &self.store, group_id, &mut msgs).await;
+        let mut snap = self.snapshot.write().await;
+        if before.is_none() {
+            snap.group_messages_by_group
+                .insert(group_id.to_string(), msgs.clone());
+        } else {
+            let entry = snap
+                .group_messages_by_group
+                .entry(group_id.to_string())
+                .or_default();
+            let mut combined = msgs.clone();
+            for m in entry.drain(..) {
+                if !combined.iter().any(|x| x.id == m.id) {
+                    combined.push(m);
+                }
+            }
+            *entry = combined;
+        }
+        Ok(msgs)
+    }
+
+    pub async fn decrypt_messages(&self, conversation_id: &str, msgs: &mut [Message]) {
+        e2ee::decrypt_messages_with_sync(&self.api, &self.store, conversation_id, msgs).await;
+    }
+
+    /// Re-runs local Megolm decryption across all cached conversations (e.g. after restoring a
+    /// cloud key backup or syncing keys via "Solicitar chave").
+    pub async fn redecrypt_cached_messages(&self) -> usize {
+        let mut decrypted = 0usize;
+        {
+            let mut snap_guard = self.snapshot.write().await;
+            let snap = &mut *snap_guard;
+            for list in snap
+                .messages_by_channel
+                .values_mut()
+                .chain(snap.dm_messages_by_room.values_mut())
+                .chain(snap.group_messages_by_group.values_mut())
+            {
+                for msg in list.iter_mut() {
+                    if msg.encrypted
+                        && msg.decryption_status.as_deref() != Some("decrypted")
+                        && e2ee::decrypt_message_local(&self.store, msg)
+                    {
+                        decrypted += 1;
+                    }
+                }
+            }
+        }
+        if decrypted > 0 {
+            self.emit(CoreEvent::Hydrated);
+        }
+        decrypted
+    }
+
+    async fn conversation_e2ee_state(&self, conv_type: &str, conv_id: &str) -> (bool, u32) {
+        let snap = self.snapshot.read().await;
+        match conv_type {
+            "dm" => snap
+                .dm_rooms
+                .iter()
+                .find(|r| r.id == conv_id)
+                .map(|r| (r.e2ee_enabled, r.rotation_epoch.unwrap_or(1).max(1) as u32))
+                .unwrap_or((false, 1)),
+            "dm_group" => snap
+                .dm_groups
+                .iter()
+                .find(|g| g.id == conv_id)
+                .map(|g| (g.e2ee_enabled, g.rotation_epoch.unwrap_or(1).max(1) as u32))
+                .unwrap_or((false, 1)),
+            _ => snap
+                .guilds
+                .iter()
+                .flat_map(|g| g.channels.iter())
+                .find(|c| c.id == conv_id)
+                .map(|c| {
+                    (
+                        c.e2ee_enabled.unwrap_or(false),
+                        c.rotation_epoch.unwrap_or(1).max(1) as u32,
+                    )
+                })
+                .unwrap_or((false, 1)),
+        }
+    }
+
+    async fn mark_conversation_e2ee_enabled(&self, conv_type: &str, conv_id: &str) {
+        let mut snap = self.snapshot.write().await;
+        match conv_type {
+            "dm" => {
+                if let Some(r) = snap.dm_rooms.iter_mut().find(|r| r.id == conv_id) {
+                    r.e2ee_enabled = true;
+                }
+            }
+            "dm_group" => {
+                if let Some(g) = snap.dm_groups.iter_mut().find(|g| g.id == conv_id) {
+                    g.e2ee_enabled = true;
+                }
+            }
+            _ => {
+                for g in &mut snap.guilds {
+                    if let Some(c) = g.channels.iter_mut().find(|c| c.id == conv_id) {
+                        c.e2ee_enabled = Some(true);
+                    }
+                }
+            }
+        }
+    }
+
+    async fn dispatch_send_request(
+        &self,
+        conv_type: &str,
+        conv_id: &str,
+        req: &SendMessageRequest,
+    ) -> Result<Message, ApiError> {
+        match conv_type {
+            "dm" => self.api.send_dm_message(conv_id, req).await,
+            "dm_group" => self.api.send_dm_group_message(conv_id, req).await,
+            _ => self.api.send_channel_message(conv_id, req).await,
+        }
+    }
+
+    /// Sends a message to a guild channel, DM room, or DM group, automatically encrypting with
+    /// Megolm when E2EE is enabled (or retrying once encrypted if the server responds 409 e2ee_required).
+    pub async fn send_conversation_message(
+        &self,
+        conv_type: &str,
+        conv_id: &str,
+        req: SendMessageRequest,
+    ) -> Result<Message, ApiError> {
+        let (e2ee_enabled, epoch) = self.conversation_e2ee_state(conv_type, conv_id).await;
+        let current_user_id = self
+            .snapshot
+            .read()
+            .await
+            .current_user
+            .as_ref()
+            .map(|u| u.id.clone());
+
+        let (mut msg, plaintext_opt) = if e2ee_enabled {
+            let (enc_req, plaintext) = e2ee::encrypt_send_request(
+                &self.api,
+                &self.store,
+                current_user_id.as_deref(),
+                conv_type,
+                conv_id,
+                epoch,
+                req,
+            )
+            .await?;
+            let sent = self.dispatch_send_request(conv_type, conv_id, &enc_req).await?;
+            (sent, Some(plaintext))
+        } else {
+            match self.dispatch_send_request(conv_type, conv_id, &req).await {
+                Ok(sent) => (sent, None),
+                Err(err) if e2ee::is_e2ee_required_error(&err) => {
+                    self.mark_conversation_e2ee_enabled(conv_type, conv_id).await;
+                    let (enc_req, plaintext) = e2ee::encrypt_send_request(
+                        &self.api,
+                        &self.store,
+                        current_user_id.as_deref(),
+                        conv_type,
+                        conv_id,
+                        epoch,
+                        req,
+                    )
+                    .await?;
+                    let sent = self.dispatch_send_request(conv_type, conv_id, &enc_req).await?;
+                    (sent, Some(plaintext))
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        if let Some(plaintext) = plaintext_opt {
+            msg.content = plaintext;
+            msg.decryption_status = Some("decrypted".to_string());
+        } else {
+            e2ee::decrypt_message_local(&self.store, &mut msg);
+        }
+
+        let mut snap = self.snapshot.write().await;
+        match conv_type {
+            "dm" => upsert_message(
+                snap.dm_messages_by_room.entry(conv_id.to_string()).or_default(),
+                msg.clone(),
+            ),
+            "dm_group" => upsert_message(
+                snap.group_messages_by_group.entry(conv_id.to_string()).or_default(),
+                msg.clone(),
+            ),
+            _ => upsert_message(
+                snap.messages_by_channel.entry(conv_id.to_string()).or_default(),
+                msg.clone(),
+            ),
+        }
+        Ok(msg)
+    }
+
     pub async fn send_channel_message(
         &self,
         channel_id: &str,
@@ -327,15 +636,7 @@ impl CoreEngine {
             reply_to_id,
             ..Default::default()
         };
-        let msg = self.api.send_channel_message(channel_id, &req).await?;
-        let mut snap = self.snapshot.write().await;
-        upsert_message(
-            snap.messages_by_channel
-                .entry(channel_id.to_string())
-                .or_default(),
-            msg.clone(),
-        );
-        Ok(msg)
+        self.send_conversation_message("channel", channel_id, req).await
     }
 
     pub async fn send_dm_message(
@@ -349,15 +650,7 @@ impl CoreEngine {
             reply_to_id,
             ..Default::default()
         };
-        let msg = self.api.send_dm_message(room_id, &req).await?;
-        let mut snap = self.snapshot.write().await;
-        upsert_message(
-            snap.dm_messages_by_room
-                .entry(room_id.to_string())
-                .or_default(),
-            msg.clone(),
-        );
-        Ok(msg)
+        self.send_conversation_message("dm", room_id, req).await
     }
 
     pub async fn send_group_message(
@@ -371,15 +664,7 @@ impl CoreEngine {
             reply_to_id,
             ..Default::default()
         };
-        let msg = self.api.send_dm_group_message(group_id, &req).await?;
-        let mut snap = self.snapshot.write().await;
-        upsert_message(
-            snap.group_messages_by_group
-                .entry(group_id.to_string())
-                .or_default(),
-            msg.clone(),
-        );
-        Ok(msg)
+        self.send_conversation_message("dm_group", group_id, req).await
     }
 
     /// Joins a voice channel with optimistic snapshot update and automatic rollback on failure.
@@ -463,9 +748,6 @@ impl CoreEngine {
         let (channel_id, backup) = {
             let mut snap = self.snapshot.write().await;
             let b = snap.backup_voice();
-            let Some(cid) = snap.active_voice_channel_id.clone() else {
-                return Ok(());
-            };
             if let Some(m) = is_muted {
                 snap.voice_muted = m;
             }
@@ -475,6 +757,9 @@ impl CoreEngine {
             if let Some(s) = is_screensharing {
                 snap.voice_screensharing = s;
             }
+            let Some(cid) = snap.active_voice_channel_id.clone() else {
+                return Ok(());
+            };
             (cid, b)
         };
 
@@ -522,18 +807,25 @@ impl CoreEngine {
     }
 
     pub async fn apply_ws_event(&self, event: WsEvent) {
-        apply_ws_event_to_state(&self.snapshot, &self.events_tx, event).await;
+        apply_ws_event_to_state(&self.snapshot, &self.events_tx, &self.api, &self.store, event)
+            .await;
     }
 }
 
 async fn apply_ws_event_to_state(
     snapshot: &Arc<RwLock<CoreSnapshot>>,
     events_tx: &broadcast::Sender<CoreEvent>,
+    api: &ApiClient,
+    store: &LocalStore,
     event: WsEvent,
 ) {
     match event {
-        WsEvent::MessageCreate(msg) => {
+        WsEvent::MessageCreate(mut msg) => {
             if let Some(cid) = msg.channel_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &cid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.messages_by_channel.entry(cid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::MessageReceived {
@@ -542,8 +834,12 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
-        WsEvent::MessageUpdate(msg) => {
+        WsEvent::MessageUpdate(mut msg) => {
             if let Some(cid) = msg.channel_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &cid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.messages_by_channel.entry(cid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::MessageUpdated {
@@ -564,8 +860,50 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
-        WsEvent::DmMessageCreate(msg) => {
+        WsEvent::MessageReactionAdd(data) | WsEvent::DmReactionAdd(data) => {
+            if let (Some(mid), Some(uid), Some(emoji)) = (
+                extract_str(&data, &["message_id", "id"]),
+                extract_str(&data, &["user_id"]),
+                extract_str(&data, &["emoji"]),
+            ) {
+                mutate_cached_message(snapshot, events_tx, &data, &mid, |m| {
+                    apply_reaction(&mut m.reactions, &uid, &emoji, true);
+                })
+                .await;
+            }
+        }
+        WsEvent::MessageReactionRemove(data) | WsEvent::DmReactionRemove(data) => {
+            if let (Some(mid), Some(uid), Some(emoji)) = (
+                extract_str(&data, &["message_id", "id"]),
+                extract_str(&data, &["user_id"]),
+                extract_str(&data, &["emoji"]),
+            ) {
+                mutate_cached_message(snapshot, events_tx, &data, &mid, |m| {
+                    apply_reaction(&mut m.reactions, &uid, &emoji, false);
+                })
+                .await;
+            }
+        }
+        WsEvent::MessagePin(data) => {
+            if let Some(mid) = extract_str(&data, &["message_id", "id"]) {
+                let pinned = data.get("is_pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+                mutate_cached_message(snapshot, events_tx, &data, &mid, |m| m.is_pinned = pinned)
+                    .await;
+            }
+        }
+        WsEvent::MessageUnpin(data) => {
+            if let Some(mid) = extract_str(&data, &["message_id", "id"]) {
+                let pinned = data.get("is_pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+                mutate_cached_message(snapshot, events_tx, &data, &mid, |m| m.is_pinned = pinned)
+                    .await;
+            }
+        }
+        WsEvent::DmMessageCreate(mut msg) => {
             if let Some(rid) = msg.dm_room_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &rid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.dm_messages_by_room.entry(rid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::DmMessageReceived {
@@ -574,8 +912,12 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
-        WsEvent::DmMessageUpdate(msg) => {
+        WsEvent::DmMessageUpdate(mut msg) => {
             if let Some(rid) = msg.dm_room_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &rid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.dm_messages_by_room.entry(rid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::DmMessageUpdated {
@@ -596,8 +938,12 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
-        WsEvent::GroupMessageCreate(msg) => {
+        WsEvent::GroupMessageCreate(mut msg) => {
             if let Some(gid) = msg.group_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &gid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.group_messages_by_group.entry(gid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::GroupMessageReceived {
@@ -606,8 +952,12 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
-        WsEvent::GroupMessageUpdate(msg) => {
+        WsEvent::GroupMessageUpdate(mut msg) => {
             if let Some(gid) = msg.group_id.clone() {
+                if msg.encrypted {
+                    e2ee::decrypt_messages_with_sync(api, store, &gid, std::slice::from_mut(&mut msg))
+                        .await;
+                }
                 let mut snap = snapshot.write().await;
                 upsert_message(snap.group_messages_by_group.entry(gid.clone()).or_default(), msg.clone());
                 let _ = events_tx.send(CoreEvent::GroupMessageUpdated {
@@ -626,6 +976,26 @@ async fn apply_ws_event_to_state(
                     group_id: gid,
                     message_id: mid,
                 });
+            }
+        }
+        WsEvent::GroupUpdate(data) => {
+            if let Ok(group) = serde_json::from_value::<DMGroup>(data) {
+                let mut snap = snapshot.write().await;
+                if let Some(existing) = snap.dm_groups.iter_mut().find(|g| g.id == group.id) {
+                    *existing = group;
+                } else {
+                    snap.dm_groups.push(group);
+                }
+                let _ = events_tx.send(CoreEvent::Hydrated);
+            }
+        }
+        WsEvent::GroupLeave(data) => {
+            if let Some(gid) = extract_str(&data, &["group_id", "id"]) {
+                let mut snap = snapshot.write().await;
+                snap.dm_groups.retain(|g| g.id != gid);
+                snap.group_messages_by_group.remove(&gid);
+                snap.read_states.remove(&gid);
+                let _ = events_tx.send(CoreEvent::Hydrated);
             }
         }
         WsEvent::VoiceStateUpdate(vs) => {
@@ -702,6 +1072,140 @@ async fn apply_ws_event_to_state(
                 let _ = events_tx.send(CoreEvent::GuildDeleted { guild_id: gid });
             }
         }
+        WsEvent::GuildMemberAdd(data) => {
+            if let Some(gid) = extract_str(&data, &["guild_id"]) {
+                let member_val = data
+                    .get("member")
+                    .or_else(|| data.get("user"))
+                    .cloned()
+                    .unwrap_or(data);
+                if let Ok(member) = serde_json::from_value::<User>(member_val) {
+                    let mut snap = snapshot.write().await;
+                    if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == gid) {
+                        if let Some(existing) = guild.members.iter_mut().find(|m| m.id == member.id) {
+                            *existing = member;
+                        } else {
+                            guild.members.push(member);
+                        }
+                        let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                    }
+                }
+            }
+        }
+        WsEvent::GuildMemberUpdate(data) => {
+            if let (Some(gid), Some(uid)) = (
+                extract_str(&data, &["guild_id"]),
+                extract_str(&data, &["user_id", "id"]),
+            ) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == gid) {
+                    if let Some(member) = guild.members.iter_mut().find(|m| m.id == uid) {
+                        if let Some(roles_val) = data.get("roles") {
+                            if roles_val.is_null() {
+                                member.roles = Some(Vec::new());
+                            } else if let Ok(roles) =
+                                serde_json::from_value::<Vec<Role>>(roles_val.clone())
+                            {
+                                member.roles = Some(roles);
+                            }
+                        }
+                        if let Some(mu) = data.get("muted_until") {
+                            member.muted_until = mu.as_str().map(str::to_string);
+                        }
+                        if let Some(st) = data
+                            .get("status")
+                            .and_then(|v| serde_json::from_value::<UserStatus>(v.clone()).ok())
+                        {
+                            member.status = st;
+                        }
+                        if let Some(dn) = data.get("display_name") {
+                            member.display_name = dn.as_str().map(str::to_string);
+                        }
+                        if let Some(av) = data.get("avatar_url") {
+                            member.avatar_url = av.as_str().map(str::to_string);
+                        }
+                        if let Some(cs) = data.get("custom_status") {
+                            member.custom_status = cs.as_str().map(str::to_string);
+                        }
+                        let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                    }
+                }
+            }
+        }
+        WsEvent::GuildMemberRemove(data) | WsEvent::GuildBanAdd(data) => {
+            if let (Some(gid), Some(uid)) = (
+                extract_str(&data, &["guild_id"]),
+                extract_str(&data, &["user_id", "id"]),
+            ) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == gid) {
+                    guild.members.retain(|m| m.id != uid);
+                    let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                }
+            }
+        }
+        WsEvent::RoleCreate(data) | WsEvent::RoleUpdate(data) => {
+            if let Ok(role) = serde_json::from_value::<Role>(data) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == role.guild_id) {
+                    if let Some(existing) = guild.roles.iter_mut().find(|r| r.id == role.id) {
+                        *existing = role.clone();
+                    } else {
+                        guild.roles.push(role.clone());
+                    }
+                    for member in &mut guild.members {
+                        if let Some(ref mut roles) = member.roles {
+                            if let Some(mr) = roles.iter_mut().find(|r| r.id == role.id) {
+                                *mr = role.clone();
+                            }
+                        }
+                    }
+                    let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                }
+            }
+        }
+        WsEvent::RoleDelete(data) => {
+            if let (Some(gid), Some(rid)) = (
+                extract_str(&data, &["guild_id"]),
+                extract_str(&data, &["id", "role_id"]),
+            ) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == gid) {
+                    guild.roles.retain(|r| r.id != rid);
+                    for member in &mut guild.members {
+                        if let Some(ref mut roles) = member.roles {
+                            roles.retain(|r| r.id != rid);
+                        }
+                    }
+                    let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                }
+            }
+        }
+        WsEvent::GuildEmojiCreate(data) | WsEvent::GuildEmojiUpdate(data) => {
+            if let Ok(emoji) = serde_json::from_value::<ServerEmoji>(data) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == emoji.guild_id) {
+                    if let Some(existing) = guild.emojis.iter_mut().find(|e| e.id == emoji.id) {
+                        *existing = emoji;
+                    } else {
+                        guild.emojis.push(emoji);
+                    }
+                    let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                }
+            }
+        }
+        WsEvent::GuildEmojiDelete(data) => {
+            if let (Some(gid), Some(eid)) = (
+                extract_str(&data, &["guild_id"]),
+                extract_str(&data, &["id", "emoji_id"]),
+            ) {
+                let mut snap = snapshot.write().await;
+                if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == gid) {
+                    guild.emojis.retain(|e| e.id != eid);
+                    let _ = events_tx.send(CoreEvent::GuildUpdated(guild.clone()));
+                }
+            }
+        }
         WsEvent::ChannelCreate(ch) => {
             let mut snap = snapshot.write().await;
             if let Some(guild) = snap.guilds.iter_mut().find(|g| g.id == ch.guild_id) {
@@ -734,6 +1238,39 @@ async fn apply_ws_event_to_state(
                 });
             }
         }
+        WsEvent::ChannelAck(data) => {
+            if let Some(cid) = extract_str(&data, &["channel_id", "id"]) {
+                let last_read = extract_str(&data, &["last_read_message_id", "message_id"]);
+                let mut snap = snapshot.write().await;
+                let uid = snap
+                    .current_user
+                    .as_ref()
+                    .map(|u| u.id.clone())
+                    .unwrap_or_default();
+                let entry = snap.read_states.entry(cid.clone()).or_insert_with(|| {
+                    ChannelReadState {
+                        user_id: uid,
+                        channel_id: cid.clone(),
+                        ..Default::default()
+                    }
+                });
+                entry.unread_count = 0;
+                if last_read.is_some() {
+                    entry.last_read_message_id = last_read;
+                }
+                let channel_opt = snap
+                    .guilds
+                    .iter()
+                    .flat_map(|g| g.channels.iter())
+                    .find(|c| c.id == cid)
+                    .cloned();
+                if let Some(ch) = channel_opt {
+                    let _ = events_tx.send(CoreEvent::ChannelUpdated(ch));
+                } else {
+                    let _ = events_tx.send(CoreEvent::Hydrated);
+                }
+            }
+        }
         WsEvent::UserUpdate(data) | WsEvent::PresenceUpdate(data) => {
             apply_user_presence_patch(snapshot, events_tx, &data).await;
         }
@@ -748,6 +1285,12 @@ async fn apply_ws_event_to_state(
         }
         WsEvent::CallIncoming(payload) => {
             let _ = events_tx.send(CoreEvent::CallIncoming { payload });
+        }
+        WsEvent::CallAccept(payload) => {
+            let _ = events_tx.send(CoreEvent::CallEnded {
+                reason: "accepted".to_string(),
+                payload,
+            });
         }
         WsEvent::CallReject(payload) => {
             let _ = events_tx.send(CoreEvent::CallEnded {
@@ -862,8 +1405,101 @@ async fn apply_user_presence_patch(
     });
 }
 
-fn upsert_message(list: &mut Vec<Message>, msg: Message) {
+fn apply_reaction(
+    reactions: &mut Vec<MessageReaction>,
+    user_id: &str,
+    emoji: &str,
+    is_add: bool,
+) {
+    let idx = reactions.iter().position(|r| r.emoji == emoji);
+    if is_add {
+        match idx {
+            Some(i) => {
+                let rx = &mut reactions[i];
+                if !rx.user_ids.iter().any(|id| id == user_id) {
+                    rx.user_ids.push(user_id.to_string());
+                    rx.count += 1;
+                }
+            }
+            None => reactions.push(MessageReaction {
+                emoji: emoji.to_string(),
+                count: 1,
+                user_ids: vec![user_id.to_string()],
+            }),
+        }
+    } else if let Some(i) = idx {
+        let rx = &mut reactions[i];
+        let prev_len = rx.user_ids.len();
+        rx.user_ids.retain(|id| id != user_id);
+        if rx.user_ids.is_empty() {
+            reactions.remove(i);
+        } else if rx.user_ids.len() < prev_len {
+            rx.count = rx.count.saturating_sub(1);
+        }
+    }
+}
+
+async fn mutate_cached_message(
+    snapshot: &Arc<RwLock<CoreSnapshot>>,
+    events_tx: &broadcast::Sender<CoreEvent>,
+    data: &Value,
+    message_id: &str,
+    mutator: impl FnOnce(&mut Message),
+) {
+    let mut snap = snapshot.write().await;
+    if let Some(gid) = extract_str(data, &["group_id"]) {
+        if let Some(msg) = snap
+            .group_messages_by_group
+            .get_mut(&gid)
+            .and_then(|list| list.iter_mut().find(|m| m.id == message_id))
+        {
+            mutator(msg);
+            let _ = events_tx.send(CoreEvent::GroupMessageUpdated {
+                group_id: gid,
+                message: msg.clone(),
+            });
+        }
+    } else if let Some(rid) = extract_str(data, &["dm_room_id", "room_id"]) {
+        if let Some(msg) = snap
+            .dm_messages_by_room
+            .get_mut(&rid)
+            .and_then(|list| list.iter_mut().find(|m| m.id == message_id))
+        {
+            mutator(msg);
+            let _ = events_tx.send(CoreEvent::DmMessageUpdated {
+                room_id: rid,
+                message: msg.clone(),
+            });
+        }
+    } else if let Some(cid) = extract_str(data, &["channel_id"]) {
+        if let Some(msg) = snap
+            .messages_by_channel
+            .get_mut(&cid)
+            .and_then(|list| list.iter_mut().find(|m| m.id == message_id))
+        {
+            mutator(msg);
+            let _ = events_tx.send(CoreEvent::MessageUpdated {
+                channel_id: cid,
+                message: msg.clone(),
+            });
+        }
+    }
+}
+
+fn upsert_message(list: &mut Vec<Message>, mut msg: Message) {
     if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
+        // Never overwrite an already-decrypted message with an undecrypted WS echo.
+        if msg.encrypted
+            && msg.content.trim().is_empty()
+            && existing.decryption_status.as_deref() == Some("decrypted")
+            && !existing.content.trim().is_empty()
+        {
+            msg.content = existing.content.clone();
+            msg.decryption_status = existing.decryption_status.clone();
+            if msg.reply_to_id.is_none() {
+                msg.reply_to_id = existing.reply_to_id.clone();
+            }
+        }
         *existing = msg;
     } else {
         list.push(msg);
@@ -1016,5 +1652,240 @@ mod tests {
 
         assert_eq!(engine.snapshot().await.settings, settings);
         assert_eq!(engine.store().load_user_settings().unwrap(), settings);
+    }
+
+    #[tokio::test]
+    async fn test_ws_reactions_pins_and_ack_update_snapshot() {
+        let engine = test_engine();
+        let mut rx = engine.subscribe();
+
+        {
+            let mut snap = engine.snapshot.write().await;
+            snap.current_user = Some(User {
+                id: "u1".to_string(),
+                username: "alice".to_string(),
+                ..Default::default()
+            });
+            snap.guilds.push(Guild {
+                id: "g1".to_string(),
+                name: "Test".to_string(),
+                owner_id: "u1".to_string(),
+                channels: vec![Channel {
+                    id: "c1".to_string(),
+                    guild_id: "g1".to_string(),
+                    name: "general".to_string(),
+                    channel_type: ChannelType::Text,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            snap.messages_by_channel.insert(
+                "c1".to_string(),
+                vec![Message {
+                    id: "m1".to_string(),
+                    channel_id: Some("c1".to_string()),
+                    author_id: "u2".to_string(),
+                    content: "hi".to_string(),
+                    ..Default::default()
+                }],
+            );
+            snap.dm_messages_by_room.insert(
+                "r1".to_string(),
+                vec![Message {
+                    id: "dm1".to_string(),
+                    dm_room_id: Some("r1".to_string()),
+                    author_id: "u2".to_string(),
+                    content: "yo".to_string(),
+                    ..Default::default()
+                }],
+            );
+            snap.read_states.insert(
+                "c1".to_string(),
+                ChannelReadState {
+                    user_id: "u1".to_string(),
+                    channel_id: "c1".to_string(),
+                    last_read_message_id: None,
+                    unread_count: 5,
+                    updated_at: String::new(),
+                },
+            );
+        }
+
+        // Channel reaction add & remove
+        engine
+            .apply_ws_event(WsEvent::MessageReactionAdd(serde_json::json!({
+                "channel_id": "c1",
+                "message_id": "m1",
+                "user_id": "u1",
+                "emoji": "🔥"
+            })))
+            .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CoreEvent::MessageUpdated { channel_id, message }
+                if channel_id == "c1" && message.reactions.len() == 1 && message.reactions[0].count == 1
+        ));
+
+        engine
+            .apply_ws_event(WsEvent::MessageReactionRemove(serde_json::json!({
+                "channel_id": "c1",
+                "message_id": "m1",
+                "user_id": "u1",
+                "emoji": "🔥"
+            })))
+            .await;
+        assert!(engine.snapshot().await.messages_by_channel["c1"][0]
+            .reactions
+            .is_empty());
+        let _ = rx.recv().await.unwrap();
+
+        // DM reaction add + pin/unpin
+        engine
+            .apply_ws_event(WsEvent::DmReactionAdd(serde_json::json!({
+                "dm_room_id": "r1",
+                "message_id": "dm1",
+                "user_id": "u2",
+                "emoji": "👍"
+            })))
+            .await;
+        engine
+            .apply_ws_event(WsEvent::MessagePin(serde_json::json!({
+                "room_id": "r1",
+                "message_id": "dm1",
+                "is_pinned": true
+            })))
+            .await;
+        let dm = &engine.snapshot().await.dm_messages_by_room["r1"][0];
+        assert_eq!(dm.reactions.len(), 1);
+        assert!(dm.is_pinned);
+
+        engine
+            .apply_ws_event(WsEvent::MessageUnpin(serde_json::json!({
+                "room_id": "r1",
+                "message_id": "dm1",
+                "is_pinned": false
+            })))
+            .await;
+        assert!(!engine.snapshot().await.dm_messages_by_room["r1"][0].is_pinned);
+
+        // Channel ack clears unread count
+        engine
+            .apply_ws_event(WsEvent::ChannelAck(serde_json::json!({
+                "channel_id": "c1",
+                "last_read_message_id": "m1"
+            })))
+            .await;
+        let rs = &engine.snapshot().await.read_states["c1"];
+        assert_eq!(rs.unread_count, 0);
+        assert_eq!(rs.last_read_message_id.as_deref(), Some("m1"));
+    }
+
+    #[tokio::test]
+    async fn test_ws_guild_group_and_call_accept_events() {
+        let engine = test_engine();
+        let mut rx = engine.subscribe();
+
+        {
+            let mut snap = engine.snapshot.write().await;
+            snap.guilds.push(Guild {
+                id: "g1".to_string(),
+                name: "Guild".to_string(),
+                owner_id: "u1".to_string(),
+                ..Default::default()
+            });
+        }
+
+        // Guild member add, update, remove / ban
+        engine
+            .apply_ws_event(WsEvent::GuildMemberAdd(serde_json::json!({
+                "guild_id": "g1",
+                "member": { "id": "u2", "username": "bob" }
+            })))
+            .await;
+        assert_eq!(engine.snapshot().await.guilds[0].members.len(), 1);
+
+        engine
+            .apply_ws_event(WsEvent::GuildMemberUpdate(serde_json::json!({
+                "guild_id": "g1",
+                "user_id": "u2",
+                "roles": [{ "id": "role1", "guild_id": "g1", "name": "Mod", "color": "#fff" }]
+            })))
+            .await;
+        assert_eq!(
+            engine.snapshot().await.guilds[0].members[0]
+                .roles
+                .as_ref()
+                .map(|r| r.len()),
+            Some(1)
+        );
+
+        // Role create, update, delete + emoji create, delete
+        engine
+            .apply_ws_event(WsEvent::RoleCreate(serde_json::json!({
+                "id": "role1",
+                "guild_id": "g1",
+                "name": "Mod",
+                "color": "#fff"
+            })))
+            .await;
+        engine
+            .apply_ws_event(WsEvent::GuildEmojiCreate(serde_json::json!({
+                "id": "e1",
+                "guild_id": "g1",
+                "name": "wave",
+                "image_url": "https://example.com/e1.png",
+                "creator_id": "u1"
+            })))
+            .await;
+        assert_eq!(engine.snapshot().await.guilds[0].roles.len(), 1);
+        assert_eq!(engine.snapshot().await.guilds[0].emojis.len(), 1);
+
+        engine
+            .apply_ws_event(WsEvent::RoleDelete(serde_json::json!({
+                "guild_id": "g1",
+                "id": "role1"
+            })))
+            .await;
+        engine
+            .apply_ws_event(WsEvent::GuildEmojiDelete(serde_json::json!({
+                "guild_id": "g1",
+                "id": "e1"
+            })))
+            .await;
+        engine
+            .apply_ws_event(WsEvent::GuildBanAdd(serde_json::json!({
+                "guild_id": "g1",
+                "user_id": "u2"
+            })))
+            .await;
+        let g = &engine.snapshot().await.guilds[0];
+        assert!(g.roles.is_empty());
+        assert!(g.emojis.is_empty());
+        assert!(g.members.is_empty());
+
+        // Group update + leave
+        engine
+            .apply_ws_event(WsEvent::GroupUpdate(serde_json::json!({
+                "id": "grp1",
+                "name": "Squad",
+                "owner_id": "u1",
+                "members": []
+            })))
+            .await;
+        assert_eq!(engine.snapshot().await.dm_groups.len(), 1);
+        engine
+            .apply_ws_event(WsEvent::GroupLeave(serde_json::json!({ "group_id": "grp1" })))
+            .await;
+        assert!(engine.snapshot().await.dm_groups.is_empty());
+
+        // CallAccept emits CallEnded to stop ringing
+        while rx.try_recv().is_ok() {}
+        engine
+            .apply_ws_event(WsEvent::CallAccept(serde_json::json!({ "room_id": "r1" })))
+            .await;
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            CoreEvent::CallEnded { reason, .. } if reason == "accepted"
+        ));
     }
 }

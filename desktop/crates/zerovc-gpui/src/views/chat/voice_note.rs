@@ -12,10 +12,7 @@ use zerovc_core::types::Attachment;
 use zerovc_media::{decode_wav, VoiceNotePlayer, VoiceNoteRecorder};
 
 use crate::bridge::AppBridge;
-use crate::theme::{
-    BG_ACTIVE, BG_DARKER, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED,
-    SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{DND_RED, SPEAKING_GREEN};
 
 const WAVEFORM_BAR_COUNT: usize = 24;
 
@@ -292,7 +289,7 @@ impl Render for VoiceNoteRecorderState {
             .px(px(12.0))
             .py(px(8.0))
             .rounded(px(8.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_1()
             .border_color(rgba(0xda373c55))
             .flex()
@@ -309,14 +306,14 @@ impl Render for VoiceNoteRecorderState {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .child("Gravando"),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .child(elapsed),
                     ),
             )
@@ -326,7 +323,7 @@ impl Render for VoiceNoteRecorderState {
                     .h(px(22.0))
                     .px(px(8.0))
                     .rounded(px(6.0))
-                    .bg(rgb(BG_ELEVATED))
+                    .bg(rgb(crate::theme::active_palette().bg_elevated))
                     .flex()
                     .items_center()
                     .gap(px(3.0))
@@ -339,7 +336,7 @@ impl Render for VoiceNoteRecorderState {
                             4.0
                         };
                         let bar_color = if !active {
-                            BG_ACTIVE
+                            crate::theme::active_palette().bg_active
                         } else if idx > 12 {
                             DND_RED
                         } else {
@@ -363,10 +360,10 @@ impl Render for VoiceNoteRecorderState {
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .bg(rgb(crate::theme::active_palette().bg_elevated))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                             .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.cancel(cx);
@@ -379,11 +376,11 @@ impl Render for VoiceNoteRecorderState {
                             .px(px(12.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BRAND))
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.stop_and_emit(cx);
@@ -723,9 +720,9 @@ impl Render for VoiceNotePlayerView {
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(10.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -740,14 +737,14 @@ impl Render for VoiceNotePlayerView {
                             .w(px(32.0))
                             .h(px(32.0))
                             .rounded_full()
-                            .bg(rgb(BRAND))
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_play(cx);
@@ -785,14 +782,14 @@ impl Render for VoiceNotePlayerView {
                                             .w_full()
                                             .h(px(height.min(22.0)))
                                             .rounded(px(2.0))
-                                            .bg(rgb(if played { BRAND } else { BG_ACTIVE })),
+                                            .bg(rgb(if played { crate::theme::active_palette().brand } else { crate::theme::active_palette().bg_active })),
                                     )
                             })),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .flex_shrink_0()
                             .child(time_label),
                     ),

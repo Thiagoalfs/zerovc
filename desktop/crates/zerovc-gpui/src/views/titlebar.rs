@@ -6,8 +6,7 @@ use gpui::{
 
 use crate::bridge::{ActiveView, AppBridge};
 use crate::theme::{
-    initials_for, pill_badge, resolve_media_url, svg_icon, BG_DARKEST, BG_HOVER, BORDER_SUBTLE,
-    BRAND, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    initials_for, pill_badge, resolve_media_url, svg_icon, DND_RED, SPEAKING_GREEN,
 };
 
 enum CenterTitle {
@@ -94,9 +93,10 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (update_available, is_updating, update_progress, update_error, center_title) = {
+        let (palette, update_available, is_updating, update_progress, update_error, center_title) = {
             let b = self.bridge.read(cx);
             (
+                b.palette(),
                 b.update_available.clone(),
                 b.is_updating,
                 b.update_progress,
@@ -113,7 +113,7 @@ impl Render for TitleBar {
             .gap(px(8.0))
             .pl(px(12.0))
             .flex_shrink_0()
-            .child(svg_icon("icons/zerovc-logo.svg", 16.0, rgb(BRAND)))
+            .child(svg_icon("icons/zerovc-logo.svg", 16.0, rgb(palette.brand)))
             .child(
                 div()
                     .flex()
@@ -121,14 +121,14 @@ impl Render for TitleBar {
                     .gap(px(4.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(palette.text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("ZeroVC"),
                     )
                     .child(
                         div()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .text_xs()
                             .child(format!("(v{})", env!("CARGO_PKG_VERSION"))),
                     ),
@@ -143,7 +143,7 @@ impl Render for TitleBar {
                     Some(p) if p.percent > 0.0 => format!("Atualizando {:.0}%...", p.percent),
                     _ => "Baixando atualização...".to_string(),
                 };
-                (text, BRAND)
+                (text, palette.brand)
             } else if let Some(ref err) = update_error {
                 let short_err: String = err.chars().take(36).collect();
                 (
@@ -159,7 +159,7 @@ impl Render for TitleBar {
 
             let mut btn = div()
                 .id("titlebar-update-btn")
-                .child(pill_badge(label, badge_bg, TEXT_PRIMARY));
+                .child(pill_badge(label, badge_bg, palette.text_primary));
             if !is_updating {
                 btn = btn
                     .cursor_pointer()
@@ -175,7 +175,7 @@ impl Render for TitleBar {
             right = right.child(pill_badge(
                 format!("Erro atualização: {short_err}"),
                 DND_RED,
-                TEXT_PRIMARY,
+                palette.text_primary,
             ));
         }
 
@@ -193,11 +193,11 @@ impl Render for TitleBar {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
                     .on_click(|_, window, _| {
                         window.minimize_window();
                     })
-                    .child(svg_icon("icons/minus.svg", 14.0, rgb(TEXT_SECONDARY))),
+                    .child(svg_icon("icons/minus.svg", 14.0, rgb(palette.text_secondary))),
             )
             .child(
                 div()
@@ -209,7 +209,7 @@ impl Render for TitleBar {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
                     .on_click(|_, window, _| {
                         window.zoom_window();
                     })
@@ -220,7 +220,7 @@ impl Render for TitleBar {
                             "icons/square.svg"
                         },
                         12.0,
-                        rgb(TEXT_SECONDARY),
+                        rgb(palette.text_secondary),
                     )),
             )
             .child(
@@ -237,7 +237,7 @@ impl Render for TitleBar {
                     .on_click(|_, window, _| {
                         window.remove_window();
                     })
-                    .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_SECONDARY))),
+                    .child(svg_icon("icons/x.svg", 14.0, rgb(palette.text_secondary))),
             );
 
         right = right.flex_shrink_0().child(win_controls);
@@ -253,8 +253,12 @@ impl Render for TitleBar {
             .justify_center()
             .gap(px(6.0))
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
+            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count == 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
             });
 
         match center_title {
@@ -281,12 +285,12 @@ impl Render for TitleBar {
                         .w(px(16.0))
                         .h(px(16.0))
                         .rounded_full()
-                        .bg(rgba(0x5865f24d))
+                        .bg(rgba((palette.brand << 8) | 0x4d))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(palette.text_primary))
                         .text_size(px(9.0))
                         .font_weight(FontWeight::BOLD)
                         .child(initial)
@@ -296,7 +300,7 @@ impl Render for TitleBar {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_color(rgb(TEXT_SECONDARY))
+                        .text_color(rgb(palette.text_secondary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(label),
@@ -308,7 +312,7 @@ impl Render for TitleBar {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(palette.text_muted))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
                         .child(label),
@@ -320,9 +324,9 @@ impl Render for TitleBar {
         div()
             .w_full()
             .h(px(32.0))
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(palette.bg_darkest))
             .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_row()
             .items_center()

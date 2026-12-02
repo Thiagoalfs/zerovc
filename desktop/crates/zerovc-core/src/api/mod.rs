@@ -46,6 +46,15 @@ pub struct AuthResponse {
     pub user: User,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelPositionUpdate {
+    pub id: String,
+    pub position: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub category_id: Option<String>,
+    pub clear_category: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpdateProfileRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -671,6 +680,20 @@ impl ApiClient {
             .await
     }
 
+    pub async fn transfer_guild_ownership(
+        &self,
+        guild_id: &str,
+        new_owner_id: &str,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        self.request_empty(
+            Method::POST,
+            &format!("/guilds/{gid}/transfer-ownership"),
+            Some(&json!({ "new_owner_id": new_owner_id })),
+        )
+        .await
+    }
+
     pub async fn toggle_guild_mute(&self, guild_id: &str) -> Result<bool, ApiError> {
         #[derive(Deserialize)]
         struct Resp {
@@ -991,6 +1014,21 @@ impl ApiClient {
         let cid = encode_path_segment(channel_id)?;
         self.request_empty::<()>(Method::DELETE, &format!("/channels/{cid}"), None)
             .await
+    }
+
+    pub async fn reorder_channels(
+        &self,
+        guild_id: &str,
+        channels: &[ChannelPositionUpdate],
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let body = serde_json::json!({ "channels": channels });
+        self.request_empty(
+            Method::PUT,
+            &format!("/guilds/{gid}/channels/positions"),
+            Some(&body),
+        )
+        .await
     }
 
     pub async fn get_channel_messages(
@@ -1335,6 +1373,20 @@ impl ApiClient {
             Method::DELETE,
             &format!("/dm/groups/{gid}/members/{uid}"),
             None,
+        )
+        .await
+    }
+
+    pub async fn transfer_dm_group_ownership(
+        &self,
+        group_id: &str,
+        new_owner_id: &str,
+    ) -> Result<DMGroup, ApiError> {
+        let gid = encode_path_segment(group_id)?;
+        self.request_json(
+            Method::POST,
+            &format!("/dm/groups/{gid}/transfer-ownership"),
+            &json!({ "new_owner_id": new_owner_id }),
         )
         .await
     }

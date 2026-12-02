@@ -20,9 +20,8 @@ use zerovc_core::crypto::recovery::{
 
 use crate::bridge::AppBridge;
 use crate::theme::{
-    handle_text_input_key_with_clipboard, pill_badge, svg_icon, svg_icon_button, BG_ACTIVE,
-    BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER,
-    DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    handle_text_input_key_with_clipboard, pill_badge, svg_icon, svg_icon_button, ThemePalette,
+    DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,6 +479,10 @@ impl RecoveryKeyModal {
                 }
             }
 
+            if restored_count > 0 {
+                let _ = core.redecrypt_cached_messages().await;
+            }
+
             Ok::<usize, String>(restored_count)
         });
 
@@ -511,7 +514,7 @@ impl RecoveryKeyModal {
         }));
     }
 
-    fn render_mode_tabs(&self, cx: &mut Context<Self>) -> Div {
+    fn render_mode_tabs(&self, palette: ThemePalette, cx: &mut Context<Self>) -> Div {
         let is_gen = self.mode == RecoveryMode::Generate;
         div()
             .flex()
@@ -523,18 +526,18 @@ impl RecoveryKeyModal {
                     .h(px(36.0))
                     .rounded(px(8.0))
                     .bg(if is_gen {
-                        rgb(BG_ACTIVE)
+                        rgb(palette.bg_active)
                     } else {
-                        rgb(BG_DARKER)
+                        rgb(palette.bg_darker)
                     })
                     .border_1()
                     .border_color(if is_gen {
-                        rgb(BRAND)
+                        rgb(palette.brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(palette.border_subtle)
                     })
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                    .text_color(rgb(palette.text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
@@ -556,18 +559,18 @@ impl RecoveryKeyModal {
                     .h(px(36.0))
                     .rounded(px(8.0))
                     .bg(if !is_gen {
-                        rgb(BG_ACTIVE)
+                        rgb(palette.bg_active)
                     } else {
-                        rgb(BG_DARKER)
+                        rgb(palette.bg_darker)
                     })
                     .border_1()
                     .border_color(if !is_gen {
-                        rgb(BRAND)
+                        rgb(palette.brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(palette.border_subtle)
                     })
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                    .text_color(rgb(palette.text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
@@ -585,12 +588,42 @@ impl RecoveryKeyModal {
             )
     }
 
-    fn render_generate_mode(&self, cx: &mut Context<Self>) -> Div {
+    fn render_generate_mode(&self, palette: ThemePalette, cx: &mut Context<Self>) -> Div {
         let key_str = self
             .generated_key
             .as_ref()
             .map(|k| k.recovery_key.clone())
             .unwrap_or_else(|| "Indisponível".to_string());
+        let can_activate =
+            self.confirmed_safekeeping && !self.is_busy && self.generated_key.is_some();
+
+        let mut activate_btn = div()
+            .id("recovery-activate-backup")
+            .h(px(38.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette.brand))
+            .text_color(rgb(0xffffff))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if self.is_busy {
+                "Criptografando e enviando..."
+            } else {
+                "Ativar Backup Criptografado na Nuvem"
+            });
+
+        if can_activate {
+            activate_btn = activate_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.brand_hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.create_cloud_backup(cx);
+                }));
+        } else {
+            activate_btn = activate_btn.opacity(0.55).cursor_default();
+        }
 
         div()
             .flex()
@@ -611,9 +644,9 @@ impl RecoveryKeyModal {
                 div()
                     .p(px(14.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKEST))
+                    .bg(rgb(palette.bg_darkest))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -624,7 +657,7 @@ impl RecoveryKeyModal {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette.text_muted))
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .child("SUA CHAVE DE RECUPERAÇÃO"),
@@ -635,9 +668,9 @@ impl RecoveryKeyModal {
                                     .px(px(8.0))
                                     .py(px(4.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(BG_ELEVATED))
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .bg(rgb(palette.bg_elevated))
+                                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                    .text_color(rgb(palette.text_secondary))
                                     .text_xs()
                                     .flex()
                                     .items_center()
@@ -646,7 +679,7 @@ impl RecoveryKeyModal {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.regenerate_key(cx);
                                     }))
-                                    .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                                    .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(palette.text_secondary)))
                                     .child("Nova Chave"),
                             ),
                     )
@@ -654,9 +687,10 @@ impl RecoveryKeyModal {
                         div()
                             .p(px(12.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKER))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(palette.bg_darker))
+                            .text_color(rgb(palette.text_primary))
                             .text_sm()
+                            .font_family("monospace")
                             .font_weight(FontWeight::BOLD)
                             .child(key_str),
                     )
@@ -674,16 +708,20 @@ impl RecoveryKeyModal {
                                     .bg(if self.copied {
                                         rgb(SPEAKING_GREEN)
                                     } else {
-                                        rgb(BG_ELEVATED)
+                                        rgb(palette.bg_elevated)
                                     })
                                     .hover(|s| {
                                         if self.copied {
                                             s.bg(rgb(SPEAKING_GREEN))
                                         } else {
-                                            s.bg(rgb(BG_HOVER))
+                                            s.bg(rgb(palette.bg_hover))
                                         }
                                     })
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(if self.copied {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(palette.text_primary)
+                                    })
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
@@ -706,9 +744,9 @@ impl RecoveryKeyModal {
                                     .px(px(14.0))
                                     .h(px(36.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(BG_ELEVATED))
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(rgb(palette.bg_elevated))
+                                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
@@ -727,9 +765,9 @@ impl RecoveryKeyModal {
                     .id("recovery-confirm-check")
                     .p(px(10.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(palette.bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .items_center()
                     .gap(px(10.0))
@@ -746,64 +784,76 @@ impl RecoveryKeyModal {
                             .bg(if self.confirmed_safekeeping {
                                 rgb(SPEAKING_GREEN)
                             } else {
-                                rgb(BG_DARKEST)
+                                rgb(palette.bg_darkest)
                             })
                             .border_1()
                             .border_color(if self.confirmed_safekeeping {
                                 rgb(SPEAKING_GREEN)
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(palette.border_subtle)
                             })
                             .flex()
                             .items_center()
                             .justify_center();
                         if self.confirmed_safekeeping {
-                            box_div = box_div.child(svg_icon("icons/check.svg", 12.0, rgb(TEXT_PRIMARY)));
+                            box_div = box_div.child(svg_icon("icons/check.svg", 12.0, rgb(0xffffff)));
                         }
                         box_div
                     })
                     .child(
                         div()
                             .flex_1()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .child("Confirmo que salvei esta chave de recuperação em um local seguro."),
                     ),
             )
-            .child(
-                div()
-                    .id("recovery-activate-backup")
-                    .h(px(38.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.create_cloud_backup(cx);
-                    }))
-                    .child(if self.is_busy {
-                        "Criptografando e enviando..."
-                    } else {
-                        "Ativar Backup Criptografado na Nuvem"
-                    }),
-            )
+            .child(activate_btn)
     }
 
-    fn render_restore_mode(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn render_restore_mode(
+        &self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let focus = self.restore_focus.clone();
         let focused = focus.is_focused(window);
         let is_empty = self.restore_input.is_empty();
+        let can_restore = !self.restore_input.trim().is_empty() && !self.is_busy;
         let display = if is_empty {
             "ZVC-XXXXXXXX-XXXXXXXX-XXXXXXXX-XXXXXXXX".to_string()
         } else {
             (*self.restore_input).clone()
         };
+
+        let mut restore_btn = div()
+            .id("recovery-restore-submit")
+            .h(px(38.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette.brand))
+            .text_color(rgb(0xffffff))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(if self.is_busy {
+                "Restaurando backup..."
+            } else {
+                "Restaurar Backup E2EE"
+            });
+
+        if can_restore {
+            restore_btn = restore_btn
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette.brand_hover)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.restore_cloud_backup(cx);
+                }));
+        } else {
+            restore_btn = restore_btn.opacity(0.55).cursor_default();
+        }
 
         div()
             .flex()
@@ -811,7 +861,7 @@ impl RecoveryKeyModal {
             .gap(px(12.0))
             .child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(palette.text_secondary))
                     .text_xs()
                     .child("Informe sua chave de recuperação (formato ZVC-...) para descriptografar e restaurar suas chaves de conversa armazenadas na nuvem."),
             )
@@ -828,20 +878,21 @@ impl RecoveryKeyModal {
                             .h(px(40.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
                             .border_color(if focused {
-                                rgb(BRAND)
+                                rgb(palette.brand)
                             } else {
-                                rgba(BORDER_SUBTLE)
+                                rgba(palette.border_subtle)
                             })
                             .flex()
                             .items_center()
                             .text_xs()
+                            .font_family("monospace")
                             .text_color(if is_empty {
-                                rgb(TEXT_MUTED)
+                                rgb(palette.text_muted)
                             } else {
-                                rgb(TEXT_PRIMARY)
+                                rgb(palette.text_primary)
                             })
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 cx.stop_propagation();
@@ -859,7 +910,9 @@ impl RecoveryKeyModal {
                                     128,
                                     clipboard.as_deref(),
                                 ) {
-                                    this.restore_cloud_backup(cx);
+                                    if !this.restore_input.trim().is_empty() && !this.is_busy {
+                                        this.restore_cloud_backup(cx);
+                                    }
                                 } else {
                                     this.error_message = None;
                                     cx.notify();
@@ -873,9 +926,9 @@ impl RecoveryKeyModal {
                             .h(px(40.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(palette.bg_elevated))
+                            .hover(|s| s.bg(rgb(palette.bg_hover)))
+                            .text_color(rgb(palette.text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -888,44 +941,23 @@ impl RecoveryKeyModal {
                             .child("Colar"),
                     ),
             )
-            .child(
-                div()
-                    .id("recovery-restore-submit")
-                    .h(px(38.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.restore_cloud_backup(cx);
-                    }))
-                    .child(if self.is_busy {
-                        "Restaurando backup..."
-                    } else {
-                        "Restaurar Backup E2EE"
-                    }),
-            )
+            .child(restore_btn)
     }
 }
 
 impl Render for RecoveryKeyModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = self.bridge.read(cx).palette();
         let status_badge = if !self.backup_status.checked {
-            pill_badge("Verificando...", BG_ACTIVE, TEXT_MUTED)
+            pill_badge("Verificando...", palette.bg_active, palette.text_muted)
         } else if self.backup_status.exists {
             pill_badge(
                 format!("Backup: {} chave(s)", self.backup_status.key_count),
                 SPEAKING_GREEN,
-                TEXT_PRIMARY,
+                0xffffff,
             )
         } else {
-            pill_badge("Sem backup na nuvem", BG_ACTIVE, TEXT_SECONDARY)
+            pill_badge("Sem backup na nuvem", palette.bg_active, palette.text_secondary)
         };
 
         let header = div()
@@ -940,7 +972,7 @@ impl Render for RecoveryKeyModal {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(palette.text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child("Chave de Recuperação E2EE"),
@@ -956,9 +988,34 @@ impl Render for RecoveryKeyModal {
             );
 
         let body = match self.mode {
-            RecoveryMode::Generate => self.render_generate_mode(cx),
-            RecoveryMode::Restore => self.render_restore_mode(window, cx),
+            RecoveryMode::Generate => self.render_generate_mode(palette, cx),
+            RecoveryMode::Restore => self.render_restore_mode(palette, window, cx),
         };
+
+        let footer = div()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_end()
+            .child(
+                div()
+                    .id("recovery-modal-cancel")
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(palette.bg_elevated))
+                    .hover(|s| s.bg(rgb(palette.bg_hover)))
+                    .text_color(rgb(palette.text_primary))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                    }))
+                    .child("Cancelar"),
+            );
 
         let mut card = div()
             .id("recovery-key-modal-card")
@@ -966,9 +1023,9 @@ impl Render for RecoveryKeyModal {
             .w(px(480.0))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(palette.bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -986,7 +1043,7 @@ impl Render for RecoveryKeyModal {
                 }
             }))
             .child(header)
-            .child(self.render_mode_tabs(cx))
+            .child(self.render_mode_tabs(palette, cx))
             .child(body);
 
         if let Some(err) = &self.error_message {
@@ -1013,6 +1070,6 @@ impl Render for RecoveryKeyModal {
             );
         }
 
-        card
+        card.child(footer)
     }
 }

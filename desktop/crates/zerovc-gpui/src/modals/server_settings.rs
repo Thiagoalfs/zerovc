@@ -9,16 +9,21 @@ use gpui::{
     Styled, StyledImage, Subscription, Window,
 };
 use serde_json::json;
+use zerovc_core::api::ApiError;
 use zerovc_core::types::{ChannelType, Guild, Invite, Role, ServerEmoji, User, UserStatus};
 
 use crate::bridge::{ActiveView, AppBridge};
 use crate::modals::dialog::{DialogEvent, DialogView};
-use crate::theme::{
-    avatar_circle, handle_text_input_key_with_clipboard, initials_for, pill_badge,
-    resolve_media_url, status_label, svg_icon, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST,
-    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+use crate::modals::image_crop::{
+    render_image_crop_overlay, CropKind, ImageCropResult, ImageCropState,
 };
+use crate::modals::unsaved_bar::{render_unsaved_changes_bar, UnsavedGuard};
+use crate::permissions::{
+    can_edit_role, can_manage_guild, can_moderate_member, guild_permissions,
+    sort_roles_by_hierarchy, ADMINISTRATOR, BAN_MEMBERS, CREATE_INSTANT_INVITE, KICK_MEMBERS,
+    MANAGE_ROLES, MUTE_MEMBERS,
+};
+use crate::theme::{avatar_circle, handle_text_input_key_with_clipboard, initials_for, pill_badge, banner_uri_for_size, resolve_media_url, status_label, svg_icon, ThemePalette, DND_RED, SPEAKING_GREEN};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerSettingsTab {
@@ -34,13 +39,34 @@ pub enum ServerSettingsTab {
 enum ActiveInput {
     None,
     GuildName,
-    GuildIconUrl,
-    GuildBannerUrl,
     NewRoleName,
     EditRoleName,
     MemberSearch,
     NewEmojiName,
     NewEmojiUrl,
+}
+
+fn format_created_month_year(raw: &str) -> Option<String> {
+    let date_part = raw.trim().get(..10)?;
+    let mut parts = date_part.split('-');
+    let year = parts.next()?.parse::<u32>().ok()?;
+    let month = parts.next()?.parse::<u32>().ok()?;
+    let month_name = match month {
+        1 => "jan",
+        2 => "fev",
+        3 => "mar",
+        4 => "abr",
+        5 => "mai",
+        6 => "jun",
+        7 => "jul",
+        8 => "ago",
+        9 => "set",
+        10 => "out",
+        11 => "nov",
+        12 => "dez",
+        _ => return None,
+    };
+    Some(format!("Criado em {month_name}/{year}"))
 }
 
 #[derive(Debug, Clone)]
@@ -295,7 +321,7 @@ fn render_toggle_pill(id: impl Into<SharedString>, checked: bool, disabled: bool
         .bg(if checked {
             rgb(SPEAKING_GREEN)
         } else {
-            rgb(BG_ACTIVE)
+            rgb(crate::theme::active_palette().bg_active)
         })
         .when(disabled, |d| d.opacity(0.5))
         .flex()
@@ -303,7 +329,7 @@ fn render_toggle_pill(id: impl Into<SharedString>, checked: bool, disabled: bool
         .justify_end()
         .when(!checked, |d| d.justify_start())
         .when(!disabled, |d| d.cursor_pointer())
-        .child(div().w(px(18.0)).h(px(18.0)).rounded_full().bg(rgb(TEXT_PRIMARY)))
+        .child(div().w(px(18.0)).h(px(18.0)).rounded_full().bg(rgb(crate::theme::active_palette().text_primary)))
 }
 
 fn render_input_box(
@@ -329,20 +355,20 @@ fn render_input_box(
             .h(px(38.0))
             .px(px(12.0))
             .rounded(px(8.0))
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(crate::theme::active_palette().bg_darkest))
             .border_1()
             .border_color(if focused {
-                rgb(BRAND)
+                rgb(crate::theme::active_palette().brand)
             } else {
-                rgba(BORDER_SUBTLE)
+                rgba(crate::theme::active_palette().border_subtle)
             })
             .flex()
             .items_center()
             .text_sm()
             .text_color(if is_empty {
-                rgb(TEXT_MUTED)
+                rgb(crate::theme::active_palette().text_muted)
             } else {
-                rgb(TEXT_PRIMARY)
+                rgb(crate::theme::active_palette().text_primary)
             })
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -367,6 +393,14 @@ pub struct ServerSettingsModal {
     icon_url_input: String,
     banner_url_input: String,
     system_channel_id: String,
+    orig_name: String,
+    orig_icon_url: String,
+    orig_banner_url: String,
+    orig_system_channel_id: String,
+    pending_icon: Option<ImageCropResult>,
+    pending_banner: Option<ImageCropResult>,
+    crop_state: Option<(bool, ImageCropState)>,
+    unsaved_guard: UnsavedGuard,
     is_saving_profile: bool,
     is_uploading_icon: bool,
     is_uploading_banner: bool,
@@ -401,9 +435,26 @@ pub struct ServerSettingsModal {
     audit_filter: String,
     audit_logs: Vec<AuditLogEntry>,
     audit_notice: Option<String>,
-    // Shared status / dialog
+    // Shared status / dialog / sub-modals
     status_message: Option<(String, bool)>,
     confirm_dialog: Option<Entity<DialogView>>,
+    delete_modal_open: bool,
+    delete_confirm_input: String,
+    delete_2fa_input: String,
+    delete_requires_2fa: bool,
+    delete_error: Option<String>,
+    is_deleting_guild: bool,
+    delete_name_focus: FocusHandle,
+    delete_2fa_focus: FocusHandle,
+    transfer_modal_open: bool,
+    transfer_search: String,
+    transfer_target_id: Option<String>,
+    transfer_acknowledge: bool,
+    transfer_confirm_input: String,
+    transfer_error: Option<String>,
+    is_transferring: bool,
+    transfer_search_focus: FocusHandle,
+    transfer_confirm_focus: FocusHandle,
     active_input: ActiveInput,
     modal_focus: FocusHandle,
     input_focus: FocusHandle,
@@ -432,6 +483,14 @@ impl ServerSettingsModal {
             icon_url_input: String::new(),
             banner_url_input: String::new(),
             system_channel_id: String::new(),
+            orig_name: String::new(),
+            orig_icon_url: String::new(),
+            orig_banner_url: String::new(),
+            orig_system_channel_id: String::new(),
+            pending_icon: None,
+            pending_banner: None,
+            crop_state: None,
+            unsaved_guard: UnsavedGuard::new(),
             is_saving_profile: false,
             is_uploading_icon: false,
             is_uploading_banner: false,
@@ -463,6 +522,23 @@ impl ServerSettingsModal {
             audit_notice: None,
             status_message: None,
             confirm_dialog: None,
+            delete_modal_open: false,
+            delete_confirm_input: String::new(),
+            delete_2fa_input: String::new(),
+            delete_requires_2fa: false,
+            delete_error: None,
+            is_deleting_guild: false,
+            delete_name_focus: cx.focus_handle(),
+            delete_2fa_focus: cx.focus_handle(),
+            transfer_modal_open: false,
+            transfer_search: String::new(),
+            transfer_target_id: None,
+            transfer_acknowledge: false,
+            transfer_confirm_input: String::new(),
+            transfer_error: None,
+            is_transferring: false,
+            transfer_search_focus: cx.focus_handle(),
+            transfer_confirm_focus: cx.focus_handle(),
             active_input: ActiveInput::None,
             modal_focus: cx.focus_handle(),
             input_focus: cx.focus_handle(),
@@ -479,9 +555,54 @@ impl ServerSettingsModal {
             self.guild_id = guild_id;
             self.status_message = None;
             self.confirm_dialog = None;
+            self.delete_modal_open = false;
+            self.delete_confirm_input.clear();
+            self.delete_2fa_input.clear();
+            self.delete_requires_2fa = false;
+            self.delete_error = None;
+            self.is_deleting_guild = false;
+            self.transfer_modal_open = false;
+            self.transfer_search.clear();
+            self.transfer_target_id = None;
+            self.transfer_acknowledge = false;
+            self.transfer_confirm_input.clear();
+            self.transfer_error = None;
+            self.is_transferring = false;
             self.hydrate_from_guild(cx);
             cx.notify();
         }
+    }
+
+    fn current_user_id(&self, cx: &App) -> String {
+        self.bridge
+            .read(cx)
+            .snapshot
+            .current_user
+            .as_ref()
+            .map(|u| u.id.clone())
+            .unwrap_or_default()
+    }
+
+    fn can_manage_guild_perms(&self, cx: &App) -> bool {
+        let my_id = self.current_user_id(cx);
+        self.current_guild(cx)
+            .is_some_and(|g| can_manage_guild(&g, &my_id))
+    }
+
+    fn can_manage_roles_perms(&self, cx: &App) -> bool {
+        let my_id = self.current_user_id(cx);
+        self.current_guild(cx).is_some_and(|g| {
+            let perms = guild_permissions(&g, &my_id);
+            (perms & (ADMINISTRATOR | MANAGE_ROLES)) != 0
+        })
+    }
+
+    fn can_create_invite_perms(&self, cx: &App) -> bool {
+        let my_id = self.current_user_id(cx);
+        self.current_guild(cx).is_some_and(|g| {
+            can_manage_guild(&g, &my_id)
+                || (guild_permissions(&g, &my_id) & CREATE_INSTANT_INVITE) != 0
+        })
     }
 
     fn current_guild(&self, cx: &App) -> Option<Guild> {
@@ -522,8 +643,15 @@ impl ServerSettingsModal {
             self.icon_url_input = g.icon_url.clone().unwrap_or_default();
             self.banner_url_input = g.banner_url.clone().unwrap_or_default();
             self.system_channel_id = g.system_channel_id.clone().unwrap_or_default();
+            self.orig_name = self.name_input.clone();
+            self.orig_icon_url = self.icon_url_input.clone();
+            self.orig_banner_url = self.banner_url_input.clone();
+            self.orig_system_channel_id = self.system_channel_id.clone();
+            self.pending_icon = None;
+            self.pending_banner = None;
+            self.crop_state = None;
             self.roles = g.roles.clone();
-            self.roles.sort_by(|a, b| b.position.cmp(&a.position));
+            sort_roles_by_hierarchy(&mut self.roles);
             let first = self.roles.first().cloned();
             self.apply_selected_role(first.as_ref());
             self.emojis = g.emojis.clone();
@@ -534,7 +662,7 @@ impl ServerSettingsModal {
         if let Some(g) = self.current_guild(cx) {
             if self.roles.is_empty() && !g.roles.is_empty() {
                 self.roles = g.roles.clone();
-                self.roles.sort_by(|a, b| b.position.cmp(&a.position));
+                sort_roles_by_hierarchy(&mut self.roles);
                 if self.selected_role_id.is_none() {
                     let first = self.roles.first().cloned();
                     self.apply_selected_role(first.as_ref());
@@ -546,11 +674,93 @@ impl ServerSettingsModal {
         }
     }
 
+    fn has_profile_unsaved_changes(&self) -> bool {
+        self.name_input.trim() != self.orig_name.trim()
+            || self.icon_url_input.trim() != self.orig_icon_url.trim()
+            || self.banner_url_input.trim() != self.orig_banner_url.trim()
+            || self.system_channel_id.trim() != self.orig_system_channel_id.trim()
+            || self.pending_icon.is_some()
+            || self.pending_banner.is_some()
+    }
+
+    fn has_role_unsaved_changes(&self) -> bool {
+        let Some(ref rid) = self.selected_role_id else {
+            return false;
+        };
+        let Some(role) = self.roles.iter().find(|r| &r.id == rid) else {
+            return false;
+        };
+        let orig_color = if role.color.trim().is_empty() {
+            ROLE_COLOR_PRESETS[0]
+        } else {
+            role.color.as_str()
+        };
+        let name_changed = role.name != "@everyone" && self.edit_role_name.trim() != role.name.trim();
+        name_changed
+            || !self.edit_role_color.eq_ignore_ascii_case(orig_color)
+            || self.edit_role_hoist != role.hoist.unwrap_or(false)
+            || self.edit_role_mentionable != role.mentionable.unwrap_or(false)
+            || self.edit_role_permissions != role.permissions
+    }
+
+    pub fn has_unsaved_changes(&self, _cx: &Context<Self>) -> bool {
+        self.has_profile_unsaved_changes() || self.has_role_unsaved_changes()
+    }
+
+    pub fn attempt_close(&mut self, cx: &mut Context<Self>) {
+        if self.crop_state.is_some() {
+            self.crop_state = None;
+            cx.notify();
+            return;
+        }
+        if self.has_unsaved_changes(cx) {
+            self.unsaved_guard.trigger_shake(cx);
+            return;
+        }
+        self.bridge.update(cx, |b, cx| b.close_modal(cx));
+    }
+
+    fn revert_changes(&mut self, cx: &mut Context<Self>) {
+        self.name_input = self.orig_name.clone();
+        self.icon_url_input = self.orig_icon_url.clone();
+        self.banner_url_input = self.orig_banner_url.clone();
+        self.system_channel_id = self.orig_system_channel_id.clone();
+        self.pending_icon = None;
+        self.pending_banner = None;
+        if let Some(ref rid) = self.selected_role_id {
+            if let Some(role) = self.roles.iter().find(|r| &r.id == rid).cloned() {
+                self.apply_selected_role(Some(&role));
+            }
+        }
+        self.status_message = None;
+        cx.notify();
+    }
+
+    fn save_all_changes(&mut self, cx: &mut Context<Self>) {
+        if self.has_profile_unsaved_changes() && !self.is_saving_profile {
+            self.save_profile(cx);
+        }
+        if self.has_role_unsaved_changes() && !self.is_saving_role {
+            self.save_selected_role(cx);
+        }
+    }
+
     fn close(&self, cx: &mut Context<Self>) {
         self.bridge.update(cx, |b, cx| b.close_modal(cx));
     }
 
     fn select_tab(&mut self, tab: ServerSettingsTab, cx: &mut Context<Self>) {
+        let allowed = match tab {
+            ServerSettingsTab::Cargos => self.can_manage_roles_perms(cx),
+            ServerSettingsTab::Convites => self.can_create_invite_perms(cx),
+            ServerSettingsTab::Auditoria => self.can_manage_guild_perms(cx),
+            ServerSettingsTab::Perfil | ServerSettingsTab::Membros | ServerSettingsTab::Emojis => {
+                true
+            }
+        };
+        if !allowed {
+            return;
+        }
         self.active_tab = tab;
         self.status_message = None;
         match tab {
@@ -567,8 +777,6 @@ impl ServerSettingsModal {
         match self.active_input {
             ActiveInput::None => None,
             ActiveInput::GuildName => Some(&mut self.name_input),
-            ActiveInput::GuildIconUrl => Some(&mut self.icon_url_input),
-            ActiveInput::GuildBannerUrl => Some(&mut self.banner_url_input),
             ActiveInput::NewRoleName => Some(&mut self.new_role_name),
             ActiveInput::EditRoleName => Some(&mut self.edit_role_name),
             ActiveInput::MemberSearch => Some(&mut self.member_search),
@@ -606,11 +814,22 @@ impl ServerSettingsModal {
                     cx.notify();
                     return;
                 };
-                match target {
-                    UploadTarget::GuildIcon => modal.is_uploading_icon = true,
-                    UploadTarget::GuildBanner => modal.is_uploading_banner = true,
-                    UploadTarget::Emoji => modal.is_uploading_emoji = true,
+
+                // GuildIcon and GuildBanner use deferred upload + ImageCropModal
+                if matches!(target, UploadTarget::GuildIcon | UploadTarget::GuildBanner) {
+                    let is_banner = target == UploadTarget::GuildBanner;
+                    let kind = if is_banner {
+                        CropKind::GuildBanner
+                    } else {
+                        CropKind::GuildIcon
+                    };
+                    modal.crop_state = Some((is_banner, ImageCropState::for_kind(path, kind)));
+                    modal.status_message = None;
+                    cx.notify();
+                    return;
                 }
+
+                modal.is_uploading_emoji = true;
                 modal.status_message = None;
                 cx.notify();
 
@@ -634,73 +853,41 @@ impl ServerSettingsModal {
                     let bytes = tokio::fs::read(&path_clone)
                         .await
                         .map_err(|e| format!("Falha ao ler arquivo: {e}"))?;
-                    let res = match target {
-                        UploadTarget::GuildIcon => {
-                            core.api().upload_guild_icon(bytes, &filename, mime).await
-                        }
-                        UploadTarget::GuildBanner => {
-                            core.api().upload_guild_banner(bytes, &filename, mime).await
-                        }
-                        UploadTarget::Emoji => {
-                            core.api()
-                                .upload_attachment(bytes, &filename, mime, false)
-                                .await
-                        }
-                    }
-                    .map_err(|e| e.to_string())?;
+                    let res = core
+                        .api()
+                        .upload_attachment(bytes, &filename, mime, false)
+                        .await
+                        .map_err(|e| e.to_string())?;
                     Ok::<String, String>(res.url)
                 });
 
                 cx.spawn(async move |this, cx| {
                     let res = task.await;
                     let _ = this.update(cx, |modal, cx| {
-                        match target {
-                            UploadTarget::GuildIcon => modal.is_uploading_icon = false,
-                            UploadTarget::GuildBanner => modal.is_uploading_banner = false,
-                            UploadTarget::Emoji => modal.is_uploading_emoji = false,
-                        }
+                        modal.is_uploading_emoji = false;
                         match res {
-                            Ok(Ok(url)) => match target {
-                                UploadTarget::GuildIcon => {
-                                    modal.icon_url_input = url;
-                                    modal.status_message = Some((
-                                        "Ícone enviado. Clique em Salvar Alterações para aplicar."
-                                            .to_string(),
-                                        false,
-                                    ));
+                            Ok(Ok(url)) => {
+                                modal.new_emoji_url = url;
+                                if modal.new_emoji_name.trim().is_empty() && !stem.is_empty() {
+                                    let sanitized: String = stem
+                                        .to_lowercase()
+                                        .chars()
+                                        .map(|c| {
+                                            if c.is_ascii_alphanumeric() || c == '_' {
+                                                c
+                                            } else {
+                                                '_'
+                                            }
+                                        })
+                                        .take(32)
+                                        .collect();
+                                    modal.new_emoji_name = sanitized;
                                 }
-                                UploadTarget::GuildBanner => {
-                                    modal.banner_url_input = url;
-                                    modal.status_message = Some((
-                                        "Banner enviado. Clique em Salvar Alterações para aplicar."
-                                            .to_string(),
-                                        false,
-                                    ));
-                                }
-                                UploadTarget::Emoji => {
-                                    modal.new_emoji_url = url;
-                                    if modal.new_emoji_name.trim().is_empty() && !stem.is_empty() {
-                                        let sanitized: String = stem
-                                            .to_lowercase()
-                                            .chars()
-                                            .map(|c| {
-                                                if c.is_ascii_alphanumeric() || c == '_' {
-                                                    c
-                                                } else {
-                                                    '_'
-                                                }
-                                            })
-                                            .take(32)
-                                            .collect();
-                                        modal.new_emoji_name = sanitized;
-                                    }
-                                    modal.status_message = Some((
-                                        "Imagem do emoji enviada. Clique em Adicionar."
-                                            .to_string(),
-                                        false,
-                                    ));
-                                }
-                            },
+                                modal.status_message = Some((
+                                    "Imagem do emoji enviada. Clique em Adicionar.".to_string(),
+                                    false,
+                                ));
+                            }
                             Ok(Err(err)) => modal.status_message = Some((err, true)),
                             Err(err) => modal.status_message = Some((err.to_string(), true)),
                         }
@@ -714,21 +901,20 @@ impl ServerSettingsModal {
     }
 
     fn save_profile(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_guild_perms(cx) {
+            return;
+        }
         let name = self.name_input.trim().to_string();
         if name.is_empty() {
             self.status_message = Some(("Informe o nome do servidor.".to_string(), true));
             cx.notify();
             return;
         }
-        let icon = self.icon_url_input.trim().to_string();
-        let banner = self.banner_url_input.trim().to_string();
+        let icon_url = self.icon_url_input.trim().to_string();
+        let banner_url = self.banner_url_input.trim().to_string();
         let sys_ch = self.system_channel_id.trim().to_string();
-        let patch = json!({
-            "name": name,
-            "icon_url": if icon.is_empty() { serde_json::Value::Null } else { json!(icon) },
-            "banner_url": if banner.is_empty() { serde_json::Value::Null } else { json!(banner) },
-            "system_channel_id": if sys_ch.is_empty() { serde_json::Value::Null } else { json!(sys_ch) },
-        });
+        let pending_icon = self.pending_icon.clone();
+        let pending_banner = self.pending_banner.clone();
 
         let (core, rt) = {
             let b = self.bridge.read(cx);
@@ -740,13 +926,47 @@ impl ServerSettingsModal {
         cx.notify();
 
         let task = rt.spawn(async move {
-            let updated = core
-                .api()
+            let final_icon = if let Some(icon_res) = pending_icon {
+                let filename = icon_res.filename("guild-icon");
+                let up = core
+                    .api()
+                    .upload_guild_icon(icon_res.png_bytes, &filename, icon_res.mime_type)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                up.url
+            } else {
+                icon_url
+            };
+
+            let final_banner = if let Some(banner_res) = pending_banner {
+                let filename = banner_res.filename("guild-banner");
+                let up = core
+                    .api()
+                    .upload_guild_banner(banner_res.png_bytes, &filename, banner_res.mime_type)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                up.url
+            } else {
+                banner_url
+            };
+
+            let mut patch = json!({
+                "name": name,
+                "icon_url": final_icon,
+                "banner_url": final_banner,
+            });
+            if sys_ch.is_empty() {
+                patch["clear_system_channel"] = json!(true);
+            } else {
+                patch["system_channel_id"] = json!(sys_ch);
+            }
+
+            core.api()
                 .update_guild(&guild_id, &patch)
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = core.hydrate().await;
-            Ok::<Guild, String>(updated)
+            Ok::<(String, String, String, String), String>((name, final_icon, final_banner, sys_ch))
         });
 
         cx.spawn(async move |this, cx| {
@@ -754,7 +974,17 @@ impl ServerSettingsModal {
             let _ = this.update(cx, |modal, cx| {
                 modal.is_saving_profile = false;
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok((saved_name, saved_icon, saved_banner, saved_sys_ch))) => {
+                        modal.name_input = saved_name.clone();
+                        modal.icon_url_input = saved_icon.clone();
+                        modal.banner_url_input = saved_banner.clone();
+                        modal.system_channel_id = saved_sys_ch.clone();
+                        modal.orig_name = saved_name;
+                        modal.orig_icon_url = saved_icon;
+                        modal.orig_banner_url = saved_banner;
+                        modal.orig_system_channel_id = saved_sys_ch;
+                        modal.pending_icon = None;
+                        modal.pending_banner = None;
                         modal.status_message =
                             Some(("Perfil do servidor atualizado.".to_string(), false));
                         modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
@@ -772,56 +1002,52 @@ impl ServerSettingsModal {
         .detach();
     }
 
-    fn open_delete_or_leave_confirm(&mut self, is_owner: bool, cx: &mut Context<Self>) {
+    fn open_delete_or_leave_confirm(
+        &mut self,
+        is_owner: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if is_owner {
+            let two_fa_enabled = self
+                .bridge
+                .read(cx)
+                .snapshot
+                .current_user
+                .as_ref()
+                .and_then(|u| u.two_factor_enabled)
+                .unwrap_or(false);
+            self.delete_modal_open = true;
+            self.delete_confirm_input.clear();
+            self.delete_2fa_input.clear();
+            self.delete_requires_2fa = two_fa_enabled;
+            self.delete_error = None;
+            self.is_deleting_guild = false;
+            window.focus(&self.delete_name_focus);
+            cx.notify();
+            return;
+        }
+
         let guild_name = self
             .current_guild(cx)
             .map(|g| g.name)
             .unwrap_or_else(|| "este servidor".to_string());
 
-        let dialog = if is_owner {
-            cx.new(|cx| {
-                DialogView::single_input(
-                    format!("Excluir {guild_name}"),
-                    format!(
-                        "Esta ação é permanente e não pode ser desfeita. Digite \"{guild_name}\" para confirmar:"
-                    ),
-                    guild_name.clone(),
-                    "",
-                    "Excluir Servidor",
-                    cx,
-                )
-            })
-        } else {
-            cx.new(|cx| {
-                DialogView::confirm(
-                    format!("Sair de {guild_name}"),
-                    "Você deixará de participar dos canais deste servidor.".to_string(),
-                    "Sair do Servidor",
-                    true,
-                    cx,
-                )
-            })
-        };
+        let dialog = cx.new(|cx| {
+            DialogView::confirm(
+                format!("Sair de {guild_name}"),
+                "Você deixará de participar dos canais deste servidor.".to_string(),
+                "Sair do Servidor",
+                true,
+                cx,
+            )
+        });
 
-        let expected_name = guild_name;
-        let sub = cx.subscribe(&dialog, move |modal, dialog_entity, ev: &DialogEvent, cx| match ev {
-            DialogEvent::Confirmed(typed) => {
-                if is_owner {
-                    if typed.as_deref().map(str::trim) != Some(expected_name.trim()) {
-                        dialog_entity.update(cx, |d, cx| {
-                            d.set_error(
-                                Some(format!(
-                                    "Digite exatamente \"{expected_name}\" para confirmar."
-                                )),
-                                cx,
-                            );
-                        });
-                        return;
-                    }
-                }
+        let sub = cx.subscribe(&dialog, move |modal, _, ev: &DialogEvent, cx| match ev {
+            DialogEvent::Confirmed(_) => {
                 modal.confirm_dialog = None;
                 modal._dialog_sub = None;
-                modal.execute_delete_or_leave(is_owner, cx);
+                modal.execute_leave_guild(cx);
             }
             DialogEvent::Dismissed => {
                 modal.confirm_dialog = None;
@@ -834,7 +1060,39 @@ impl ServerSettingsModal {
         cx.notify();
     }
 
-    fn execute_delete_or_leave(&mut self, is_owner: bool, cx: &mut Context<Self>) {
+    fn submit_delete_guild(&mut self, cx: &mut Context<Self>) {
+        if self.is_deleting_guild {
+            return;
+        }
+        let Some(guild) = self.current_guild(cx) else {
+            return;
+        };
+        if !self
+            .delete_confirm_input
+            .trim()
+            .eq_ignore_ascii_case(guild.name.trim())
+        {
+            self.delete_error = Some(format!(
+                "Digite \"{}\" para confirmar a exclusão.",
+                guild.name
+            ));
+            cx.notify();
+            return;
+        }
+        let code = self.delete_2fa_input.trim().to_string();
+        if self.delete_requires_2fa && code.is_empty() {
+            self.delete_error = Some(
+                "Informe seu código 2FA (TOTP de 6 dígitos ou código de backup).".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let code_opt = if code.is_empty() { None } else { Some(code) };
+        self.is_deleting_guild = true;
+        self.delete_error = None;
+        cx.notify();
+
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -842,17 +1100,75 @@ impl ServerSettingsModal {
         let guild_id = self.guild_id.clone();
 
         let task = rt.spawn(async move {
-            if is_owner {
-                core.api()
-                    .delete_guild(&guild_id, None)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            } else {
-                core.api()
-                    .leave_guild(&guild_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            core.api()
+                .delete_guild(&guild_id, code_opt.as_deref())
+                .await?;
+            let _ = core.hydrate().await;
+            Ok::<(), ApiError>(())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_deleting_guild = false;
+                match res {
+                    Ok(Ok(())) => {
+                        modal.delete_modal_open = false;
+                        modal.delete_confirm_input.clear();
+                        modal.delete_2fa_input.clear();
+                        modal.delete_requires_2fa = false;
+                        modal.delete_error = None;
+                        modal.bridge.update(cx, |b, cx| {
+                            b.refresh_snapshot(cx);
+                            b.close_modal(cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        let is_2fa = matches!(
+                            &err,
+                            ApiError::Http { status: 428, .. }
+                                | ApiError::Http {
+                                    requires_2fa: true,
+                                    ..
+                                }
+                        ) || {
+                            let msg = err.to_string();
+                            msg.contains("2fa_required")
+                                || msg.contains("2FA")
+                                || msg.contains("Autenticação de dois fatores")
+                        };
+                        if is_2fa {
+                            modal.delete_requires_2fa = true;
+                            modal.delete_error = Some(
+                                "Autenticação 2FA necessária. Informe o código TOTP ou de backup abaixo."
+                                    .to_string(),
+                            );
+                        } else {
+                            modal.delete_error = Some(err.to_string());
+                        }
+                    }
+                    Err(err) => {
+                        modal.delete_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_leave_guild(&mut self, cx: &mut Context<Self>) {
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let guild_id = self.guild_id.clone();
+
+        let task = rt.spawn(async move {
+            core.api()
+                .leave_guild(&guild_id)
+                .await
+                .map_err(|e| e.to_string())?;
             let _ = core.hydrate().await;
             Ok::<(), String>(())
         });
@@ -880,6 +1196,113 @@ impl ServerSettingsModal {
         .detach();
     }
 
+    fn open_transfer_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let my_id = self.current_user_id(cx);
+        let is_owner = self
+            .current_guild(cx)
+            .is_some_and(|g| !g.owner_id.is_empty() && g.owner_id.eq_ignore_ascii_case(&my_id));
+        if !is_owner {
+            return;
+        }
+        self.transfer_modal_open = true;
+        self.transfer_search.clear();
+        self.transfer_target_id = None;
+        self.transfer_acknowledge = false;
+        self.transfer_confirm_input.clear();
+        self.transfer_error = None;
+        self.is_transferring = false;
+        window.focus(&self.transfer_search_focus);
+        cx.notify();
+    }
+
+    fn submit_transfer_ownership(&mut self, cx: &mut Context<Self>) {
+        if self.is_transferring {
+            return;
+        }
+        let my_id = self.current_user_id(cx);
+        let Some(guild) = self.current_guild(cx) else {
+            return;
+        };
+        if !guild.owner_id.eq_ignore_ascii_case(&my_id) {
+            return;
+        }
+        let Some(ref target_id) = self.transfer_target_id else {
+            self.transfer_error = Some("Selecione um membro para transferir a posse.".to_string());
+            cx.notify();
+            return;
+        };
+        if target_id.eq_ignore_ascii_case(&guild.owner_id) {
+            self.transfer_error = Some("Selecione um membro que não seja o dono atual.".to_string());
+            cx.notify();
+            return;
+        }
+        if !self.transfer_acknowledge {
+            self.transfer_error =
+                Some("Confirme que reconhece a transferência irreversível de posse.".to_string());
+            cx.notify();
+            return;
+        }
+        if !self
+            .transfer_confirm_input
+            .trim()
+            .eq_ignore_ascii_case(guild.name.trim())
+        {
+            self.transfer_error = Some(format!(
+                "Digite \"{}\" para confirmar a transferência.",
+                guild.name
+            ));
+            cx.notify();
+            return;
+        }
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let guild_id = guild.id.clone();
+        let new_owner_id = target_id.clone();
+
+        self.is_transferring = true;
+        self.transfer_error = None;
+        cx.notify();
+
+        let task = rt.spawn(async move {
+            core.api()
+                .transfer_guild_ownership(&guild_id, &new_owner_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<(), String>(())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_transferring = false;
+                match res {
+                    Ok(Ok(())) => {
+                        modal.transfer_modal_open = false;
+                        modal.transfer_target_id = None;
+                        modal.transfer_acknowledge = false;
+                        modal.transfer_confirm_input.clear();
+                        modal.transfer_error = None;
+                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        modal.transfer_error = Some(err);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        modal.transfer_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn load_roles(&mut self, cx: &mut Context<Self>) {
         let (core, rt) = {
             let b = self.bridge.read(cx);
@@ -901,7 +1324,7 @@ impl ServerSettingsModal {
             let _ = this.update(cx, |modal, cx| {
                 modal.is_loading_roles = false;
                 if let Ok(Ok(mut roles)) = res {
-                    roles.sort_by(|a, b| b.position.cmp(&a.position));
+                    sort_roles_by_hierarchy(&mut roles);
                     modal.roles = roles;
                     let current = modal
                         .selected_role_id
@@ -918,6 +1341,9 @@ impl ServerSettingsModal {
     }
 
     fn create_role(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_roles_perms(cx) {
+            return;
+        }
         let name = self.new_role_name.trim().to_string();
         if name.is_empty() {
             self.status_message = Some(("Informe o nome do cargo.".to_string(), true));
@@ -949,7 +1375,7 @@ impl ServerSettingsModal {
                     Ok(Ok(role)) => {
                         modal.apply_selected_role(Some(&role));
                         modal.roles.push(role);
-                        modal.roles.sort_by(|a, b| b.position.cmp(&a.position));
+                        sort_roles_by_hierarchy(&mut modal.roles);
                         modal.status_message = Some(("Cargo criado com sucesso.".to_string(), false));
                         modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
                     }
@@ -963,6 +1389,9 @@ impl ServerSettingsModal {
     }
 
     fn save_selected_role(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_roles_perms(cx) {
+            return;
+        }
         let Some(role_id) = self.selected_role_id.clone() else {
             return;
         };
@@ -1037,6 +1466,9 @@ impl ServerSettingsModal {
     }
 
     fn confirm_delete_role(&mut self, role_id: String, role_name: String, cx: &mut Context<Self>) {
+        if !self.can_manage_roles_perms(cx) {
+            return;
+        }
         let dialog = cx.new(|cx| {
             DialogView::confirm(
                 format!("Excluir cargo @{role_name}"),
@@ -1064,6 +1496,9 @@ impl ServerSettingsModal {
     }
 
     fn delete_role(&mut self, role_id: String, cx: &mut Context<Self>) {
+        if !self.can_manage_roles_perms(cx) {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1101,12 +1536,121 @@ impl ServerSettingsModal {
         .detach();
     }
 
+    fn move_role(&mut self, role_id: String, direction: i32, cx: &mut Context<Self>) {
+        if self.is_saving_role {
+            return;
+        }
+        let Some(idx) = self.roles.iter().position(|r| r.id == role_id) else {
+            return;
+        };
+        let target_idx = if direction < 0 {
+            if idx == 0 {
+                return;
+            }
+            idx - 1
+        } else {
+            if idx + 1 >= self.roles.len() {
+                return;
+            }
+            idx + 1
+        };
+
+        let role_a = self.roles[idx].clone();
+        let role_b = self.roles[target_idx].clone();
+        if role_a.name == "@everyone" || role_b.name == "@everyone" {
+            return;
+        }
+
+        let (core, rt, my_id) = {
+            let b = self.bridge.read(cx);
+            (
+                Arc::clone(&b.core),
+                b.rt.clone(),
+                b.snapshot
+                    .current_user
+                    .as_ref()
+                    .map(|u| u.id.clone())
+                    .unwrap_or_default(),
+            )
+        };
+        if let Some(guild) = self.current_guild(cx) {
+            if !can_edit_role(&guild, &my_id, &role_a) || !can_edit_role(&guild, &my_id, &role_b) {
+                self.status_message = Some((
+                    "Você não tem permissão para reordenar este cargo.".to_string(),
+                    true,
+                ));
+                cx.notify();
+                return;
+            }
+        }
+
+        let (new_pos_a, new_pos_b) = if role_a.position != role_b.position {
+            (role_b.position, role_a.position)
+        } else {
+            (target_idx as i32 + 1, idx as i32 + 1)
+        };
+
+        let guild_id = self.guild_id.clone();
+        let id_a = role_a.id.clone();
+        let id_b = role_b.id.clone();
+        self.is_saving_role = true;
+        self.status_message = None;
+        cx.notify();
+
+        let task = rt.spawn(async move {
+            core.api()
+                .update_role(&guild_id, &id_a, &json!({ "position": new_pos_a }))
+                .await
+                .map_err(|e| e.to_string())?;
+            core.api()
+                .update_role(&guild_id, &id_b, &json!({ "position": new_pos_b }))
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            let roles = core
+                .api()
+                .list_roles(&guild_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<Vec<Role>, String>(roles)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_saving_role = false;
+                match res {
+                    Ok(Ok(mut roles)) => {
+                        sort_roles_by_hierarchy(&mut roles);
+                        modal.roles = roles;
+                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => modal.status_message = Some((err, true)),
+                    Err(err) => modal.status_message = Some((err.to_string(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn confirm_member_moderation(
         &mut self,
         member: User,
         action: &'static str,
         cx: &mut Context<Self>,
     ) {
+        let required_bit = match action {
+            "kick" => KICK_MEMBERS,
+            _ => BAN_MEMBERS,
+        };
+        let my_id = self.current_user_id(cx);
+        let allowed = self
+            .current_guild(cx)
+            .is_some_and(|g| can_moderate_member(&g, &my_id, &member.id, required_bit));
+        if !allowed {
+            return;
+        }
         let display = member
             .display_name
             .as_deref()
@@ -1214,6 +1758,13 @@ impl ServerSettingsModal {
         duration_seconds: i64,
         cx: &mut Context<Self>,
     ) {
+        let my_id = self.current_user_id(cx);
+        let allowed = self
+            .current_guild(cx)
+            .is_some_and(|g| can_moderate_member(&g, &my_id, &member.id, MUTE_MEMBERS));
+        if !allowed {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1289,6 +1840,9 @@ impl ServerSettingsModal {
     }
 
     fn create_invite_now(&mut self, cx: &mut Context<Self>) {
+        if !self.can_create_invite_perms(cx) {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1322,6 +1876,9 @@ impl ServerSettingsModal {
     }
 
     fn revoke_invite(&mut self, code: String, cx: &mut Context<Self>) {
+        if !self.can_manage_guild_perms(cx) {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1385,6 +1942,9 @@ impl ServerSettingsModal {
     }
 
     fn create_emoji(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_guild_perms(cx) {
+            return;
+        }
         let name = self.new_emoji_name.trim().replace(' ', "_");
         let url = self.new_emoji_url.trim().to_string();
         if name.is_empty() || url.is_empty() {
@@ -1429,6 +1989,9 @@ impl ServerSettingsModal {
     }
 
     fn delete_emoji(&mut self, emoji_id: String, cx: &mut Context<Self>) {
+        if !self.can_manage_guild_perms(cx) {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1463,6 +2026,9 @@ impl ServerSettingsModal {
     }
 
     fn load_audit_logs(&mut self, cx: &mut Context<Self>) {
+        if !self.can_manage_guild_perms(cx) {
+            return;
+        }
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
@@ -1524,23 +2090,36 @@ impl ServerSettingsModal {
         .detach();
     }
 
-    fn render_sidebar_nav(&self, guild_name: &str, cx: &mut Context<Self>) -> Div {
-        let tabs: &[(ServerSettingsTab, &str)] = &[
-            (ServerSettingsTab::Perfil, "Perfil do Servidor"),
-            (ServerSettingsTab::Cargos, "Cargos"),
-            (ServerSettingsTab::Membros, "Membros"),
-            (ServerSettingsTab::Convites, "Convites"),
-            (ServerSettingsTab::Emojis, "Emojis"),
-            (ServerSettingsTab::Auditoria, "Registro de Auditoria"),
+    fn render_sidebar_nav(
+        &self,
+        guild_name: &str,
+        palette: &ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let can_manage_guild = self.can_manage_guild_perms(cx);
+        let can_manage_roles = self.can_manage_roles_perms(cx);
+        let can_create_invite = self.can_create_invite_perms(cx);
+
+        let tabs: &[(ServerSettingsTab, &str, bool)] = &[
+            (ServerSettingsTab::Perfil, "Perfil do Servidor", true),
+            (ServerSettingsTab::Cargos, "Cargos", can_manage_roles),
+            (ServerSettingsTab::Membros, "Membros", true),
+            (ServerSettingsTab::Convites, "Convites", can_create_invite),
+            (ServerSettingsTab::Emojis, "Emojis", true),
+            (
+                ServerSettingsTab::Auditoria,
+                "Registro de Auditoria",
+                can_manage_guild,
+            ),
         ];
 
         let mut nav = div()
             .w(px(210.0))
             .h_full()
             .p(px(14.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(palette.bg_darker))
             .border_r_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -1549,14 +2128,17 @@ impl ServerSettingsModal {
                 div()
                     .px(px(8.0))
                     .pb(px(8.0))
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_xs()
                     .font_weight(FontWeight::BOLD)
                     .overflow_hidden()
                     .child(guild_name.to_uppercase()),
             );
 
-        for (tab, label) in tabs {
+        for (tab, label, visible) in tabs {
+            if !*visible {
+                continue;
+            }
             let tab = *tab;
             let active = self.active_tab == tab;
             nav = nav.child(
@@ -1565,11 +2147,15 @@ impl ServerSettingsModal {
                     .px(px(10.0))
                     .py(px(8.0))
                     .rounded(px(6.0))
-                    .bg(if active { rgb(BG_ACTIVE) } else { rgba(0x00000000) })
-                    .text_color(if active {
-                        rgb(TEXT_PRIMARY)
+                    .bg(if active {
+                        rgb(palette.bg_active)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgba(0x00000000)
+                    })
+                    .text_color(if active {
+                        rgb(palette.text_primary)
+                    } else {
+                        rgb(palette.text_secondary)
                     })
                     .text_sm()
                     .font_weight(if active {
@@ -1578,7 +2164,10 @@ impl ServerSettingsModal {
                         FontWeight::MEDIUM
                     })
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| {
+                        s.bg(rgb(palette.bg_hover))
+                            .text_color(rgb(palette.text_primary))
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_tab(tab, cx);
                     }))
@@ -1593,7 +2182,9 @@ impl ServerSettingsModal {
         &self,
         guild: &Guild,
         is_owner: bool,
+        can_manage: bool,
         base_url: &str,
+        palette: &ThemePalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1614,18 +2205,18 @@ impl ServerSettingsModal {
         } else {
             self.name_input.trim().to_string()
         };
-        let preview_icon = if self.icon_url_input.trim().is_empty() {
+        let preview_icon_url = if self.icon_url_input.trim().is_empty() {
             None
         } else {
             Some(resolve_media_url(base_url, self.icon_url_input.trim()))
         };
-        let preview_banner = if self.banner_url_input.trim().is_empty() {
+        let preview_banner_url = if self.banner_url_input.trim().is_empty() {
             None
         } else {
             Some(resolve_media_url(base_url, self.banner_url_input.trim()))
         };
-        let has_icon = !self.icon_url_input.trim().is_empty();
-        let has_banner = !self.banner_url_input.trim().is_empty();
+        let has_icon = self.pending_icon.is_some() || !self.icon_url_input.trim().is_empty();
+        let has_banner = self.pending_banner.is_some() || !self.banner_url_input.trim().is_empty();
 
         let left_col = div()
             .flex_1()
@@ -1639,34 +2230,49 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("NOME DO SERVIDOR"),
                     )
-                    .child(render_input_box(
-                        "srv-name-input",
-                        &self.name_input,
-                        "Nome do servidor",
-                        self.input_focus.clone(),
-                        input_focused && self.active_input == ActiveInput::GuildName,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::GuildName;
-                            cx.notify();
-                        }),
-                        cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.close(cx);
-                                return;
-                            }
-                            if handle_input_with_clipboard(&mut this.name_input, ev, cx) {
-                                this.save_profile(cx);
-                            } else {
+                    .child(if can_manage {
+                        render_input_box(
+                            "srv-name-input",
+                            &self.name_input,
+                            "Nome do servidor",
+                            self.input_focus.clone(),
+                            input_focused && self.active_input == ActiveInput::GuildName,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::GuildName;
                                 cx.notify();
-                            }
-                            let _ = window;
-                        }),
-                    )),
+                            }),
+                            cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "escape" {
+                                    this.attempt_close(cx);
+                                    return;
+                                }
+                                if handle_input_with_clipboard(&mut this.name_input, ev, cx) {
+                                    this.save_profile(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                                let _ = window;
+                            }),
+                        )
+                    } else {
+                        div()
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(palette.bg_darkest))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .text_color(rgb(palette.text_muted))
+                            .child(self.name_input.clone())
+                    }),
             )
             .child(
                 div()
@@ -1675,7 +2281,7 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("ÍCONE DO SERVIDOR"),
@@ -1685,61 +2291,44 @@ impl ServerSettingsModal {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().flex_1().child(render_input_box(
-                                "srv-icon-input",
-                                &self.icon_url_input,
-                                "https://... ou /assets/...",
-                                self.input_focus.clone(),
-                                input_focused && self.active_input == ActiveInput::GuildIconUrl,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_input = ActiveInput::GuildIconUrl;
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                    if ev.keystroke.key == "escape" {
-                                        this.close(cx);
-                                        return;
-                                    }
-                                    if handle_input_with_clipboard(&mut this.icon_url_input, ev, cx)
-                                    {
-                                        this.save_profile(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )))
                             .child(
                                 div()
                                     .id("srv-pick-icon-btn")
-                                    .h(px(38.0))
-                                    .px(px(12.0))
+                                    .h(px(36.0))
+                                    .px(px(14.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(BG_ELEVATED))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(rgb(palette.brand))
+                                    .text_color(rgb(0xffffff))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.is_uploading_icon {
-                                            this.pick_and_upload_image(UploadTarget::GuildIcon, cx);
-                                        }
-                                    }))
+                                    .when(can_manage, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(rgb(palette.brand_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.is_uploading_icon {
+                                                    this.pick_and_upload_image(
+                                                        UploadTarget::GuildIcon,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                    })
+                                    .when(!can_manage, |d| d.opacity(0.45))
                                     .child(if self.is_uploading_icon {
                                         "Enviando..."
                                     } else {
-                                        "Arquivo"
+                                        "Alterar Ícone"
                                     }),
                             )
-                            .when(has_icon, |d| {
+                            .when(has_icon && can_manage, |d| {
                                 d.child(
                                     div()
                                         .id("srv-remove-icon-btn")
-                                        .h(px(38.0))
-                                        .px(px(10.0))
+                                        .h(px(36.0))
+                                        .px(px(12.0))
                                         .rounded(px(8.0))
                                         .bg(rgba(0xda373c22))
                                         .text_color(rgb(DND_RED))
@@ -1749,9 +2338,10 @@ impl ServerSettingsModal {
                                         .items_center()
                                         .gap(px(4.0))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(0xffffff)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.icon_url_input.clear();
+                                            this.pending_icon = None;
                                             cx.notify();
                                         }))
                                         .child(svg_icon("icons/trash-2.svg", 13.0, rgb(DND_RED)))
@@ -1767,7 +2357,7 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("BANNER DO SERVIDOR"),
@@ -1777,67 +2367,44 @@ impl ServerSettingsModal {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().flex_1().child(render_input_box(
-                                "srv-banner-input",
-                                &self.banner_url_input,
-                                "https://... (opcional)",
-                                self.input_focus.clone(),
-                                input_focused && self.active_input == ActiveInput::GuildBannerUrl,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active_input = ActiveInput::GuildBannerUrl;
-                                    cx.notify();
-                                }),
-                                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                    if ev.keystroke.key == "escape" {
-                                        this.close(cx);
-                                        return;
-                                    }
-                                    if handle_input_with_clipboard(
-                                        &mut this.banner_url_input,
-                                        ev,
-                                        cx,
-                                    ) {
-                                        this.save_profile(cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )))
                             .child(
                                 div()
                                     .id("srv-pick-banner-btn")
-                                    .h(px(38.0))
-                                    .px(px(12.0))
+                                    .h(px(36.0))
+                                    .px(px(14.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(BG_ELEVATED))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(rgb(palette.bg_elevated))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if !this.is_uploading_banner {
-                                            this.pick_and_upload_image(
-                                                UploadTarget::GuildBanner,
-                                                cx,
-                                            );
-                                        }
-                                    }))
+                                    .when(can_manage, |d| {
+                                        d.cursor_pointer()
+                                            .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.is_uploading_banner {
+                                                    this.pick_and_upload_image(
+                                                        UploadTarget::GuildBanner,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                    })
+                                    .when(!can_manage, |d| d.opacity(0.45))
                                     .child(if self.is_uploading_banner {
                                         "Enviando..."
                                     } else {
-                                        "Arquivo"
+                                        "Alterar Banner"
                                     }),
                             )
-                            .when(has_banner, |d| {
+                            .when(has_banner && can_manage, |d| {
                                 d.child(
                                     div()
                                         .id("srv-remove-banner-btn")
-                                        .h(px(38.0))
-                                        .px(px(10.0))
+                                        .h(px(36.0))
+                                        .px(px(12.0))
                                         .rounded(px(8.0))
                                         .bg(rgba(0xda373c22))
                                         .text_color(rgb(DND_RED))
@@ -1847,9 +2414,10 @@ impl ServerSettingsModal {
                                         .items_center()
                                         .gap(px(4.0))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(0xffffff)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.banner_url_input.clear();
+                                            this.pending_banner = None;
                                             cx.notify();
                                         }))
                                         .child(svg_icon("icons/trash-2.svg", 13.0, rgb(DND_RED)))
@@ -1859,7 +2427,18 @@ impl ServerSettingsModal {
                     ),
             )
             .child({
-                let mut ch_list = div().flex().flex_wrap().gap(px(6.0));
+                let mut ch_list = div()
+                    .id("srv-sysch-list")
+                    .max_h(px(140.0))
+                    .overflow_y_scroll()
+                    .p(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.bg_darker))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0));
                 ch_list = ch_list.child(
                     div()
                         .id("srv-sysch-none")
@@ -1867,20 +2446,26 @@ impl ServerSettingsModal {
                         .py(px(5.0))
                         .rounded(px(6.0))
                         .bg(if self.system_channel_id.is_empty() {
-                            rgb(BRAND)
+                            rgb(palette.brand)
                         } else {
-                            rgb(BG_DARKEST)
+                            rgb(palette.bg_darkest)
                         })
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(if self.system_channel_id.is_empty() {
+                            rgb(0xffffff)
+                        } else {
+                            rgb(palette.text_primary)
+                        })
                         .text_xs()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.system_channel_id.clear();
-                            cx.notify();
-                        }))
+                        .when(can_manage, |d| {
+                            d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                                this.system_channel_id.clear();
+                                cx.notify();
+                            }))
+                        })
+                        .when(!can_manage, |d| d.opacity(0.6))
                         .child("Nenhum"),
                 );
-                for ch in text_channels.into_iter().take(6) {
+                for ch in text_channels {
                     let cid = ch.id.clone();
                     let selected = self.system_channel_id == cid;
                     ch_list = ch_list.child(
@@ -1889,18 +2474,36 @@ impl ServerSettingsModal {
                             .px(px(10.0))
                             .py(px(5.0))
                             .rounded(px(6.0))
-                            .bg(if selected { rgb(BRAND) } else { rgb(BG_DARKEST) })
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(if selected {
+                                rgb(palette.brand)
+                            } else {
+                                rgb(palette.bg_darkest)
+                            })
+                            .text_color(if selected {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(palette.text_primary)
+                            })
                             .text_xs()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.system_channel_id = cid.clone();
-                                cx.notify();
-                            }))
-                            .child(svg_icon("icons/hash.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .when(can_manage, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.system_channel_id = cid.clone();
+                                    cx.notify();
+                                }))
+                            })
+                            .when(!can_manage, |d| d.opacity(0.6))
+                            .child(svg_icon(
+                                "icons/hash.svg",
+                                12.0,
+                                if selected {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(palette.text_secondary)
+                                },
+                            ))
                             .child(ch.name.clone()),
                     );
                 }
@@ -1911,7 +2514,7 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("CANAL DE BOAS-VINDAS"),
@@ -1922,32 +2525,33 @@ impl ServerSettingsModal {
                 div()
                     .flex()
                     .items_center()
+                    .flex_wrap()
                     .gap(px(10.0))
                     .pt(px(6.0))
-                    .child(
-                        div()
-                            .id("srv-save-profile")
-                            .h(px(36.0))
-                            .px(px(16.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_profile(cx);
-                            }))
-                            .child(if self.is_saving_profile {
-                                "Salvando..."
-                            } else {
-                                "Salvar Alterações"
-                            }),
-                    )
+                    .when(is_owner, |d| {
+                        d.child(
+                            div()
+                                .id("srv-transfer-ownership-btn")
+                                .h(px(36.0))
+                                .px(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(rgba(0xf0b23226))
+                                .text_color(rgb(0xf0b232))
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xf0b23244)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_transfer_modal(window, cx);
+                                }))
+                                .child(svg_icon("icons/crown.svg", 14.0, rgb(0xf0b232)))
+                                .child("Transferir Posse"),
+                        )
+                    })
                     .child(
                         div()
                             .id("srv-danger-action")
@@ -1962,9 +2566,9 @@ impl ServerSettingsModal {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_delete_or_leave_confirm(is_owner, cx);
+                            .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(0xffffff)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_delete_or_leave_confirm(is_owner, window, cx);
                             }))
                             .child(if is_owner {
                                 "Excluir Servidor"
@@ -1975,41 +2579,115 @@ impl ServerSettingsModal {
             );
 
         let mut banner_box = div()
+            .id("srv-card-banner-pick")
             .w_full()
             .h(px(96.0))
-            .bg(rgb(BRAND))
+            .rounded_t(px(9.0))
+            .bg(rgb(palette.brand))
             .overflow_hidden()
-            .relative();
-        if let Some(banner_url) = preview_banner {
+            .relative()
+            .when(can_manage, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_and_upload_image(UploadTarget::GuildBanner, cx);
+                    }))
+            });
+        if let Some(ref pending) = self.pending_banner {
             banner_box = banner_box.child(
-                img(banner_url)
+                img(pending.temp_path.clone())
                     .size_full()
-                    .object_fit(ObjectFit::Cover),
+                    .rounded_t(px(9.0))
+                    .object_fit(ObjectFit::Fill),
+            );
+        } else if let Some(banner_url) = preview_banner_url {
+            let sized_banner = banner_uri_for_size(&banner_url, 320.0, 96.0);
+            banner_box = banner_box.child(
+                img(sized_banner)
+                    .size_full()
+                    .rounded_t(px(9.0))
+                    .object_fit(ObjectFit::Fill),
+            );
+        }
+        if can_manage {
+            banner_box = banner_box.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded_t(px(9.0))
+                    .bg(rgba(0x00000066))
+                    .opacity(0.0)
+                    .hover(|s| s.opacity(1.0))
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .p(px(8.0))
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded_full()
+                            .bg(rgba(0x000000aa))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon("icons/pencil.svg", 13.0, rgb(0xffffff))),
+                    ),
             );
         }
 
         let mut icon_box = div()
+            .id("srv-card-icon-pick")
+            .relative()
             .w(px(64.0))
             .h(px(64.0))
             .rounded(px(16.0))
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(palette.bg_darkest))
             .border_4()
-            .border_color(rgb(BG_DARKER))
+            .border_color(rgb(palette.bg_darker))
             .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
-            .text_color(rgb(TEXT_PRIMARY))
+            .text_color(rgb(palette.text_primary))
             .text_lg()
             .font_weight(FontWeight::BOLD)
-            .child(initials_for(&preview_name));
-        if let Some(icon_url) = preview_icon {
+            .when(can_manage, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pick_and_upload_image(UploadTarget::GuildIcon, cx);
+                    }))
+            });
+        if let Some(ref pending) = self.pending_icon {
+            icon_box = icon_box.child(
+                img(pending.temp_path.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            );
+        } else if let Some(icon_url) = preview_icon_url {
             icon_box = icon_box.child(
                 img(icon_url)
                     .size_full()
                     .object_fit(ObjectFit::Cover),
             );
+        } else {
+            icon_box = icon_box.child(initials_for(&preview_name));
         }
+        if can_manage {
+            icon_box = icon_box.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(rgba(0x00000077))
+                    .opacity(0.0)
+                    .hover(|s| s.opacity(1.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(svg_icon("icons/pencil.svg", 18.0, rgb(0xffffff))),
+            );
+        }
+
+        let created_label = format_created_month_year(&guild.created_at);
 
         let right_col = div()
             .w(px(250.0))
@@ -2019,7 +2697,7 @@ impl ServerSettingsModal {
             .gap(px(8.0))
             .child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(palette.text_secondary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("IDENTIDADE VISUAL"),
@@ -2027,9 +2705,9 @@ impl ServerSettingsModal {
             .child(
                 div()
                     .rounded(px(12.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(palette.bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(palette.border_subtle))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -2043,7 +2721,7 @@ impl ServerSettingsModal {
                             .child(div().mt(px(-44.0)).child(icon_box))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_base()
                                     .font_weight(FontWeight::BOLD)
                                     .child(preview_name),
@@ -2054,7 +2732,7 @@ impl ServerSettingsModal {
                                     .items_center()
                                     .gap(px(12.0))
                                     .text_xs()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(palette.text_muted))
                                     .child(
                                         div()
                                             .flex()
@@ -2077,23 +2755,38 @@ impl ServerSettingsModal {
                                             .child(svg_icon(
                                                 "icons/users.svg",
                                                 13.0,
-                                                rgb(TEXT_MUTED),
+                                                rgb(palette.text_muted),
                                             ))
                                             .child(format!("{} Membros", guild.members.len())),
                                     ),
-                            ),
+                            )
+                            .when_some(created_label, |d, label| {
+                                d.child(
+                                    div()
+                                        .text_color(rgb(palette.text_muted))
+                                        .text_xs()
+                                        .child(label),
+                                )
+                            }),
                     ),
             );
 
         div().flex().gap(px(20.0)).child(left_col).child(right_col)
     }
 
-    fn render_cargos_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_cargos_tab(
+        &self,
+        guild: &Guild,
+        my_id: &str,
+        palette: &ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let input_focused = self.input_focus.is_focused(window);
 
         let mut swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
         for hex in ROLE_COLOR_PRESETS {
-            let color_val = parse_hex_color(hex, BRAND);
+            let color_val = parse_hex_color(hex, palette.brand);
             let selected = self.new_role_color.eq_ignore_ascii_case(hex);
             let hex_owned = (*hex).to_string();
             swatches = swatches.child(
@@ -2105,7 +2798,7 @@ impl ServerSettingsModal {
                     .bg(rgb(color_val))
                     .border_2()
                     .border_color(if selected {
-                        rgb(TEXT_PRIMARY)
+                        rgb(palette.text_primary)
                     } else {
                         rgba(0x00000000)
                     })
@@ -2120,9 +2813,9 @@ impl ServerSettingsModal {
         let create_bar = div()
             .p(px(12.0))
             .rounded(px(10.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(palette.bg_darker))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -2143,7 +2836,7 @@ impl ServerSettingsModal {
                         }),
                         cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                             if ev.keystroke.key == "escape" {
-                                this.close(cx);
+                                this.attempt_close(cx);
                                 return;
                             }
                             if handle_input_with_clipboard(&mut this.new_role_name, ev, cx) {
@@ -2159,8 +2852,8 @@ impl ServerSettingsModal {
                             .h(px(38.0))
                             .px(px(14.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(palette.brand))
+                            .text_color(rgb(0xffffff))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -2168,11 +2861,11 @@ impl ServerSettingsModal {
                             .justify_center()
                             .gap(px(5.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                            .hover(|s| s.bg(rgb(palette.brand_hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.create_role(cx);
                             }))
-                            .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
+                            .child(svg_icon("icons/plus.svg", 13.0, rgb(0xffffff)))
                             .child("Criar Cargo"),
                     ),
             )
@@ -2182,44 +2875,148 @@ impl ServerSettingsModal {
         if self.is_loading_roles {
             list = list.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_sm()
                     .child("Carregando cargos..."),
             );
         } else if self.roles.is_empty() {
             list = list.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(palette.text_muted))
                     .text_sm()
                     .child("Nenhum cargo configurado neste servidor."),
             );
         } else {
-            for role in &self.roles {
-                let color_hex = parse_hex_color(&role.color, TEXT_MUTED);
+            let total_roles = self.roles.len();
+            for (idx, role) in self.roles.iter().enumerate() {
+                let color_hex = parse_hex_color(&role.color, palette.text_muted);
                 let is_selected = self.selected_role_id.as_deref() == Some(role.id.as_str());
+                let editable = can_edit_role(guild, my_id, role);
+                let is_everyone = role.name == "@everyone";
+                let can_move_up = !is_everyone
+                    && editable
+                    && idx > 0
+                    && self.roles[idx - 1].name != "@everyone"
+                    && can_edit_role(guild, my_id, &self.roles[idx - 1]);
+                let can_move_down = !is_everyone
+                    && editable
+                    && idx + 1 < total_roles
+                    && self.roles[idx + 1].name != "@everyone"
+                    && can_edit_role(guild, my_id, &self.roles[idx + 1]);
+
                 let role_cloned = role.clone();
                 let rid_del = role.id.clone();
                 let rname_del = role.name.clone();
+                let rid_up = role.id.clone();
+                let rid_down = role.id.clone();
                 let perm_summary = if (role.permissions & PERM_ADMINISTRATOR) != 0 {
                     "Admin".to_string()
                 } else {
                     format!("{} perms", role.permissions.count_ones())
                 };
 
-                let mut row = div()
+                let mut actions = div().flex().items_center().gap(px(4.0));
+                if !is_everyone {
+                    actions = actions
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("srv-role-up-{}", role.id)))
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(palette.bg_darkest))
+                                .border_1()
+                                .border_color(rgba(palette.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(can_move_up && !self.is_saving_role, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.move_role(rid_up.clone(), -1, cx);
+                                        }))
+                                })
+                                .when(!can_move_up || self.is_saving_role, |d| d.opacity(0.35))
+                                .child(svg_icon(
+                                    "icons/chevron-up.svg",
+                                    12.0,
+                                    rgb(palette.text_secondary),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("srv-role-down-{}", role.id)))
+                                .w(px(26.0))
+                                .h(px(26.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(palette.bg_darkest))
+                                .border_1()
+                                .border_color(rgba(palette.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(can_move_down && !self.is_saving_role, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(palette.bg_hover)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.move_role(rid_down.clone(), 1, cx);
+                                        }))
+                                })
+                                .when(!can_move_down || self.is_saving_role, |d| d.opacity(0.35))
+                                .child(svg_icon(
+                                    "icons/chevron-down.svg",
+                                    12.0,
+                                    rgb(palette.text_secondary),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("srv-del-role-{}", role.id)))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0xda373c22))
+                                .text_color(rgb(DND_RED))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(editable, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(0xffffff)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.confirm_delete_role(
+                                                rid_del.clone(),
+                                                rname_del.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .when(!editable, |d| d.opacity(0.4))
+                                .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
+                                .child("Excluir"),
+                        );
+                }
+
+                let row = div()
                     .id(SharedString::from(format!("srv-role-{}", role.id)))
                     .p(px(10.0))
                     .rounded(px(8.0))
                     .bg(if is_selected {
-                        rgb(BG_ACTIVE)
+                        rgb(palette.bg_active)
                     } else {
-                        rgb(BG_DARKER)
+                        rgb(palette.bg_darker)
                     })
                     .border_1()
                     .border_color(if is_selected {
-                        rgb(BRAND)
+                        rgb(palette.brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(palette.border_subtle)
                     })
                     .flex()
                     .items_center()
@@ -2238,38 +3035,19 @@ impl ServerSettingsModal {
                             .child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(rgb(color_hex)))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(palette.text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(role.name.clone()),
                             )
-                            .child(pill_badge(perm_summary, BG_DARKEST, TEXT_MUTED)),
-                    );
+                            .child(pill_badge(
+                                perm_summary,
+                                palette.bg_darkest,
+                                palette.text_muted,
+                            )),
+                    )
+                    .child(actions);
 
-                if role.name != "@everyone" {
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("srv-del-role-{}", role.id)))
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(0xda373c22))
-                            .text_color(rgb(DND_RED))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.confirm_delete_role(rid_del.clone(), rname_del.clone(), cx);
-                            }))
-                            .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
-                            .child("Excluir"),
-                    );
-                }
                 list = list.child(row);
             }
         }
@@ -2283,12 +3061,13 @@ impl ServerSettingsModal {
             .cloned()
         {
             let is_everyone = selected_role.name == "@everyone";
+            let can_edit_selected = can_edit_role(guild, my_id, &selected_role);
             let is_admin = (self.edit_role_permissions & PERM_ADMINISTRATOR) != 0;
-            let selected_color = parse_hex_color(&self.edit_role_color, BRAND);
+            let selected_color = parse_hex_color(&self.edit_role_color, palette.brand);
 
             let mut edit_swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
             for hex in ROLE_COLOR_PRESETS {
-                let color_val = parse_hex_color(hex, BRAND);
+                let color_val = parse_hex_color(hex, palette.brand);
                 let selected = self.edit_role_color.eq_ignore_ascii_case(hex);
                 let hex_owned = (*hex).to_string();
                 edit_swatches = edit_swatches.child(
@@ -2300,24 +3079,26 @@ impl ServerSettingsModal {
                         .bg(rgb(color_val))
                         .border_2()
                         .border_color(if selected {
-                            rgb(TEXT_PRIMARY)
+                            rgb(palette.text_primary)
                         } else {
                             rgba(0x00000000)
                         })
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.edit_role_color = hex_owned.clone();
-                            cx.notify();
-                        })),
+                        .when(can_edit_selected, |d| {
+                            d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                this.edit_role_color = hex_owned.clone();
+                                cx.notify();
+                            }))
+                        })
+                        .when(!can_edit_selected, |d| d.opacity(0.5)),
                 );
             }
 
             let mut editor = div()
                 .p(px(14.0))
                 .rounded(px(10.0))
-                .bg(rgb(BG_DARKER))
+                .bg(rgb(palette.bg_darker))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(palette.border_subtle))
                 .flex()
                 .flex_col()
                 .gap(px(14.0))
@@ -2341,39 +3122,27 @@ impl ServerSettingsModal {
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(palette.text_primary))
                                         .text_sm()
                                         .font_weight(FontWeight::BOLD)
                                         .child(format!("Editar Cargo: {}", selected_role.name)),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .id("srv-save-role-btn")
-                                .h(px(34.0))
-                                .px(px(14.0))
-                                .rounded(px(8.0))
-                                .bg(rgb(SPEAKING_GREEN))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.opacity(0.9))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.is_saving_role {
-                                        this.save_selected_role(cx);
-                                    }
-                                }))
-                                .child(if self.is_saving_role {
-                                    "Salvando..."
-                                } else {
-                                    "Salvar Cargo"
-                                }),
                         ),
                 );
+
+            if !can_edit_selected {
+                editor = editor.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0xf0b2321f))
+                        .border_1()
+                        .border_color(rgba(0xf0b23244))
+                        .text_color(rgb(palette.text_secondary))
+                        .text_xs()
+                        .child("Você não pode editar este cargo porque ele é igual ou superior ao seu maior cargo."),
+                );
+            }
 
             // Name input
             editor = editor.child(
@@ -2383,7 +3152,7 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("NOME DO CARGO"),
@@ -2393,14 +3162,27 @@ impl ServerSettingsModal {
                             .h(px(38.0))
                             .px(px(12.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(palette.border_subtle))
                             .flex()
                             .items_center()
                             .text_sm()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .child("@everyone (cargo padrão não pode ser renomeado)")
+                    } else if !can_edit_selected {
+                        div()
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(palette.bg_darkest))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .text_color(rgb(palette.text_muted))
+                            .child(self.edit_role_name.clone())
                     } else {
                         render_input_box(
                             "srv-edit-role-input",
@@ -2414,7 +3196,7 @@ impl ServerSettingsModal {
                             }),
                             cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                                 if ev.keystroke.key == "escape" {
-                                    this.close(cx);
+                                    this.attempt_close(cx);
                                     return;
                                 }
                                 if handle_input_with_clipboard(&mut this.edit_role_name, ev, cx) {
@@ -2435,7 +3217,7 @@ impl ServerSettingsModal {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(palette.text_secondary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("COR DO CARGO"),
@@ -2453,9 +3235,9 @@ impl ServerSettingsModal {
                         div()
                             .p(px(10.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(palette.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2468,14 +3250,14 @@ impl ServerSettingsModal {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(palette.text_primary))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Exibir separadamente"),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(palette.text_muted))
                                             .text_xs()
                                             .child("Exibir membros deste cargo em categoria própria na lista lateral."),
                                     ),
@@ -2484,9 +3266,9 @@ impl ServerSettingsModal {
                                 render_toggle_pill(
                                     "srv-role-hoist-toggle",
                                     self.edit_role_hoist,
-                                    is_everyone,
+                                    is_everyone || !can_edit_selected,
                                 )
-                                .when(!is_everyone, |d| {
+                                .when(!is_everyone && can_edit_selected, |d| {
                                     d.on_click(cx.listener(|this, _, _, cx| {
                                         this.edit_role_hoist = !this.edit_role_hoist;
                                         cx.notify();
@@ -2498,9 +3280,9 @@ impl ServerSettingsModal {
                         div()
                             .p(px(10.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(palette.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -2513,14 +3295,14 @@ impl ServerSettingsModal {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(palette.text_primary))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Permitir menção"),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(palette.text_muted))
                                             .text_xs()
                                             .child("Permite que membros usem @cargo no chat para notificar todos."),
                                     ),
@@ -2529,12 +3311,14 @@ impl ServerSettingsModal {
                                 render_toggle_pill(
                                     "srv-role-mentionable-toggle",
                                     self.edit_role_mentionable,
-                                    false,
+                                    !can_edit_selected,
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.edit_role_mentionable = !this.edit_role_mentionable;
-                                    cx.notify();
-                                })),
+                                .when(can_edit_selected, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.edit_role_mentionable = !this.edit_role_mentionable;
+                                        cx.notify();
+                                    }))
+                                }),
                             ),
                     ),
             );
@@ -2551,36 +3335,42 @@ impl ServerSettingsModal {
                         .justify_between()
                         .child(
                             div()
-                                .text_color(rgb(TEXT_SECONDARY))
+                                .text_color(rgb(palette.text_secondary))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("PERMISSÕES"),
                         )
-                        .when(self.edit_role_permissions != 0 && !is_everyone, |d| {
-                            d.child(
-                                div()
-                                    .id("srv-clear-role-perms")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgb(BG_DARKEST))
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .text_xs()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.edit_role_permissions = 0;
-                                        cx.notify();
-                                    }))
-                                    .child("Limpar Permissões"),
-                            )
-                        }),
+                        .when(
+                            can_edit_selected && self.edit_role_permissions != 0 && !is_everyone,
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id("srv-clear-role-perms")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgb(palette.bg_darkest))
+                                        .text_color(rgb(palette.text_secondary))
+                                        .text_xs()
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(rgb(palette.bg_hover))
+                                                .text_color(rgb(palette.text_primary))
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.edit_role_permissions = 0;
+                                            cx.notify();
+                                        }))
+                                        .child("Limpar Permissões"),
+                                )
+                            },
+                        ),
                 );
 
             for (category, perms) in PERMISSION_GROUPS {
                 let mut cat_box = div().flex().flex_col().gap(px(6.0)).child(
                     div()
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(palette.text_primary))
                         .text_xs()
                         .font_weight(FontWeight::BOLD)
                         .pt(px(4.0))
@@ -2589,20 +3379,20 @@ impl ServerSettingsModal {
                 for (flag, perm_name, perm_desc) in *perms {
                     let flag_val = *flag;
                     let checked = is_admin || (self.edit_role_permissions & flag_val) != 0;
-                    let locked_by_admin = is_admin && flag_val != PERM_ADMINISTRATOR;
+                    let locked = !can_edit_selected || (is_admin && flag_val != PERM_ADMINISTRATOR);
                     cat_box = cat_box.child(
                         div()
                             .id(SharedString::from(format!("srv-perm-row-{flag_val}")))
                             .p(px(9.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BG_DARKEST))
+                            .bg(rgb(palette.bg_darkest))
                             .border_1()
-                            .border_color(rgba(BORDER_SUBTLE))
+                            .border_color(rgba(palette.border_subtle))
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(12.0))
-                            .when(!locked_by_admin, |d| {
+                            .when(!locked, |d| {
                                 d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                     this.edit_role_permissions ^= flag_val;
                                     cx.notify();
@@ -2616,14 +3406,14 @@ impl ServerSettingsModal {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(palette.text_primary))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(*perm_name),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(palette.text_muted))
                                             .text_xs()
                                             .child(*perm_desc),
                                     ),
@@ -2631,41 +3421,14 @@ impl ServerSettingsModal {
                             .child(render_toggle_pill(
                                 format!("srv-perm-toggle-{flag_val}"),
                                 checked,
-                                locked_by_admin,
+                                locked,
                             )),
                     );
                 }
                 perms_section = perms_section.child(cat_box);
             }
 
-            editor = editor.child(perms_section).child(
-                div().flex().justify_end().child(
-                    div()
-                        .id("srv-save-role-btn-bottom")
-                        .h(px(36.0))
-                        .px(px(16.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(SPEAKING_GREEN))
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.9))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if !this.is_saving_role {
-                                this.save_selected_role(cx);
-                            }
-                        }))
-                        .child(if self.is_saving_role {
-                            "Salvando..."
-                        } else {
-                            "Salvar Cargo"
-                        }),
-                ),
-            );
+            editor = editor.child(perms_section);
 
             container = container.child(editor);
         }
@@ -2718,16 +3481,16 @@ impl ServerSettingsModal {
                 .py(px(5.0))
                 .rounded_full()
                 .bg(if self.member_role_filter.is_none() {
-                    rgb(BRAND)
+                    rgb(crate::theme::active_palette().brand)
                 } else {
-                    rgb(BG_DARKER)
+                    rgb(crate::theme::active_palette().bg_darker)
                 })
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .text_color(if self.member_role_filter.is_none() {
-                    rgb(TEXT_PRIMARY)
+                    rgb(crate::theme::active_palette().text_primary)
                 } else {
-                    rgb(TEXT_SECONDARY)
+                    rgb(crate::theme::active_palette().text_secondary)
                 })
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
@@ -2744,20 +3507,20 @@ impl ServerSettingsModal {
         for role in sorted_roles {
             let rid = role.id.clone();
             let active = self.member_role_filter.as_deref() == Some(rid.as_str());
-            let color_hex = parse_hex_color(&role.color, TEXT_MUTED);
+            let color_hex = parse_hex_color(&role.color, crate::theme::active_palette().text_muted);
             role_filter_bar = role_filter_bar.child(
                 div()
                     .id(SharedString::from(format!("srv-member-role-filter-{}", role.id)))
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded_full()
-                    .bg(if active { rgb(BRAND) } else { rgb(BG_DARKER) })
+                    .bg(if active { rgb(crate::theme::active_palette().brand) } else { rgb(crate::theme::active_palette().bg_darker) })
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .text_color(if active {
-                        rgb(TEXT_PRIMARY)
+                        rgb(crate::theme::active_palette().text_primary)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgb(crate::theme::active_palette().text_secondary)
                     })
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
@@ -2782,8 +3545,10 @@ impl ServerSettingsModal {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&member.username)
                 .to_string();
-            let is_owner = member.id == guild.owner_id;
-            let is_self = member.id == my_id;
+            let is_owner = !guild.owner_id.is_empty() && guild.owner_id.eq_ignore_ascii_case(&member.id);
+            let can_mute = can_moderate_member(guild, my_id, &member.id, MUTE_MEMBERS);
+            let can_kick = can_moderate_member(guild, my_id, &member.id, KICK_MEMBERS);
+            let can_ban = can_moderate_member(guild, my_id, &member.id, BAN_MEMBERS);
 
             let mut badges = div().flex().items_center().gap(px(6.0));
             if is_owner {
@@ -2792,91 +3557,93 @@ impl ServerSettingsModal {
                         .px(px(8.0))
                         .py(px(2.0))
                         .rounded_full()
-                        .bg(rgb(BRAND))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(crate::theme::active_palette().brand))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
                         .gap(px(4.0))
-                        .child(svg_icon("icons/crown.svg", 11.0, rgb(TEXT_PRIMARY)))
+                        .child(svg_icon("icons/crown.svg", 11.0, rgb(crate::theme::active_palette().text_primary)))
                         .child("Dono"),
                 );
             }
             if let Some(ref roles) = member.roles {
                 for r in roles.iter().take(3) {
-                    let c = parse_hex_color(&r.color, BG_ACTIVE);
-                    badges = badges.child(pill_badge(r.name.clone(), c, TEXT_PRIMARY));
+                    let c = parse_hex_color(&r.color, crate::theme::active_palette().bg_active);
+                    badges = badges.child(pill_badge(r.name.clone(), c, crate::theme::active_palette().text_primary));
                 }
             }
 
             let mut actions = div().flex().items_center().gap(px(6.0));
-            if !is_owner && !is_self {
+            if can_mute {
                 let m_mute = (*member).clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("srv-mute-{}", member.id)))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgb(crate::theme::active_palette().bg_elevated))
+                        .text_color(rgb(crate::theme::active_palette().text_secondary))
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.mute_target = Some(m_mute.clone());
+                            this.mute_duration_secs = 900;
+                            cx.notify();
+                        }))
+                        .child("Silenciar"),
+                );
+            }
+            if can_kick {
                 let m_kick = (*member).clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("srv-kick-{}", member.id)))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0xda373c22))
+                        .text_color(rgb(DND_RED))
+                        .text_xs()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_member_moderation(m_kick.clone(), "kick", cx);
+                        }))
+                        .child("Expulsar"),
+                );
+            }
+            if can_ban {
                 let m_ban = (*member).clone();
-
-                actions = actions
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("srv-mute-{}", member.id)))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(BG_ELEVATED))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.mute_target = Some(m_mute.clone());
-                                this.mute_duration_secs = 900;
-                                cx.notify();
-                            }))
-                            .child("Silenciar"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("srv-kick-{}", member.id)))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(0xda373c22))
-                            .text_color(rgb(DND_RED))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_member_moderation(m_kick.clone(), "kick", cx);
-                            }))
-                            .child("Expulsar"),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("srv-ban-{}", member.id)))
-                            .px(px(8.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgba(0xda373c33))
-                            .text_color(rgb(DND_RED))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_member_moderation(m_ban.clone(), "ban", cx);
-                            }))
-                            .child("Banir"),
-                    );
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("srv-ban-{}", member.id)))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0xda373c33))
+                        .text_color(rgb(DND_RED))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.confirm_member_moderation(m_ban.clone(), "ban", cx);
+                        }))
+                        .child("Banir"),
+                );
             }
 
             list = list.child(
                 div()
                     .p(px(10.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2905,7 +3672,7 @@ impl ServerSettingsModal {
                                             .gap(px(8.0))
                                             .child(
                                                 div()
-                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                                     .text_sm()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(display),
@@ -2914,7 +3681,7 @@ impl ServerSettingsModal {
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(crate::theme::active_palette().text_muted))
                                             .text_xs()
                                             .child(format!(
                                                 "@{} • {}",
@@ -2933,8 +3700,8 @@ impl ServerSettingsModal {
                 div()
                     .p(px(16.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
-                    .text_color(rgb(TEXT_MUTED))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Nenhum membro encontrado com os filtros atuais."),
             );
@@ -2971,8 +3738,8 @@ impl ServerSettingsModal {
                     )))
                     .child(pill_badge(
                         format!("{}/{} membros", filtered.len(), guild.members.len()),
-                        BG_DARKER,
-                        TEXT_SECONDARY,
+                        crate::theme::active_palette().bg_darker,
+                        crate::theme::active_palette().text_secondary,
                     )),
             )
             .child(role_filter_bar)
@@ -2983,6 +3750,7 @@ impl ServerSettingsModal {
         &self,
         base_url: &str,
         streamer_mode: bool,
+        can_manage_guild: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut container = div()
@@ -2996,7 +3764,7 @@ impl ServerSettingsModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .text_xs()
                             .child("Links de convite ativos para este servidor."),
                     )
@@ -3006,8 +3774,8 @@ impl ServerSettingsModal {
                             .h(px(34.0))
                             .px(px(14.0))
                             .rounded(px(8.0))
-                            .bg(rgb(BRAND))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(crate::theme::active_palette().brand))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -3015,11 +3783,11 @@ impl ServerSettingsModal {
                             .justify_center()
                             .gap(px(5.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.create_invite_now(cx);
                             }))
-                            .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
+                            .child(svg_icon("icons/plus.svg", 13.0, rgb(crate::theme::active_palette().text_primary)))
                             .child("Gerar Novo Convite"),
                     ),
             );
@@ -3027,7 +3795,7 @@ impl ServerSettingsModal {
         if self.is_loading_invites {
             return container.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Carregando convites..."),
             );
@@ -3038,8 +3806,8 @@ impl ServerSettingsModal {
                 div()
                     .p(px(16.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
-                    .text_color(rgb(TEXT_MUTED))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Nenhum convite ativo encontrado."),
             );
@@ -3071,9 +3839,9 @@ impl ServerSettingsModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3085,14 +3853,14 @@ impl ServerSettingsModal {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
                                     .child(display_url),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .text_xs()
                                     .child(format!("Criado por {creator_label} • {uses_label}")),
                             ),
@@ -3111,9 +3879,9 @@ impl ServerSettingsModal {
                                     .bg(if copied {
                                         rgb(SPEAKING_GREEN)
                                     } else {
-                                        rgb(BRAND)
+                                        rgb(crate::theme::active_palette().brand)
                                     })
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
@@ -3130,30 +3898,32 @@ impl ServerSettingsModal {
                                     .child(svg_icon(
                                         if copied { "icons/check.svg" } else { "icons/copy.svg" },
                                         12.0,
-                                        rgb(TEXT_PRIMARY),
+                                        rgb(crate::theme::active_palette().text_primary),
                                     ))
                                     .child(if copied { "Copiado!" } else { "Copiar" }),
                             )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("srv-rev-inv-{}", inv.code)))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(6.0))
-                                    .bg(rgba(0xda373c22))
-                                    .text_color(rgb(DND_RED))
-                                    .text_xs()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.revoke_invite(code_del.clone(), cx);
-                                    }))
-                                    .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
-                                    .child("Revogar"),
-                            ),
+                            .when(can_manage_guild, |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("srv-rev-inv-{}", inv.code)))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(rgba(0xda373c22))
+                                        .text_color(rgb(DND_RED))
+                                        .text_xs()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.revoke_invite(code_del.clone(), cx);
+                                        }))
+                                        .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
+                                        .child("Revogar"),
+                                )
+                            }),
                     ),
             );
         }
@@ -3162,7 +3932,13 @@ impl ServerSettingsModal {
         container
     }
 
-    fn render_emojis_tab(&self, base_url: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_emojis_tab(
+        &self,
+        base_url: &str,
+        can_manage_guild: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let input_focused = self.input_focus.is_focused(window);
 
         let header_row = div()
@@ -3171,22 +3947,22 @@ impl ServerSettingsModal {
             .justify_between()
             .child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(crate::theme::active_palette().text_secondary))
                     .text_xs()
                     .child("Adicione até 50 emojis exclusivos para usar no chat com :nome:."),
             )
             .child(pill_badge(
                 format!("{}/50", self.emojis.len()),
-                BG_DARKER,
-                TEXT_SECONDARY,
+                crate::theme::active_palette().bg_darker,
+                crate::theme::active_palette().text_secondary,
             ));
 
         let add_bar = div()
             .p(px(12.0))
             .rounded(px(10.0))
-            .bg(rgb(BG_DARKER))
+            .bg(rgb(crate::theme::active_palette().bg_darker))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -3240,15 +4016,15 @@ impl ServerSettingsModal {
                     .h(px(38.0))
                     .px(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_ELEVATED))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .bg(rgb(crate::theme::active_palette().bg_elevated))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.is_uploading_emoji {
                             this.pick_and_upload_image(UploadTarget::Emoji, cx);
@@ -3266,8 +4042,8 @@ impl ServerSettingsModal {
                     .h(px(38.0))
                     .px(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .bg(rgb(crate::theme::active_palette().brand))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
@@ -3275,11 +4051,11 @@ impl ServerSettingsModal {
                     .justify_center()
                     .gap(px(5.0))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.create_emoji(cx);
                     }))
-                    .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
+                    .child(svg_icon("icons/plus.svg", 13.0, rgb(crate::theme::active_palette().text_primary)))
                     .child("Adicionar"),
             );
 
@@ -3287,7 +4063,7 @@ impl ServerSettingsModal {
         if self.is_loading_emojis {
             list = list.child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Carregando emojis..."),
             );
@@ -3296,8 +4072,8 @@ impl ServerSettingsModal {
                 div()
                     .p(px(16.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
-                    .text_color(rgb(TEXT_MUTED))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Nenhum emoji personalizado cadastrado."),
             );
@@ -3309,9 +4085,9 @@ impl ServerSettingsModal {
                     div()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKER))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3329,32 +4105,34 @@ impl ServerSettingsModal {
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(format!(":{}:", emoji.name)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("srv-del-emoji-{}", emoji.id)))
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .bg(rgba(0xda373c22))
-                                .text_color(rgb(DND_RED))
-                                .text_xs()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.delete_emoji(eid.clone(), cx);
-                                }))
-                                .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
-                                .child("Remover"),
-                        ),
+                        .when(can_manage_guild, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("srv-del-emoji-{}", emoji.id)))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgba(0xda373c22))
+                                    .text_color(rgb(DND_RED))
+                                    .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_emoji(eid.clone(), cx);
+                                    }))
+                                    .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
+                                    .child("Remover"),
+                            )
+                        }),
                 );
             }
         }
@@ -3364,7 +4142,7 @@ impl ServerSettingsModal {
             .flex_col()
             .gap(px(12.0))
             .child(header_row)
-            .child(add_bar)
+            .when(can_manage_guild, |d| d.child(add_bar))
             .child(list)
     }
 
@@ -3379,11 +4157,11 @@ impl ServerSettingsModal {
                     .px(px(10.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
-                    .bg(if active { rgb(BRAND) } else { rgb(BG_DARKER) })
+                    .bg(if active { rgb(crate::theme::active_palette().brand) } else { rgb(crate::theme::active_palette().bg_darker) })
                     .text_color(if active {
-                        rgb(TEXT_PRIMARY)
+                        rgb(crate::theme::active_palette().text_primary)
                     } else {
-                        rgb(TEXT_SECONDARY)
+                        rgb(crate::theme::active_palette().text_secondary)
                     })
                     .text_xs()
                     .cursor_pointer()
@@ -3412,18 +4190,18 @@ impl ServerSettingsModal {
                             .px(px(10.0))
                             .py(px(6.0))
                             .rounded(px(6.0))
-                            .bg(rgb(BG_DARKER))
-                            .text_color(rgb(TEXT_SECONDARY))
+                            .bg(rgb(crate::theme::active_palette().bg_darker))
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                             .text_xs()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_audit_logs(cx);
                             }))
-                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(crate::theme::active_palette().text_secondary)))
                             .child("Atualizar"),
                     ),
             );
@@ -3433,10 +4211,10 @@ impl ServerSettingsModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .text_color(rgb(TEXT_MUTED))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child(notice.clone()),
             );
@@ -3447,8 +4225,8 @@ impl ServerSettingsModal {
                 div()
                     .p(px(18.0))
                     .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
-                    .text_color(rgb(TEXT_MUTED))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_sm()
                     .child("Nenhum registro de auditoria disponível."),
             );
@@ -3464,9 +4242,9 @@ impl ServerSettingsModal {
                     div()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKER))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3477,21 +4255,21 @@ impl ServerSettingsModal {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .child(format!("{}{} ({})", entry.actor_name, target, entry.action_type)),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_secondary))
                                         .text_xs()
                                         .child(entry.detail.clone()),
                                 ),
                         )
                         .child(
                             div()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                 .text_xs()
                                 .child(entry.created_at.clone()),
                         ),
@@ -3502,11 +4280,597 @@ impl ServerSettingsModal {
 
         body
     }
+
+    fn render_delete_modal(
+        &self,
+        guild_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let name_focused = self.delete_name_focus.is_focused(window);
+        let two_fa_focused = self.delete_2fa_focus.is_focused(window);
+        let name_matches = self
+            .delete_confirm_input
+            .trim()
+            .eq_ignore_ascii_case(guild_name.trim());
+        let two_fa_ok = !self.delete_requires_2fa || !self.delete_2fa_input.trim().is_empty();
+        let can_submit = name_matches && two_fa_ok && !self.is_deleting_guild;
+
+        let mut card = div()
+            .id("srv-delete-card")
+            .w(px(430.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
+            .border_1()
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child(format!("Excluir {guild_name}")),
+                    )
+                    .child(
+                        div()
+                            .id("srv-delete-close")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !this.is_deleting_guild {
+                                    this.delete_modal_open = false;
+                                    this.delete_error = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(svg_icon("icons/x.svg", 14.0, rgb(crate::theme::active_palette().text_muted))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(rgb(crate::theme::active_palette().text_secondary))
+                    .text_xs()
+                    .child(format!(
+                        "Esta ação é permanente e não pode ser desfeita. Digite \"{guild_name}\" para confirmar:"
+                    )),
+            )
+            .child(render_input_box(
+                "srv-delete-name-input",
+                &self.delete_confirm_input,
+                guild_name,
+                self.delete_name_focus.clone(),
+                name_focused,
+                |_, _, _| {},
+                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        if !this.is_deleting_guild {
+                            this.delete_modal_open = false;
+                            this.delete_error = None;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if handle_input_with_clipboard(&mut this.delete_confirm_input, ev, cx) {
+                        this.submit_delete_guild(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_color(rgb(crate::theme::active_palette().text_secondary))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if self.delete_requires_2fa {
+                                "CÓDIGO 2FA (OBRIGATÓRIO)"
+                            } else {
+                                "CÓDIGO 2FA (OPCIONAL, SE ATIVADO)"
+                            }),
+                    )
+                    .child(render_input_box(
+                        "srv-delete-2fa-input",
+                        &self.delete_2fa_input,
+                        "Código TOTP de 6 dígitos ou backup",
+                        self.delete_2fa_focus.clone(),
+                        two_fa_focused,
+                        |_, _, _| {},
+                        cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "escape" {
+                                if !this.is_deleting_guild {
+                                    this.delete_modal_open = false;
+                                    this.delete_error = None;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if handle_input_with_clipboard(&mut this.delete_2fa_input, ev, cx) {
+                                this.submit_delete_guild(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }),
+                    )),
+            );
+
+        if let Some(ref err) = self.delete_error {
+            card = card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xda373c22))
+                    .text_color(rgb(DND_RED))
+                    .text_xs()
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .id("srv-delete-cancel")
+                        .h(px(36.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                        .text_color(rgb(crate::theme::active_palette().text_secondary))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(!self.is_deleting_guild, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.delete_modal_open = false;
+                                    this.delete_error = None;
+                                    cx.notify();
+                                }))
+                        })
+                        .child("Cancelar"),
+                )
+                .child(
+                    div()
+                        .id("srv-delete-confirm")
+                        .h(px(36.0))
+                        .px(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(DND_RED))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_submit, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_delete_guild(cx);
+                                }))
+                        })
+                        .when(!can_submit, |d| d.opacity(0.45))
+                        .child(if self.is_deleting_guild {
+                            "Excluindo..."
+                        } else {
+                            "Excluir Servidor"
+                        }),
+                ),
+        );
+
+        div()
+            .id("srv-delete-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0000009e))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if !this.is_deleting_guild {
+                    this.delete_modal_open = false;
+                    this.delete_error = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(card)
+    }
+
+    fn render_transfer_modal(
+        &self,
+        guild: &Guild,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let search_focused = self.transfer_search_focus.is_focused(window);
+        let confirm_focused = self.transfer_confirm_focus.is_focused(window);
+        let q = self.transfer_search.trim().to_lowercase();
+
+        let candidates: Vec<&User> = guild
+            .members
+            .iter()
+            .filter(|m| !m.id.eq_ignore_ascii_case(&guild.owner_id))
+            .filter(|m| {
+                if q.is_empty() {
+                    return true;
+                }
+                let dn = m.display_name.as_deref().unwrap_or("").to_lowercase();
+                m.username.to_lowercase().contains(&q) || dn.contains(&q)
+            })
+            .collect();
+
+        let selected_target = self
+            .transfer_target_id
+            .as_ref()
+            .and_then(|id| guild.members.iter().find(|m| &m.id == id))
+            .filter(|m| !m.id.eq_ignore_ascii_case(&guild.owner_id));
+
+        let can_submit = selected_target.is_some()
+            && self.transfer_acknowledge
+            && self
+                .transfer_confirm_input
+                .trim()
+                .eq_ignore_ascii_case(guild.name.trim())
+            && !self.is_transferring;
+
+        let mut member_list = div()
+            .id("srv-transfer-member-list")
+            .max_h(px(170.0))
+            .overflow_y_scroll()
+            .p(px(6.0))
+            .rounded(px(8.0))
+            .bg(rgb(crate::theme::active_palette().bg_darkest))
+            .border_1()
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        if candidates.is_empty() {
+            member_list = member_list.child(
+                div()
+                    .p(px(10.0))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
+                    .text_xs()
+                    .child("Nenhum membro elegível encontrado."),
+            );
+        } else {
+            for member in candidates {
+                let is_selected = self.transfer_target_id.as_deref() == Some(member.id.as_str());
+                let mid = member.id.clone();
+                let display = member
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&member.username)
+                    .to_string();
+                member_list = member_list.child(
+                    div()
+                        .id(SharedString::from(format!("srv-transfer-m-{}", member.id)))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if is_selected {
+                            rgb(crate::theme::active_palette().bg_active)
+                        } else {
+                            rgb(crate::theme::active_palette().bg_darker)
+                        })
+                        .border_1()
+                        .border_color(if is_selected {
+                            rgb(crate::theme::active_palette().brand)
+                        } else {
+                            rgba(crate::theme::active_palette().border_subtle)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.transfer_target_id = Some(mid.clone());
+                            this.transfer_error = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(avatar_circle(
+                                    &display,
+                                    member.avatar_url.as_deref(),
+                                    26.0,
+                                    false,
+                                    Some(member.status),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_color(rgb(crate::theme::active_palette().text_primary))
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(display),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(crate::theme::active_palette().text_muted))
+                                                .text_size(px(11.0))
+                                                .child(format!("@{}", member.username)),
+                                        ),
+                                ),
+                        )
+                        .when(is_selected, |d| {
+                            d.child(svg_icon("icons/check.svg", 13.0, rgb(SPEAKING_GREEN)))
+                        }),
+                );
+            }
+        }
+
+        let mut card = div()
+            .id("srv-transfer-card")
+            .w(px(450.0))
+            .p(px(20.0))
+            .rounded(px(12.0))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
+            .border_1()
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Transferir posse do servidor"),
+                    )
+                    .child(
+                        div()
+                            .id("srv-transfer-close")
+                            .w(px(28.0))
+                            .h(px(28.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transfer_modal_open = false;
+                                this.transfer_error = None;
+                                cx.notify();
+                            }))
+                            .child(svg_icon("icons/x.svg", 14.0, rgb(crate::theme::active_palette().text_muted))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(rgb(crate::theme::active_palette().text_secondary))
+                    .text_xs()
+                    .child("Escolha um membro do servidor para assumir a posse permanente."),
+            )
+            .child(render_input_box(
+                "srv-transfer-search-input",
+                &self.transfer_search,
+                "Buscar membro por nome ou @usuário",
+                self.transfer_search_focus.clone(),
+                search_focused,
+                |_, _, _| {},
+                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" {
+                        this.transfer_modal_open = false;
+                        this.transfer_error = None;
+                        cx.notify();
+                        return;
+                    }
+                    handle_input_with_clipboard(&mut this.transfer_search, ev, cx);
+                    cx.notify();
+                }),
+            ))
+            .child(member_list);
+
+        if let Some(target) = selected_target {
+            card = card
+                .child(
+                    div()
+                        .id("srv-transfer-ack")
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0xf0b2321f))
+                        .border_1()
+                        .border_color(rgba(0xf0b23244))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.transfer_acknowledge = !this.transfer_acknowledge;
+                            cx.notify();
+                        }))
+                        .child(render_toggle_pill(
+                            "srv-transfer-ack-pill",
+                            self.transfer_acknowledge,
+                            false,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(crate::theme::active_palette().text_secondary))
+                                .text_xs()
+                                .child(format!(
+                                    "Reconheço que estou transferindo irreversivelmente a posse para @{}.",
+                                    target.username
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_color(rgb(crate::theme::active_palette().text_secondary))
+                                .text_xs()
+                                .child(format!("Digite \"{}\" para confirmar:", guild.name)),
+                        )
+                        .child(render_input_box(
+                            "srv-transfer-confirm-input",
+                            &self.transfer_confirm_input,
+                            &guild.name,
+                            self.transfer_confirm_focus.clone(),
+                            confirm_focused,
+                            |_, _, _| {},
+                            cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key == "escape" {
+                                    this.transfer_modal_open = false;
+                                    this.transfer_error = None;
+                                    cx.notify();
+                                    return;
+                                }
+                                if handle_input_with_clipboard(
+                                    &mut this.transfer_confirm_input,
+                                    ev,
+                                    cx,
+                                ) {
+                                    this.submit_transfer_ownership(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        )),
+                );
+        }
+
+        if let Some(ref err) = self.transfer_error {
+            card = card.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xda373c22))
+                    .text_color(rgb(DND_RED))
+                    .text_xs()
+                    .child(err.clone()),
+            );
+        }
+
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .id("srv-transfer-cancel")
+                        .h(px(36.0))
+                        .px(px(14.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                        .text_color(rgb(crate::theme::active_palette().text_secondary))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.transfer_modal_open = false;
+                            this.transfer_error = None;
+                            cx.notify();
+                        }))
+                        .child("Cancelar"),
+                )
+                .child(
+                    div()
+                        .id("srv-transfer-confirm")
+                        .h(px(36.0))
+                        .px(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(0xf0b232))
+                        .text_color(rgb(0x111214))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_submit, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_transfer_ownership(cx);
+                                }))
+                        })
+                        .when(!can_submit, |d| d.opacity(0.45))
+                        .child("Confirmar Transferência"),
+                ),
+        );
+
+        div()
+            .id("srv-transfer-overlay")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x0000009e))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.transfer_modal_open = false;
+                this.transfer_error = None;
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(card)
+    }
 }
 
 impl Render for ServerSettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (base_url, my_id, streamer_mode) = {
+        let (base_url, my_id, streamer_mode, palette) = {
             let b = self.bridge.read(cx);
             (
                 b.base_url.clone(),
@@ -3516,9 +4880,11 @@ impl Render for ServerSettingsModal {
                     .map(|u| u.id.clone())
                     .unwrap_or_default(),
                 b.is_streamer_mode(),
+                b.palette(),
             )
         };
         let guild = self.current_guild(cx);
+        let has_unsaved = self.has_unsaved_changes(cx);
 
         let guild_name = guild
             .as_ref()
@@ -3526,8 +4892,9 @@ impl Render for ServerSettingsModal {
             .unwrap_or_else(|| "Servidor".to_string());
         let is_owner = guild
             .as_ref()
-            .map(|g| g.owner_id == my_id)
+            .map(|g| !g.owner_id.is_empty() && g.owner_id.eq_ignore_ascii_case(&my_id))
             .unwrap_or(false);
+        let can_manage = self.can_manage_guild_perms(cx);
 
         let tab_title = match self.active_tab {
             ServerSettingsTab::Perfil => "Perfil do Servidor",
@@ -3540,20 +4907,24 @@ impl Render for ServerSettingsModal {
 
         let content_body = match (self.active_tab, guild.as_ref()) {
             (_, None) => div()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(palette.text_muted))
                 .text_sm()
                 .child("Nenhum servidor selecionado."),
             (ServerSettingsTab::Perfil, Some(g)) => {
-                self.render_perfil_tab(g, is_owner, &base_url, window, cx)
+                self.render_perfil_tab(g, is_owner, can_manage, &base_url, &palette, window, cx)
             }
-            (ServerSettingsTab::Cargos, Some(_)) => self.render_cargos_tab(window, cx),
+            (ServerSettingsTab::Cargos, Some(g)) => {
+                self.render_cargos_tab(g, &my_id, &palette, window, cx)
+            }
             (ServerSettingsTab::Membros, Some(g)) => {
                 self.render_membros_tab(g, &my_id, window, cx)
             }
             (ServerSettingsTab::Convites, Some(_)) => {
-                self.render_convites_tab(&base_url, streamer_mode, cx)
+                self.render_convites_tab(&base_url, streamer_mode, can_manage, cx)
             }
-            (ServerSettingsTab::Emojis, Some(_)) => self.render_emojis_tab(&base_url, window, cx),
+            (ServerSettingsTab::Emojis, Some(_)) => {
+                self.render_emojis_tab(&base_url, can_manage, window, cx)
+            }
             (ServerSettingsTab::Auditoria, Some(_)) => self.render_auditoria_tab(cx),
         };
 
@@ -3568,14 +4939,14 @@ impl Render for ServerSettingsModal {
                     .h(px(54.0))
                     .px(px(20.0))
                     .border_b_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(palette.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(palette.text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child(tab_title),
@@ -3589,13 +4960,16 @@ impl Render for ServerSettingsModal {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(palette.text_muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| {
+                                s.bg(rgb(palette.bg_hover))
+                                    .text_color(rgb(palette.text_primary))
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.close(cx);
+                                this.attempt_close(cx);
                             }))
-                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(palette.text_muted))),
                     ),
             );
 
@@ -3626,6 +5000,7 @@ impl Render for ServerSettingsModal {
                 .id("srv-settings-scroll")
                 .flex_1()
                 .p(px(20.0))
+                .when(has_unsaved, |d| d.pb(px(76.0)))
                 .overflow_y_scroll()
                 .child(content_body),
         );
@@ -3638,9 +5013,9 @@ impl Render for ServerSettingsModal {
             .max_w(px(960.0))
             .h(px(620.0))
             .rounded(px(14.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(palette.bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(palette.border_subtle))
             .overflow_hidden()
             .flex()
             .flex_row()
@@ -3648,20 +5023,38 @@ impl Render for ServerSettingsModal {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     cx.stop_propagation();
-                    if this.mute_target.is_some() {
+                    if this.crop_state.is_some() {
+                        this.crop_state = None;
+                        cx.notify();
+                    } else if this.delete_modal_open {
+                        if !this.is_deleting_guild {
+                            this.delete_modal_open = false;
+                            this.delete_error = None;
+                            cx.notify();
+                        }
+                    } else if this.transfer_modal_open {
+                        this.transfer_modal_open = false;
+                        this.transfer_error = None;
+                        cx.notify();
+                    } else if this.mute_target.is_some() {
                         this.mute_target = None;
                         cx.notify();
                     } else if this.confirm_dialog.is_none() {
-                        this.close(cx);
+                        this.attempt_close(cx);
                     }
-                } else if this.confirm_dialog.is_none() && this.mute_target.is_none() {
+                } else if this.crop_state.is_none()
+                    && this.confirm_dialog.is_none()
+                    && this.mute_target.is_none()
+                    && !this.delete_modal_open
+                    && !this.transfer_modal_open
+                {
                     if let Some(buf) = this.active_input_buf_mut() {
                         handle_input_with_clipboard(buf, ev, cx);
                         cx.notify();
                     }
                 }
             }))
-            .child(self.render_sidebar_nav(&guild_name, cx))
+            .child(self.render_sidebar_nav(&guild_name, &palette, cx))
             .child(right_pane);
 
         if let Some(ref target) = self.mute_target {
@@ -3684,21 +5077,21 @@ impl Render for ServerSettingsModal {
                             if is_perm {
                                 rgb(DND_RED)
                             } else {
-                                rgb(BRAND)
+                                rgb(crate::theme::active_palette().brand)
                             }
                         } else {
-                            rgb(BG_DARKER)
+                            rgb(crate::theme::active_palette().bg_darker)
                         })
                         .border_1()
                         .border_color(if selected {
-                            rgb(TEXT_PRIMARY)
+                            rgb(crate::theme::active_palette().text_primary)
                         } else {
-                            rgba(BORDER_SUBTLE)
+                            rgba(crate::theme::active_palette().border_subtle)
                         })
                         .text_color(if is_perm && !selected {
                             rgb(DND_RED)
                         } else {
-                            rgb(TEXT_PRIMARY)
+                            rgb(crate::theme::active_palette().text_primary)
                         })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -3732,9 +5125,9 @@ impl Render for ServerSettingsModal {
                         .w(px(400.0))
                         .p(px(20.0))
                         .rounded(px(12.0))
-                        .bg(rgb(BG_DARK))
+                        .bg(rgb(crate::theme::active_palette().bg_dark))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
                         .flex()
                         .flex_col()
                         .gap(px(14.0))
@@ -3746,7 +5139,7 @@ impl Render for ServerSettingsModal {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .text_base()
                                         .font_weight(FontWeight::BOLD)
                                         .child(format!("Silenciar @{username}")),
@@ -3761,17 +5154,17 @@ impl Render for ServerSettingsModal {
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.mute_target = None;
                                             cx.notify();
                                         }))
-                                        .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_MUTED))),
+                                        .child(svg_icon("icons/x.svg", 14.0, rgb(crate::theme::active_palette().text_muted))),
                                 ),
                         )
                         .child(
                             div()
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                 .text_xs()
                                 .child("Escolha a duração do silenciamento:"),
                         )
@@ -3788,15 +5181,15 @@ impl Render for ServerSettingsModal {
                                         .h(px(36.0))
                                         .px(px(14.0))
                                         .rounded(px(8.0))
-                                        .bg(rgb(BG_DARKER))
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .bg(rgb(crate::theme::active_palette().bg_darker))
+                                        .text_color(rgb(crate::theme::active_palette().text_secondary))
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.mute_target = None;
                                             cx.notify();
@@ -3814,7 +5207,7 @@ impl Render for ServerSettingsModal {
                                         } else {
                                             rgb(DND_RED)
                                         })
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .flex()
@@ -3836,6 +5229,56 @@ impl Render for ServerSettingsModal {
                         ),
                 );
             card = card.child(mute_overlay);
+        }
+
+        if has_unsaved {
+            let is_saving_any = self.is_saving_profile
+                || self.is_saving_role
+                || self.is_uploading_icon
+                || self.is_uploading_banner;
+            card = card.child(render_unsaved_changes_bar(
+                &self.unsaved_guard,
+                is_saving_any,
+                |this, _, cx| this.revert_changes(cx),
+                |this, _, cx| this.save_all_changes(cx),
+                cx,
+            ));
+        }
+
+        if let Some((_, ref crop)) = self.crop_state {
+            card = card.child(render_image_crop_overlay(
+                crop,
+                |view| view.crop_state.as_mut().map(|(_, st)| st),
+                |view, _, cx| {
+                    view.crop_state = None;
+                    cx.notify();
+                },
+                |view, res, _, cx| {
+                    let is_banner = view
+                        .crop_state
+                        .as_ref()
+                        .map(|(b, _)| *b)
+                        .unwrap_or(false);
+                    view.crop_state = None;
+                    if is_banner {
+                        view.pending_banner = Some(res);
+                    } else {
+                        view.pending_icon = Some(res);
+                    }
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+
+        if self.delete_modal_open {
+            card = card.child(self.render_delete_modal(&guild_name, window, cx));
+        }
+
+        if self.transfer_modal_open {
+            if let Some(ref g) = guild {
+                card = card.child(self.render_transfer_modal(g, window, cx));
+            }
         }
 
         if let Some(ref dialog) = self.confirm_dialog {
@@ -3968,9 +5411,9 @@ impl Render for CreateServerModal {
             .w(px(440.0))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -3987,7 +5430,7 @@ impl Render for CreateServerModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child(if is_create {
@@ -4005,11 +5448,11 @@ impl Render for CreateServerModal {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(crate::theme::active_palette().text_muted))),
                     ),
             )
             .child(
@@ -4022,11 +5465,11 @@ impl Render for CreateServerModal {
                             .flex_1()
                             .h(px(34.0))
                             .rounded(px(8.0))
-                            .bg(if is_create { rgb(BRAND) } else { rgb(BG_DARKER) })
+                            .bg(if is_create { rgb(crate::theme::active_palette().brand) } else { rgb(crate::theme::active_palette().bg_darker) })
                             .text_color(if is_create {
-                                rgb(TEXT_PRIMARY)
+                                rgb(crate::theme::active_palette().text_primary)
                             } else {
-                                rgb(TEXT_SECONDARY)
+                                rgb(crate::theme::active_palette().text_secondary)
                             })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -4047,11 +5490,11 @@ impl Render for CreateServerModal {
                             .flex_1()
                             .h(px(34.0))
                             .rounded(px(8.0))
-                            .bg(if !is_create { rgb(BRAND) } else { rgb(BG_DARKER) })
+                            .bg(if !is_create { rgb(crate::theme::active_palette().brand) } else { rgb(crate::theme::active_palette().bg_darker) })
                             .text_color(if !is_create {
-                                rgb(TEXT_PRIMARY)
+                                rgb(crate::theme::active_palette().text_primary)
                             } else {
-                                rgb(TEXT_SECONDARY)
+                                rgb(crate::theme::active_palette().text_secondary)
                             })
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
@@ -4072,7 +5515,7 @@ impl Render for CreateServerModal {
             card = card
                 .child(
                     div()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .text_xs()
                         .child("Dê um nome ao seu novo servidor ZeroVC."),
                 )
@@ -4100,15 +5543,15 @@ impl Render for CreateServerModal {
                         .id("create-server-submit")
                         .h(px(38.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BRAND))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(crate::theme::active_palette().brand))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                        .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                         .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx)))
                         .child("Criar Servidor"),
                 );
@@ -4116,7 +5559,7 @@ impl Render for CreateServerModal {
             card = card
                 .child(
                     div()
-                        .text_color(rgb(TEXT_MUTED))
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
                         .text_xs()
                         .child("Cole um código ou link de convite (ex: https://.../invite/abc123)."),
                 )
@@ -4145,7 +5588,7 @@ impl Render for CreateServerModal {
                         .h(px(38.0))
                         .rounded(px(8.0))
                         .bg(rgb(SPEAKING_GREEN))
-                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_color(rgb(crate::theme::active_palette().text_primary))
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .flex()
@@ -4323,9 +5766,9 @@ impl Render for CreateChannelModal {
             .w(px(420.0))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -4342,7 +5785,7 @@ impl Render for CreateChannelModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child("Criar Canal"),
@@ -4356,11 +5799,11 @@ impl Render for CreateChannelModal {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(crate::theme::active_palette().text_muted))),
                     ),
             )
             .child(
@@ -4374,11 +5817,11 @@ impl Render for CreateChannelModal {
                             .h(px(36.0))
                             .rounded(px(6.0))
                             .bg(if !is_voice {
-                                rgb(BG_ACTIVE)
+                                rgb(crate::theme::active_palette().bg_active)
                             } else {
-                                rgb(BG_DARKER)
+                                rgb(crate::theme::active_palette().bg_darker)
                             })
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -4390,7 +5833,7 @@ impl Render for CreateChannelModal {
                                 this.channel_type = ChannelType::Text;
                                 cx.notify();
                             }))
-                            .child(svg_icon("icons/hash.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child(svg_icon("icons/hash.svg", 14.0, rgb(crate::theme::active_palette().text_primary)))
                             .child("Texto"),
                     )
                     .child(
@@ -4400,11 +5843,11 @@ impl Render for CreateChannelModal {
                             .h(px(36.0))
                             .rounded(px(6.0))
                             .bg(if is_voice {
-                                rgb(BG_ACTIVE)
+                                rgb(crate::theme::active_palette().bg_active)
                             } else {
-                                rgb(BG_DARKER)
+                                rgb(crate::theme::active_palette().bg_darker)
                             })
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .flex()
@@ -4416,7 +5859,7 @@ impl Render for CreateChannelModal {
                                 this.channel_type = ChannelType::Voice;
                                 cx.notify();
                             }))
-                            .child(svg_icon("icons/volume.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child(svg_icon("icons/volume.svg", 14.0, rgb(crate::theme::active_palette().text_primary)))
                             .child("Voz"),
                     ),
             )
@@ -4444,9 +5887,9 @@ impl Render for CreateChannelModal {
                     .id("create-ch-private-row")
                     .p(px(10.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -4462,7 +5905,7 @@ impl Render for CreateChannelModal {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(svg_icon("icons/lock.svg", 15.0, rgb(TEXT_SECONDARY)))
+                            .child(svg_icon("icons/lock.svg", 15.0, rgb(crate::theme::active_palette().text_secondary)))
                             .child(
                                 div()
                                     .flex()
@@ -4470,14 +5913,14 @@ impl Render for CreateChannelModal {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_primary))
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Canal Privado"),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_color(rgb(crate::theme::active_palette().text_muted))
                                             .text_xs()
                                             .child("Apenas cargos autorizados poderão acessar."),
                                     ),
@@ -4494,15 +5937,15 @@ impl Render for CreateChannelModal {
                     .id("create-channel-submit")
                     .h(px(38.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .text_color(rgb(TEXT_PRIMARY))
+                    .bg(rgb(crate::theme::active_palette().brand))
+                    .text_color(rgb(crate::theme::active_palette().text_primary))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
                     .child(if self.is_submitting {
                         "Criando..."
@@ -4618,9 +6061,9 @@ impl Render for InviteModal {
             .w(px(460.0))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -4637,7 +6080,7 @@ impl Render for InviteModal {
                     .justify_between()
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child(format!("Convidar para {guild_name}")),
@@ -4651,16 +6094,16 @@ impl Render for InviteModal {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(crate::theme::active_palette().text_muted))),
                     ),
             )
             .child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Envie o código ou link de convite para convidar amigos ao servidor."),
             );
@@ -4687,12 +6130,12 @@ impl Render for InviteModal {
                     div()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKEST))
+                        .bg(rgb(crate::theme::active_palette().bg_darkest))
                         .border_1()
                         .border_color(if copied_code {
                             rgb(SPEAKING_GREEN)
                         } else {
-                            rgba(BORDER_SUBTLE)
+                            rgba(crate::theme::active_palette().border_subtle)
                         })
                         .flex()
                         .items_center()
@@ -4705,11 +6148,11 @@ impl Render for InviteModal {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
                                         .text_xs()
                                         .child("Código:"),
                                 )
-                                .child(pill_badge(display_code, BG_DARKER, TEXT_PRIMARY)),
+                                .child(pill_badge(display_code, crate::theme::active_palette().bg_darker, crate::theme::active_palette().text_primary)),
                         )
                         .child(
                             div()
@@ -4720,9 +6163,9 @@ impl Render for InviteModal {
                                 .bg(if copied_code {
                                     rgb(SPEAKING_GREEN)
                                 } else {
-                                    rgb(BG_ELEVATED)
+                                    rgb(crate::theme::active_palette().bg_elevated)
                                 })
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -4744,7 +6187,7 @@ impl Render for InviteModal {
                                         "icons/copy.svg"
                                     },
                                     12.0,
-                                    rgb(TEXT_PRIMARY),
+                                    rgb(crate::theme::active_palette().text_primary),
                                 ))
                                 .child(if copied_code {
                                     "Código Copiado"
@@ -4757,12 +6200,12 @@ impl Render for InviteModal {
                     div()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKEST))
+                        .bg(rgb(crate::theme::active_palette().bg_darkest))
                         .border_1()
                         .border_color(if copied_url {
                             rgb(SPEAKING_GREEN)
                         } else {
-                            rgba(BORDER_SUBTLE)
+                            rgba(crate::theme::active_palette().border_subtle)
                         })
                         .flex()
                         .items_center()
@@ -4771,7 +6214,7 @@ impl Render for InviteModal {
                         .child(
                             div()
                                 .flex_1()
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .overflow_hidden()
@@ -4786,9 +6229,9 @@ impl Render for InviteModal {
                                 .bg(if copied_url {
                                     rgb(SPEAKING_GREEN)
                                 } else {
-                                    rgb(BRAND)
+                                    rgb(crate::theme::active_palette().brand)
                                 })
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .flex()
@@ -4810,7 +6253,7 @@ impl Render for InviteModal {
                                         "icons/copy.svg"
                                     },
                                     12.0,
-                                    rgb(TEXT_PRIMARY),
+                                    rgb(crate::theme::active_palette().text_primary),
                                 ))
                                 .child(if copied_url { "Copiado!" } else { "Copiar" }),
                         ),
@@ -4820,8 +6263,8 @@ impl Render for InviteModal {
                 div()
                     .p(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKEST))
-                    .text_color(rgb(TEXT_MUTED))
+                    .bg(rgb(crate::theme::active_palette().bg_darkest))
+                    .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Gerando link de convite..."),
             );
@@ -4832,17 +6275,17 @@ impl Render for InviteModal {
                 .id("invite-regen-btn")
                 .h(px(36.0))
                 .rounded(px(8.0))
-                .bg(rgb(BG_DARKER))
+                .bg(rgb(crate::theme::active_palette().bg_darker))
                 .border_1()
-                .border_color(rgba(BORDER_SUBTLE))
-                .text_color(rgb(TEXT_PRIMARY))
+                .border_color(rgba(crate::theme::active_palette().border_subtle))
+                .text_color(rgb(crate::theme::active_palette().text_primary))
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(BG_HOVER)))
+                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                 .on_click(cx.listener(|this, _, _, cx| this.generate_new(cx)))
                 .child("Gerar Novo Convite"),
         );
@@ -4920,9 +6363,9 @@ impl Render for ImageLightboxModal {
             .max_h(px(820.0))
             .p(px(18.0))
             .rounded(px(14.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .items_center()
@@ -4942,7 +6385,7 @@ impl Render for ImageLightboxModal {
                     .gap(px(16.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(title),
@@ -4961,15 +6404,15 @@ impl Render for ImageLightboxModal {
                                     .bg(if self.copied {
                                         rgb(SPEAKING_GREEN)
                                     } else {
-                                        rgb(BG_DARKER)
+                                        rgb(crate::theme::active_palette().bg_darker)
                                     })
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_xs()
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             url_for_copy.clone(),
@@ -4984,7 +6427,7 @@ impl Render for ImageLightboxModal {
                                             "icons/copy.svg"
                                         },
                                         13.0,
-                                        rgb(TEXT_PRIMARY),
+                                        rgb(crate::theme::active_palette().text_primary),
                                     ))
                                     .child(if self.copied {
                                         "Link Copiado!"
@@ -4998,8 +6441,8 @@ impl Render for ImageLightboxModal {
                                     .px(px(12.0))
                                     .py(px(6.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(BG_DARKER))
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_xs()
                                     .flex()
                                     .items_center()
@@ -5007,7 +6450,7 @@ impl Render for ImageLightboxModal {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(DND_RED)))
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                                    .child(svg_icon("icons/x.svg", 13.0, rgb(TEXT_PRIMARY)))
+                                    .child(svg_icon("icons/x.svg", 13.0, rgb(crate::theme::active_palette().text_primary)))
                                     .child("Fechar"),
                             ),
                     ),

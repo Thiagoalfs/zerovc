@@ -6,10 +6,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window,
 };
 
-use crate::theme::{
-    handle_text_input_key, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_HOVER, BORDER_SUBTLE,
-    BRAND, BRAND_HOVER, DND_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::{handle_text_input_key, DND_RED};
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,7 +192,7 @@ impl Render for DialogView {
         let confirm_bg = if is_destructive {
             rgb(DND_RED)
         } else {
-            rgb(BRAND)
+            rgb(crate::theme::active_palette().brand)
         };
 
         let mut card = div()
@@ -205,9 +202,9 @@ impl Render for DialogView {
             .max_w(px(480.0))
             .p(px(20.0))
             .rounded(px(12.0))
-            .bg(rgb(BG_DARK))
+            .bg(rgb(crate::theme::active_palette().bg_dark))
             .border_1()
-            .border_color(rgba(BORDER_SUBTLE))
+            .border_color(rgba(crate::theme::active_palette().border_subtle))
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -229,7 +226,7 @@ impl Render for DialogView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
                             .child(self.title.clone()),
@@ -243,9 +240,9 @@ impl Render for DialogView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
+                            .text_color(rgb(crate::theme::active_palette().text_muted))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.trigger_dismiss(window, cx);
                             }))
@@ -256,7 +253,7 @@ impl Render for DialogView {
         if !self.message.trim().is_empty() {
             card = card.child(
                 div()
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_color(rgb(crate::theme::active_palette().text_secondary))
                     .text_sm()
                     .child(self.message.clone()),
             );
@@ -279,20 +276,20 @@ impl Render for DialogView {
                     .h(px(40.0))
                     .px(px(12.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKEST))
+                    .bg(rgb(crate::theme::active_palette().bg_darkest))
                     .border_1()
                     .border_color(if focused {
-                        rgb(BRAND)
+                        rgb(crate::theme::active_palette().brand)
                     } else {
-                        rgba(BORDER_SUBTLE)
+                        rgba(crate::theme::active_palette().border_subtle)
                     })
                     .flex()
                     .items_center()
                     .text_sm()
                     .text_color(if is_empty {
-                        rgb(TEXT_MUTED)
+                        rgb(crate::theme::active_palette().text_muted)
                     } else {
-                        rgb(TEXT_PRIMARY)
+                        rgb(crate::theme::active_palette().text_primary)
                     })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -334,15 +331,15 @@ impl Render for DialogView {
                     .h(px(36.0))
                     .px(px(14.0))
                     .rounded(px(8.0))
-                    .bg(rgb(BG_DARKER))
-                    .text_color(rgb(TEXT_SECONDARY))
+                    .bg(rgb(crate::theme::active_palette().bg_darker))
+                    .text_color(rgb(crate::theme::active_palette().text_secondary))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .flex()
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_ACTIVE)).text_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_active)).text_color(rgb(crate::theme::active_palette().text_primary)))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.trigger_dismiss(window, cx);
                     }))
@@ -357,7 +354,7 @@ impl Render for DialogView {
                 .px(px(16.0))
                 .rounded(px(8.0))
                 .bg(confirm_bg)
-                .text_color(rgb(TEXT_PRIMARY))
+                .text_color(rgb(crate::theme::active_palette().text_primary))
                 .text_sm()
                 .font_weight(FontWeight::SEMIBOLD)
                 .flex()
@@ -368,7 +365,7 @@ impl Render for DialogView {
                     if is_destructive {
                         s.opacity(0.9)
                     } else {
-                        s.bg(rgb(BRAND_HOVER))
+                        s.bg(rgb(crate::theme::active_palette().brand_hover))
                     }
                 })
                 .on_click(cx.listener(|this, _, window, cx| {

@@ -4,10 +4,7 @@ use gpui::{
 };
 
 use crate::bridge::AppBridge;
-use crate::theme::{
-    BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER,
-    DND_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
-};
+use crate::theme::DND_RED;
 
 pub struct AuthView {
     bridge: Entity<AppBridge>,
@@ -33,7 +30,7 @@ impl Render for AuthView {
 
         div()
             .size_full()
-            .bg(rgb(BG_DARKEST))
+            .bg(rgb(crate::theme::active_palette().bg_darkest))
             .flex()
             .items_center()
             .justify_center()
@@ -42,9 +39,9 @@ impl Render for AuthView {
                     .w(px(420.0))
                     .p(px(32.0))
                     .rounded(px(12.0))
-                    .bg(rgb(BG_DARK))
+                    .bg(rgb(crate::theme::active_palette().bg_dark))
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                     .flex()
                     .flex_col()
                     .gap(px(20.0))
@@ -59,25 +56,25 @@ impl Render for AuthView {
                                     .w(px(56.0))
                                     .h(px(56.0))
                                     .rounded(px(16.0))
-                                    .bg(rgb(BRAND))
+                                    .bg(rgb(crate::theme::active_palette().brand))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_2xl()
                                     .font_weight(FontWeight::BOLD)
                                     .child("Z"),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_xl()
                                     .font_weight(FontWeight::BOLD)
                                     .child("Bem-vindo ao ZeroVC"),
                             )
                             .child(
                                 div()
-                                    .text_color(rgb(TEXT_MUTED))
+                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                     .text_sm()
                                     .text_center()
                                     .child("Autentique-se no navegador para acessar seus servidores, DMs e chamadas de voz."),
@@ -91,7 +88,7 @@ impl Render for AuthView {
                                 .bg(rgba(0xda373c24))
                                 .border_1()
                                 .border_color(rgb(DND_RED))
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                 .text_xs()
                                 .child(format!("Falha ao autenticar: {err}")),
                         )
@@ -101,9 +98,9 @@ impl Render for AuthView {
                             div()
                                 .p(px(12.0))
                                 .rounded(px(8.0))
-                                .bg(rgb(BG_DARKER))
+                                .bg(rgb(crate::theme::active_palette().bg_darker))
                                 .border_1()
-                                .border_color(rgba(BORDER_SUBTLE))
+                                .border_color(rgba(crate::theme::active_palette().border_subtle))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -114,11 +111,11 @@ impl Render for AuthView {
                                         .h(px(12.0))
                                         .rounded_full()
                                         .border_2()
-                                        .border_color(rgb(BRAND)),
+                                        .border_color(rgb(crate::theme::active_palette().brand)),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_secondary))
                                         .text_sm()
                                         .child("Aguardando callback do navegador..."),
                                 ),
@@ -134,8 +131,8 @@ impl Render for AuthView {
                                     .id("auth-login-browser")
                                     .h(px(42.0))
                                     .rounded(px(8.0))
-                                    .bg(if is_loading { rgb(BG_ELEVATED) } else { rgb(BRAND) })
-                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .bg(if is_loading { rgb(crate::theme::active_palette().bg_elevated) } else { rgb(crate::theme::active_palette().brand) })
+                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
@@ -143,7 +140,7 @@ impl Render for AuthView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .when(!is_loading, |btn| {
-                                        btn.hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                        btn.hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
                                             .on_click(move |_, _, cx| {
                                                 bridge_login.update(cx, |b, cx| {
                                                     b.login_with_browser(None, cx);
@@ -161,10 +158,10 @@ impl Render for AuthView {
                                     .id("auth-register-browser")
                                     .h(px(40.0))
                                     .rounded(px(8.0))
-                                    .bg(rgb(BG_DARKER))
+                                    .bg(rgb(crate::theme::active_palette().bg_darker))
                                     .border_1()
-                                    .border_color(rgba(BORDER_SUBTLE))
-                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                    .text_color(rgb(crate::theme::active_palette().text_secondary))
                                     .text_sm()
                                     .font_weight(FontWeight::MEDIUM)
                                     .flex()
@@ -172,7 +169,7 @@ impl Render for AuthView {
                                     .justify_center()
                                     .cursor_pointer()
                                     .when(!is_loading, |btn| {
-                                        btn.hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                        btn.hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary)))
                                             .on_click(move |_, _, cx| {
                                                 bridge_register.update(cx, |b, cx| {
                                                     b.login_with_browser(Some("register"), cx);

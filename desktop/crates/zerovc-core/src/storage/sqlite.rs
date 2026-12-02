@@ -227,6 +227,13 @@ impl LocalStore {
         Ok(())
     }
 
+    pub fn clear_e2ee_state(&self) -> Result<(), StorageError> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM e2ee_kv", [])?;
+        conn.execute("DELETE FROM settings WHERE key = ?1", params!["zerovc_device_id"])?;
+        Ok(())
+    }
+
     /// Imports `migrated_settings.json` on first boot (no-op if file does not exist or was already imported).
     /// Returns `Ok(true)` if migration was performed during this call.
     pub fn import_migrated_settings(&self, path: &Path) -> Result<bool, StorageError> {
@@ -545,6 +552,13 @@ mod tests {
         store.e2ee_clear_namespace("olm_account").unwrap();
         assert!(store.e2ee_list_keys("olm_account").unwrap().is_empty());
         assert!(store.e2ee_get("megolm_inbound", "identity").unwrap().is_some());
+
+        store
+            .set_setting("zerovc_device_id", &Value::String("dev-1".to_string()))
+            .unwrap();
+        store.clear_e2ee_state().unwrap();
+        assert!(store.e2ee_get("megolm_inbound", "identity").unwrap().is_none());
+        assert!(store.get_setting("zerovc_device_id").unwrap().is_none());
     }
 
     #[test]

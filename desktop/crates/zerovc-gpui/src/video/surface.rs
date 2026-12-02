@@ -9,7 +9,7 @@ use smallvec::{smallvec, SmallVec};
 use zerovc_media::RgbaFrame;
 
 use crate::bridge::AppBridge;
-use crate::theme::{BG_DARKEST, TEXT_MUTED};
+
 
 const FRAME_MIN_INTERVAL: Duration = Duration::from_millis(16); // ~60fps cap
 const RETRY_SUBSCRIBE_DELAY: Duration = Duration::from_millis(250);
@@ -190,7 +190,7 @@ impl Render for VideoSurfaceView {
         if let Some(ref frame) = self.current_frame {
             div()
                 .size_full()
-                .bg(rgb(BG_DARKEST))
+                .bg(rgb(crate::theme::active_palette().bg_darkest))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -204,11 +204,11 @@ impl Render for VideoSurfaceView {
         } else {
             div()
                 .size_full()
-                .bg(rgb(BG_DARKEST))
+                .bg(rgb(crate::theme::active_palette().bg_darkest))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgb(TEXT_MUTED))
+                .text_color(rgb(crate::theme::active_palette().text_muted))
                 .text_xs()
                 .child("Aguardando vídeo...")
         }

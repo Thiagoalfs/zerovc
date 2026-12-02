@@ -334,11 +334,12 @@ fn parse_inline_into(
             }
         }
 
-        // 9. Bare URLs & /assets/... attachment URLs
+        // 9. Bare URLs, /assets/... attachment URLs & inline data:image/... URIs
         if (rest.starts_with("https://")
             || rest.starts_with("http://")
             || rest.starts_with("/assets/user/")
-            || rest.starts_with("/assets/guild/"))
+            || rest.starts_with("/assets/guild/")
+            || rest.starts_with("data:image/"))
             && (i == 0
                 || text[..i]
                     .chars()

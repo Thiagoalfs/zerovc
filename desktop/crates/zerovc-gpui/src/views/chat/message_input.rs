@@ -1,24 +1,28 @@
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
-    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, px, rgb, rgba, AnyElement, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, FontWeight, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use zerovc_core::types::{Message, User};
 
 use crate::bridge::{ActiveView, AppBridge};
-use crate::theme::{
-    handle_text_input_key_with_clipboard, svg_icon, BG_ACTIVE, BG_DARKER, BG_HOVER,
-    BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+use crate::permissions::{
+    channel_permissions, ADMINISTRATOR, ATTACH_FILES, MANAGE_MESSAGES, SEND_MESSAGES,
 };
+use crate::theme::{render_text_with_emojis, svg_icon, TextInputOutcome, TextInputState, DND_RED, IDLE_YELLOW};
 
 use super::emoji_gif_picker::PickerTab;
 use super::voice_note::{VoiceNoteRecorderEvent, VoiceNoteRecorderState};
 
 const MAX_MESSAGE_CHARS: usize = 2000;
+const MAX_STAGED_FILES: usize = 4;
+const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum ComposerEvent {
@@ -102,16 +106,77 @@ const SLASH_COMMANDS: &[SlashCommandDef] = &[
     },
 ];
 
+#[derive(Debug, Clone)]
+struct ComposerAccess {
+    channel_id: Option<String>,
+    can_send: bool,
+    can_attach: bool,
+    slowmode_seconds: u64,
+    is_slowmode_immune: bool,
+    blocked_placeholder: Option<String>,
+}
+
+impl Default for ComposerAccess {
+    fn default() -> Self {
+        Self {
+            channel_id: None,
+            can_send: true,
+            can_attach: true,
+            slowmode_seconds: 0,
+            is_slowmode_immune: false,
+            blocked_placeholder: None,
+        }
+    }
+}
+
+fn is_muted_until_active(muted_until: Option<&str>) -> bool {
+    let Some(raw) = muted_until.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .is_ok_and(|dt| dt.with_timezone(&chrono::Utc) > chrono::Utc::now())
+}
+
+fn path_filename(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("anexo")
+        .to_string()
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn caret_indicator() -> gpui::Div {
+    div()
+        .w(px(1.5))
+        .h(px(16.0))
+        .bg(rgb(crate::theme::active_palette().text_primary))
+        .flex_shrink_0()
+}
+
 pub struct MessageInputView {
     bridge: Entity<AppBridge>,
     recorder: Entity<VoiceNoteRecorderState>,
-    content: String,
+    input: TextInputState,
     placeholder: String,
     replying_to: Option<Message>,
     editing_message: Option<Message>,
+    staged_files: Vec<PathBuf>,
+    attachment_error: Option<String>,
     focus_handle: FocusHandle,
     selected_suggestion_idx: usize,
     last_typing_sent: Option<Instant>,
+    last_sent_at: HashMap<String, Instant>,
+    slowmode_timer: Option<Task<()>>,
     picker_open: bool,
     _subs: Vec<Subscription>,
 }
@@ -137,12 +202,14 @@ impl MessageInputView {
                 wav_bytes,
                 duration_ms,
             } => {
+                let access = this.composer_access(cx);
                 let reply_to_id = this.replying_to.take().map(|m| m.id);
                 cx.emit(ComposerEvent::SendVoiceNote {
                     wav_bytes: wav_bytes.clone(),
                     duration_ms: *duration_ms,
                     reply_to_id,
                 });
+                this.record_send(&access, cx);
                 cx.notify();
             }
             VoiceNoteRecorderEvent::Cancelled => {
@@ -157,13 +224,17 @@ impl MessageInputView {
         Self {
             bridge,
             recorder,
-            content: String::new(),
+            input: TextInputState::default(),
             placeholder: "Conversar...".to_string(),
             replying_to: None,
             editing_message: None,
+            staged_files: Vec::new(),
+            attachment_error: None,
             focus_handle: cx.focus_handle(),
             selected_suggestion_idx: 0,
             last_typing_sent: None,
+            last_sent_at: HashMap::new(),
+            slowmode_timer: None,
             picker_open: false,
             _subs: vec![bridge_sub, rec_obs, rec_sub],
         }
@@ -205,9 +276,9 @@ impl MessageInputView {
     ) {
         self.replying_to = None;
         if let Some(ref m) = msg {
-            self.content = m.content.clone();
+            self.input.set_text(m.content.clone());
         } else if self.editing_message.is_some() {
-            self.content.clear();
+            self.input.clear();
         }
         self.editing_message = msg;
         if let Some(w) = window {
@@ -219,23 +290,221 @@ impl MessageInputView {
     pub fn clear_modes(&mut self, cx: &mut Context<Self>) {
         self.replying_to = None;
         if self.editing_message.take().is_some() {
-            self.content.clear();
+            self.input.clear();
         }
         cx.notify();
     }
 
     pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        if self.content.chars().count() + text.chars().count() <= MAX_MESSAGE_CHARS {
-            self.content.push_str(text);
+        if self.input.insert_str(text, MAX_MESSAGE_CHARS, true) {
             cx.notify();
         }
+    }
+
+    fn composer_access(&self, cx: &gpui::App) -> ComposerAccess {
+        let b = self.bridge.read(cx);
+        let ActiveView::GuildChannel {
+            guild_id,
+            channel_id,
+        } = &b.active_view
+        else {
+            return ComposerAccess::default();
+        };
+
+        let Some(guild) = b.snapshot.guilds.iter().find(|g| &g.id == guild_id) else {
+            return ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                ..Default::default()
+            };
+        };
+        let Some(channel) = guild.channels.iter().find(|c| &c.id == channel_id) else {
+            return ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                ..Default::default()
+            };
+        };
+
+        let slowmode_seconds = channel.slowmode_seconds.unwrap_or(0).max(0) as u64;
+        let Some(user_id) = b.snapshot.current_user.as_ref().map(|u| u.id.as_str()) else {
+            return ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                slowmode_seconds,
+                ..Default::default()
+            };
+        };
+
+        let is_muted = guild
+            .members
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(user_id))
+            .is_some_and(|m| is_muted_until_active(m.muted_until.as_deref()));
+
+        let perms = channel_permissions(guild, channel, user_id);
+        let has_send_perm = (perms & SEND_MESSAGES) != 0;
+        let has_attach_perm = (perms & ATTACH_FILES) != 0;
+        let is_slowmode_immune = (perms & (ADMINISTRATOR | MANAGE_MESSAGES)) != 0;
+
+        if is_muted {
+            ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                can_send: false,
+                can_attach: false,
+                slowmode_seconds,
+                is_slowmode_immune,
+                blocked_placeholder: Some("Você está silenciado neste servidor.".to_string()),
+            }
+        } else if !has_send_perm {
+            ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                can_send: false,
+                can_attach: false,
+                slowmode_seconds,
+                is_slowmode_immune,
+                blocked_placeholder: Some(
+                    "Você não tem permissão para enviar mensagens neste canal.".to_string(),
+                ),
+            }
+        } else {
+            ComposerAccess {
+                channel_id: Some(channel_id.clone()),
+                can_send: true,
+                can_attach: has_attach_perm,
+                slowmode_seconds,
+                is_slowmode_immune,
+                blocked_placeholder: None,
+            }
+        }
+    }
+
+    fn slowmode_remaining_secs(&self, access: &ComposerAccess) -> u64 {
+        if access.slowmode_seconds == 0 || access.is_slowmode_immune {
+            return 0;
+        }
+        let Some(cid) = access.channel_id.as_deref() else {
+            return 0;
+        };
+        let Some(last) = self.last_sent_at.get(cid) else {
+            return 0;
+        };
+        let cooldown = Duration::from_secs(access.slowmode_seconds);
+        let elapsed = last.elapsed();
+        if elapsed < cooldown {
+            (cooldown - elapsed).as_secs_f64().ceil() as u64
+        } else {
+            0
+        }
+    }
+
+    fn record_send(&mut self, access: &ComposerAccess, cx: &mut Context<Self>) {
+        if access.slowmode_seconds == 0 || access.is_slowmode_immune {
+            return;
+        }
+        let Some(cid) = access.channel_id.as_ref() else {
+            return;
+        };
+        let channel_id = cid.clone();
+        let slowmode_secs = access.slowmode_seconds;
+        self.last_sent_at.insert(channel_id.clone(), Instant::now());
+        self.slowmode_timer = Some(cx.spawn(async move |this, cx| {
+            let cooldown = Duration::from_secs(slowmode_secs);
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let mut keep_going = false;
+                let res = this.update(cx, |view, cx| {
+                    if let Some(last) = view.last_sent_at.get(&channel_id) {
+                        if last.elapsed() < cooldown {
+                            keep_going = true;
+                        } else {
+                            view.last_sent_at.remove(&channel_id);
+                        }
+                    }
+                    cx.notify();
+                });
+                if res.is_err() || !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn stage_paths(&mut self, paths: Vec<PathBuf>) {
+        self.attachment_error = None;
+        for path in paths {
+            if self.staged_files.len() >= MAX_STAGED_FILES {
+                self.attachment_error =
+                    Some(format!("Máximo de {MAX_STAGED_FILES} anexos por mensagem."));
+                break;
+            }
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                    self.attachment_error = Some(format!(
+                        "{} excede o limite de 20 MB.",
+                        path_filename(&path)
+                    ));
+                }
+                Ok(_) => self.staged_files.push(path),
+                Err(err) => {
+                    self.attachment_error =
+                        Some(format!("Erro ao ler {}: {err}", path_filename(&path)));
+                }
+            }
+        }
+    }
+
+    fn try_paste_clipboard_image(&mut self, item: &ClipboardItem, can_attach: bool) -> bool {
+        let Some(img) = item.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(img) => Some(img),
+            ClipboardEntry::String(_) => None,
+        }) else {
+            return false;
+        };
+
+        if !can_attach {
+            self.attachment_error =
+                Some("Sem permissão para enviar arquivos neste canal.".to_string());
+            return true;
+        }
+        if self.staged_files.len() >= MAX_STAGED_FILES {
+            self.attachment_error =
+                Some(format!("Máximo de {MAX_STAGED_FILES} anexos por mensagem."));
+            return true;
+        }
+
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let temp_path = std::env::temp_dir().join(format!("zerovc-clipboard-{ts}.png"));
+
+        let write_result: Result<(), String> = if img.format == ImageFormat::Png {
+            if img.bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                Err("Imagem da área de transferência excede o limite de 20 MB.".to_string())
+            } else {
+                std::fs::write(&temp_path, &img.bytes).map_err(|e| e.to_string())
+            }
+        } else {
+            image::load_from_memory(&img.bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|decoded| decoded.save(&temp_path).map_err(|e| e.to_string()))
+        };
+
+        match write_result {
+            Ok(()) => self.stage_paths(vec![temp_path]),
+            Err(err) => {
+                let _ = std::fs::remove_file(&temp_path);
+                self.attachment_error = Some(format!("Falha ao colar imagem: {err}"));
+            }
+        }
+        true
     }
 
     fn slash_suggestions(&self, is_guild: bool) -> Vec<&'static SlashCommandDef> {
         if self.editing_message.is_some() {
             return Vec::new();
         }
-        let trimmed = self.content.trim_start();
+        let trimmed = self.input.text.trim_start();
         if !trimmed.starts_with('/') || trimmed.contains(' ') {
             return Vec::new();
         }
@@ -247,15 +516,17 @@ impl MessageInputView {
     }
 
     fn mention_suggestions(&self, cx: &gpui::App) -> Vec<User> {
-        let Some(at_pos) = self.content.rfind('@') else {
+        let cursor = self.input.cursor.min(self.input.text.len());
+        let before_cursor = &self.input.text[..cursor];
+        let Some(at_pos) = before_cursor.rfind('@') else {
             return Vec::new();
         };
-        let after = &self.content[at_pos + 1..];
+        let after = &before_cursor[at_pos + 1..];
         if after.contains(char::is_whitespace) {
             return Vec::new();
         }
         if at_pos > 0 {
-            let prev = self.content[..at_pos].chars().next_back();
+            let prev = before_cursor[..at_pos].chars().next_back();
             if prev.is_some_and(|c| c.is_alphanumeric()) {
                 return Vec::new();
             }
@@ -297,74 +568,116 @@ impl MessageInputView {
     }
 
     fn accept_slash_suggestion(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.content = format!("/{name} ");
+        self.input.set_text(format!("/{name} "));
         self.selected_suggestion_idx = 0;
         cx.notify();
     }
 
     fn accept_mention_suggestion(&mut self, username: &str, cx: &mut Context<Self>) {
-        if let Some(at_pos) = self.content.rfind('@') {
-            self.content.truncate(at_pos);
-            self.content.push('@');
-            self.content.push_str(username);
-            self.content.push(' ');
-            self.selected_suggestion_idx = 0;
-            cx.notify();
-        }
+        let cursor = self.input.cursor.min(self.input.text.len());
+        let Some(at_pos) = self.input.text[..cursor].rfind('@') else {
+            return;
+        };
+        let replacement = format!("@{username} ");
+        self.input.text.replace_range(at_pos..cursor, &replacement);
+        self.input.cursor = at_pos + replacement.len();
+        self.input.anchor = None;
+        self.selected_suggestion_idx = 0;
+        cx.notify();
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let trimmed = self.content.trim().to_string();
-        if trimmed.is_empty() {
+        let access = self.composer_access(cx);
+        if !access.can_send {
+            return;
+        }
+        let remaining = self.slowmode_remaining_secs(&access);
+        if remaining > 0 {
+            self.attachment_error = Some(format!(
+                "Modo lento ativo: aguarde {remaining}s para enviar."
+            ));
+            cx.notify();
             return;
         }
 
-        if let Some(editing) = self.editing_message.take() {
-            self.content.clear();
+        let trimmed = self.input.text.trim().to_string();
+        if let Some(editing) = self.editing_message.as_ref() {
+            if trimmed.is_empty() {
+                return;
+            }
+            let message_id = editing.id.clone();
+            self.editing_message = None;
+            self.input.clear();
             cx.emit(ComposerEvent::SaveEdit {
-                message_id: editing.id,
+                message_id,
                 content: trimmed,
             });
             cx.notify();
             return;
         }
 
-        if let Some(rest) = trimmed.strip_prefix('/') {
-            let mut parts = rest.splitn(2, char::is_whitespace);
-            let name = parts.next().unwrap_or("").trim().to_lowercase();
-            let args = parts.next().unwrap_or("").trim().to_string();
-            if SLASH_COMMANDS.iter().any(|c| c.name == name) {
-                self.content.clear();
-                self.replying_to = None;
-                cx.emit(ComposerEvent::SlashCommand { name, args });
-                cx.notify();
-                return;
+        let has_files = !self.staged_files.is_empty();
+        if trimmed.is_empty() && !has_files {
+            return;
+        }
+
+        if !has_files {
+            if let Some(rest) = trimmed.strip_prefix('/') {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let name = parts.next().unwrap_or("").trim().to_lowercase();
+                let args = parts.next().unwrap_or("").trim().to_string();
+                if SLASH_COMMANDS.iter().any(|c| c.name == name) {
+                    self.input.clear();
+                    self.replying_to = None;
+                    cx.emit(ComposerEvent::SlashCommand { name, args });
+                    self.record_send(&access, cx);
+                    cx.notify();
+                    return;
+                }
             }
         }
 
-        let reply_to_id = self.replying_to.take().map(|m| m.id);
-        self.content.clear();
-        cx.emit(ComposerEvent::SendMessage {
-            content: trimmed,
-            reply_to_id,
-            is_tts: false,
-        });
+        let mut reply_to_id = self.replying_to.take().map(|m| m.id);
+        let files: Vec<PathBuf> = self.staged_files.drain(..).collect();
+        self.attachment_error = None;
+        for path in files {
+            cx.emit(ComposerEvent::SendAttachment {
+                path,
+                reply_to_id: reply_to_id.take(),
+            });
+        }
+        if !trimmed.is_empty() {
+            self.input.clear();
+            cx.emit(ComposerEvent::SendMessage {
+                content: trimmed,
+                reply_to_id,
+                is_tts: false,
+            });
+        }
+        self.record_send(&access, cx);
         cx.notify();
     }
 
     fn pick_and_send_attachment(&mut self, cx: &mut Context<Self>) {
+        let access = self.composer_access(cx);
+        if !access.can_send || !access.can_attach {
+            self.attachment_error =
+                Some("Sem permissão para enviar arquivos neste canal.".to_string());
+            cx.notify();
+            return;
+        }
+
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
-            prompt: Some("Selecionar anexo".into()),
+            multiple: true,
+            prompt: Some("Selecionar anexos (até 4)".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(path) = paths.into_iter().next() {
+                if !paths.is_empty() {
                     let _ = this.update(cx, |view, cx| {
-                        let reply_to_id = view.replying_to.take().map(|m| m.id);
-                        cx.emit(ComposerEvent::SendAttachment { path, reply_to_id });
+                        view.stage_paths(paths);
                         cx.notify();
                     });
                 }
@@ -375,16 +688,8 @@ impl MessageInputView {
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
-        let is_guild = matches!(
-            self.bridge.read(cx).active_view,
-            ActiveView::GuildChannel { .. }
-        );
-        let slash_items = self.slash_suggestions(is_guild);
-        let mention_items = if slash_items.is_empty() {
-            self.mention_suggestions(cx)
-        } else {
-            Vec::new()
-        };
+        let mods = &ev.keystroke.modifiers;
+        let access = self.composer_access(cx);
 
         if key == "escape" {
             if self.editing_message.is_some() {
@@ -398,6 +703,21 @@ impl MessageInputView {
             return;
         }
 
+        if !access.can_send {
+            return;
+        }
+
+        let is_guild = matches!(
+            self.bridge.read(cx).active_view,
+            ActiveView::GuildChannel { .. }
+        );
+        let slash_items = self.slash_suggestions(is_guild);
+        let mention_items = if slash_items.is_empty() {
+            self.mention_suggestions(cx)
+        } else {
+            Vec::new()
+        };
+
         if key == "up" {
             if !slash_items.is_empty() || !mention_items.is_empty() {
                 let total = slash_items.len().max(mention_items.len());
@@ -408,7 +728,7 @@ impl MessageInputView {
                 }
                 return;
             }
-            if self.content.is_empty() && self.editing_message.is_none() {
+            if self.input.is_empty() && self.editing_message.is_none() {
                 cx.emit(ComposerEvent::EditLastMessage);
                 return;
             }
@@ -438,16 +758,8 @@ impl MessageInputView {
             }
         }
 
-        if key == "enter" && ev.keystroke.modifiers.shift {
-            if self.content.chars().count() < MAX_MESSAGE_CHARS {
-                self.content.push('\n');
-                cx.notify();
-            }
-            return;
-        }
-
-        if key == "enter" {
-            if !slash_items.is_empty() && !self.content.contains(' ') {
+        if key == "enter" && !mods.shift {
+            if !slash_items.is_empty() && !self.input.text.contains(' ') {
                 let idx = self.selected_suggestion_idx.min(slash_items.len() - 1);
                 let cmd = slash_items[idx];
                 if cmd.name == "server" || cmd.name == "user" {
@@ -459,26 +771,170 @@ impl MessageInputView {
             return;
         }
 
-        let prev_len = self.content.len();
-        let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-        let _ = handle_text_input_key_with_clipboard(
-            &mut self.content,
-            ev,
-            MAX_MESSAGE_CHARS,
-            clipboard_text.as_deref(),
-        );
-        self.selected_suggestion_idx = 0;
-
-        if self.content.len() > prev_len && !self.content.trim_start().starts_with('/') {
-            let should_emit = self
-                .last_typing_sent
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
-            if should_emit {
-                self.last_typing_sent = Some(Instant::now());
-                cx.emit(ComposerEvent::Typing);
+        let clipboard_item = cx.read_from_clipboard();
+        if (mods.control || mods.platform)
+            && !mods.alt
+            && !mods.shift
+            && key.eq_ignore_ascii_case("v")
+        {
+            if let Some(ref item) = clipboard_item {
+                if self.try_paste_clipboard_image(item, access.can_attach) {
+                    cx.notify();
+                    return;
+                }
             }
         }
+
+        let prev_len = self.input.text.len();
+        let clipboard_text = clipboard_item.and_then(|item| item.text());
+        match self.input.handle_key(
+            ev,
+            MAX_MESSAGE_CHARS,
+            true,
+            clipboard_text.as_deref(),
+        ) {
+            TextInputOutcome::Copy(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            TextInputOutcome::Cut(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.selected_suggestion_idx = 0;
+            }
+            TextInputOutcome::Changed => {
+                self.selected_suggestion_idx = 0;
+                if self.input.text.len() > prev_len
+                    && !self.input.text.trim_start().starts_with('/')
+                {
+                    let should_emit = self
+                        .last_typing_sent
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                    if should_emit {
+                        self.last_typing_sent = Some(Instant::now());
+                        cx.emit(ComposerEvent::Typing);
+                    }
+                }
+            }
+            TextInputOutcome::CursorMoved
+            | TextInputOutcome::Submit
+            | TextInputOutcome::Ignored => {}
+        }
         cx.notify();
+    }
+
+    fn render_composer_content(
+        &self,
+        is_focused: bool,
+        blocked_placeholder: Option<&str>,
+    ) -> AnyElement {
+        if let Some(blocked) = blocked_placeholder {
+            return div()
+                .w_full()
+                .min_h(px(20.0))
+                .flex()
+                .items_center()
+                .text_color(rgb(crate::theme::active_palette().text_muted))
+                .child(blocked.to_string())
+                .into_any_element();
+        }
+
+        if self.input.is_empty() {
+            return div()
+                .w_full()
+                .min_h(px(20.0))
+                .flex()
+                .items_center()
+                .when(is_focused, |d| d.child(caret_indicator()))
+                .child(
+                    div()
+                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                        .child(self.placeholder.clone()),
+                )
+                .into_any_element();
+        }
+
+        let sel = self.input.selection_range();
+        let mut rows: Vec<AnyElement> = Vec::new();
+        let mut line_start = 0usize;
+
+        for line in self.input.text.split('\n') {
+            let line_end = line_start + line.len();
+            let cursor_rel = if is_focused
+                && self.input.cursor >= line_start
+                && self.input.cursor <= line_end
+            {
+                Some(self.input.cursor - line_start)
+            } else {
+                None
+            };
+            let sel_rel = sel.and_then(|(s, e)| {
+                let os = s.max(line_start);
+                let oe = e.min(line_end);
+                (os < oe).then_some((os - line_start, oe - line_start))
+            });
+
+            if cursor_rel.is_none() && sel_rel.is_none() {
+                let row = div()
+                    .w_full()
+                    .min_h(px(20.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .when(!line.is_empty(), |d| {
+                        d.child(render_text_with_emojis(line, 18.0))
+                    });
+                rows.push(row.into_any_element());
+            } else {
+                let mut pts = vec![0usize, line.len()];
+                if let Some(c) = cursor_rel {
+                    pts.push(c);
+                }
+                if let Some((s, e)) = sel_rel {
+                    pts.push(s);
+                    pts.push(e);
+                }
+                pts.sort_unstable();
+                pts.dedup();
+
+                let mut row = div().w_full().min_h(px(20.0)).flex().flex_wrap().items_center();
+                if line.is_empty() {
+                    if cursor_rel == Some(0) {
+                        row = row.child(caret_indicator());
+                    }
+                } else {
+                    for pair in pts.windows(2) {
+                        let (a, b) = (pair[0], pair[1]);
+                        if cursor_rel == Some(a) {
+                            row = row.child(caret_indicator());
+                        }
+                        if a < b {
+                            let seg = render_text_with_emojis(&line[a..b], 18.0);
+                            let is_selected = sel_rel.is_some_and(|(s, e)| a >= s && b <= e);
+                            if is_selected {
+                                row = row.child(
+                                    div().bg(rgba(0x5865f266)).rounded(px(2.0)).child(seg),
+                                );
+                            } else {
+                                row = row.child(seg);
+                            }
+                        }
+                    }
+                    if cursor_rel == Some(line.len()) {
+                        row = row.child(caret_indicator());
+                    }
+                }
+                rows.push(row.into_any_element());
+            }
+
+            line_start = line_end + 1;
+        }
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(rows)
+            .into_any_element()
     }
 }
 
@@ -490,15 +946,34 @@ impl Render for MessageInputView {
             self.bridge.read(cx).active_view,
             ActiveView::GuildChannel { .. }
         );
+        let access = self.composer_access(cx);
+        let slowmode_remaining = self.slowmode_remaining_secs(&access);
 
-        let slash_items = self.slash_suggestions(is_guild);
-        let mention_items = if slash_items.is_empty() {
+        let slash_items = if access.can_send {
+            self.slash_suggestions(is_guild)
+        } else {
+            Vec::new()
+        };
+        let mention_items = if access.can_send && slash_items.is_empty() {
             self.mention_suggestions(cx)
         } else {
             Vec::new()
         };
-        let char_count = self.content.chars().count();
+        let char_count = self.input.char_count();
         let rec_error = self.recorder.read(cx).error().map(str::to_string);
+        let attach_error = self.attachment_error.clone();
+        let staged_pills: Vec<(usize, String, String)> = self
+            .staged_files
+            .iter()
+            .enumerate()
+            .map(|(idx, path)| {
+                let name = path_filename(path);
+                let size = std::fs::metadata(path)
+                    .map(|m| format_file_size(m.len()))
+                    .unwrap_or_else(|_| "—".to_string());
+                (idx, name, size)
+            })
+            .collect();
 
         div()
             .w_full()
@@ -516,9 +991,9 @@ impl Render for MessageInputView {
                     div()
                         .w_full()
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKER))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
                         .shadow_lg()
                         .p(px(6.0))
                         .flex()
@@ -530,7 +1005,7 @@ impl Render for MessageInputView {
                                 .py(px(3.0))
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_MUTED))
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                 .child("Comandos rápidos (Tab para completar)"),
                         )
                         .children(slash_items.iter().enumerate().map(|(idx, cmd)| {
@@ -543,8 +1018,8 @@ impl Render for MessageInputView {
                                 .px(px(8.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(if is_sel { BG_ACTIVE } else { BG_DARKER }))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .bg(rgb(if is_sel { crate::theme::active_palette().bg_active } else { crate::theme::active_palette().bg_darker }))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -563,13 +1038,13 @@ impl Render for MessageInputView {
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(TEXT_PRIMARY))
+                                                .text_color(rgb(crate::theme::active_palette().text_primary))
                                                 .child(cmd.syntax),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
-                                                .text_color(rgb(TEXT_MUTED))
+                                                .text_color(rgb(crate::theme::active_palette().text_muted))
                                                 .child(cmd.description),
                                         ),
                                 )
@@ -583,9 +1058,9 @@ impl Render for MessageInputView {
                     div()
                         .w_full()
                         .rounded(px(8.0))
-                        .bg(rgb(BG_DARKER))
+                        .bg(rgb(crate::theme::active_palette().bg_darker))
                         .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
+                        .border_color(rgba(crate::theme::active_palette().border_subtle))
                         .shadow_lg()
                         .p(px(6.0))
                         .flex()
@@ -606,8 +1081,8 @@ impl Render for MessageInputView {
                                 .px(px(8.0))
                                 .py(px(6.0))
                                 .rounded(px(6.0))
-                                .bg(rgb(if is_sel { BG_ACTIVE } else { BG_DARKER }))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
+                                .bg(rgb(if is_sel { crate::theme::active_palette().bg_active } else { crate::theme::active_palette().bg_darker }))
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
@@ -620,13 +1095,13 @@ impl Render for MessageInputView {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
                                         .child(dname),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
                                         .child(format!("@{}", user.username)),
                                 )
                         })),
@@ -644,11 +1119,108 @@ impl Render for MessageInputView {
                         .child(format!("Microfone: {err}")),
                 )
             })
+            .when_some(attach_error, |el, err| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(rgba(0xda373c22))
+                        .text_xs()
+                        .text_color(rgb(DND_RED))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(err)
+                        .child(
+                            div()
+                                .id("dismiss-attach-err")
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.attachment_error = None;
+                                    cx.notify();
+                                }))
+                                .child(svg_icon("icons/x.svg", 12.0, rgb(DND_RED))),
+                        ),
+                )
+            })
+            // Staged attachment preview pills
+            .when(!staged_pills.is_empty(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(staged_pills.into_iter().map(|(idx, name, size)| {
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(crate::theme::active_palette().bg_darker))
+                                .border_1()
+                                .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(svg_icon("icons/paperclip.svg", 13.0, rgb(crate::theme::active_palette().text_secondary)))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                                        .max_w(px(160.0))
+                                        .truncate()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                                        .child(size),
+                                )
+                                .child(
+                                    div()
+                                        .id(("remove-staged-file", idx))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if idx < this.staged_files.len() {
+                                                this.staged_files.remove(idx);
+                                                this.attachment_error = None;
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(svg_icon("icons/x.svg", 12.0, rgb(crate::theme::active_palette().text_muted))),
+                                )
+                        })),
+                )
+            })
             // Either active voice recorder bar OR reply/edit banner flush onto pill input
             .when(is_recording, |el| el.child(self.recorder.clone()))
             .when(!is_recording, |el| {
-                let has_text = !self.content.trim().is_empty() || self.editing_message.is_some();
+                let can_submit_content = !self.input.text.trim().is_empty()
+                    || !self.staged_files.is_empty()
+                    || self.editing_message.is_some();
                 let has_banner = self.replying_to.is_some() || self.editing_message.is_some();
+                let composer_content = self.render_composer_content(
+                    is_focused && access.can_send,
+                    access.blocked_placeholder.as_deref(),
+                );
                 el.child(
                     div()
                         .w_full()
@@ -668,10 +1240,10 @@ impl Render for MessageInputView {
                                     .py(px(6.0))
                                     .rounded_t(px(12.0))
                                     .rounded_b(px(0.0))
-                                    .bg(rgb(BG_DARKER))
+                                    .bg(rgb(crate::theme::active_palette().bg_darker))
                                     .border_1()
                                     .border_b_0()
-                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .border_color(rgba(crate::theme::active_palette().border_subtle))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -683,22 +1255,22 @@ impl Render for MessageInputView {
                                             .gap(px(6.0))
                                             .min_w_0()
                                             .text_xs()
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                                             .child(svg_icon(
                                                 "icons/reply.svg",
                                                 13.0,
-                                                rgb(TEXT_SECONDARY),
+                                                rgb(crate::theme::active_palette().text_secondary),
                                             ))
                                             .child("Respondendo a")
                                             .child(
                                                 div()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .text_color(rgb(crate::theme::active_palette().text_primary))
                                                     .child(format!("@{author}")),
                                             )
                                             .child(
                                                 div()
-                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .text_color(rgb(crate::theme::active_palette().text_muted))
                                                     .truncate()
                                                     .child(reply.content.clone()),
                                             ),
@@ -712,7 +1284,7 @@ impl Render for MessageInputView {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.set_replying_to(None, Some(window), cx);
@@ -720,7 +1292,7 @@ impl Render for MessageInputView {
                                             .child(svg_icon(
                                                 "icons/x.svg",
                                                 13.0,
-                                                rgb(TEXT_MUTED),
+                                                rgb(crate::theme::active_palette().text_muted),
                                             )),
                                     ),
                             )
@@ -735,7 +1307,7 @@ impl Render for MessageInputView {
                                     .bg(rgba(0x5865f224))
                                     .border_1()
                                     .border_b_0()
-                                    .border_color(rgb(BRAND))
+                                    .border_color(rgb(crate::theme::active_palette().brand))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -746,11 +1318,11 @@ impl Render for MessageInputView {
                                             .items_center()
                                             .gap(px(6.0))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_primary))
                                             .child(svg_icon(
                                                 "icons/pencil.svg",
                                                 13.0,
-                                                rgb(TEXT_PRIMARY),
+                                                rgb(crate::theme::active_palette().text_primary),
                                             ))
                                             .child(
                                                 "Editando mensagem  •  Enter para salvar, Esc para cancelar",
@@ -762,9 +1334,9 @@ impl Render for MessageInputView {
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
-                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .text_color(rgb(crate::theme::active_palette().text_secondary))
                                             .hover(|s| {
-                                                s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY))
+                                                s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary))
                                             })
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -782,9 +1354,10 @@ impl Render for MessageInputView {
                                 .py(px(6.0))
                                 .when(has_banner, |d| d.rounded_t(px(0.0)).rounded_b(px(14.0)))
                                 .when(!has_banner, |d| d.rounded(px(14.0)))
-                                .bg(rgb(BG_DARKER))
+                                .bg(rgb(crate::theme::active_palette().bg_darker))
+                                .when(!access.can_send, |d| d.opacity(0.65))
                                 .border_1()
-                                .border_color(if is_focused {
+                                .border_color(if is_focused && access.can_send {
                                     rgba(0x5865f280)
                                 } else {
                                     rgba(0xffffff12)
@@ -792,149 +1365,222 @@ impl Render for MessageInputView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                // Left attach icon (opens OS file picker)
+                                // Left attach icon (opens OS file picker, or lock when blocked)
                                 .child(
                                     div()
                                         .id("composer-attach-btn")
                                         .w(px(30.0))
                                         .h(px(30.0))
                                         .rounded_full()
-                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .when(access.can_send && access.can_attach, |d| {
+                                            d.hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pick_and_send_attachment(cx);
+                                                }))
+                                        })
+                                        .when(!access.can_send || !access.can_attach, |d| {
+                                            d.opacity(0.45)
+                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.pick_and_send_attachment(cx);
-                                        }))
                                         .child(svg_icon(
-                                            "icons/plus-circle.svg",
+                                            if access.can_send {
+                                                "icons/plus-circle.svg"
+                                            } else {
+                                                "icons/lock.svg"
+                                            },
                                             19.0,
-                                            rgb(TEXT_MUTED),
+                                            rgb(crate::theme::active_palette().text_muted),
                                         )),
                                 )
-                        // Text input area
-                        .child(
-                            div()
-                                .id("composer-text-field")
-                                .track_focus(&self.focus_handle)
-                                .flex_1()
-                                .min_h(px(28.0))
-                                .px(px(4.0))
-                                .py(px(4.0))
-                                .flex()
-                                .items_center()
-                                .text_sm()
-                                .text_color(if self.content.is_empty() {
-                                    rgb(TEXT_MUTED)
-                                } else {
-                                    rgb(TEXT_PRIMARY)
+                                // Text input area
+                                .child(
+                                    div()
+                                        .id("composer-text-field")
+                                        .track_focus(&self.focus_handle)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h(px(28.0))
+                                        .px(px(4.0))
+                                        .py(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .text_sm()
+                                        .text_color(if !access.can_send || self.input.is_empty() {
+                                            rgb(crate::theme::active_palette().text_muted)
+                                        } else {
+                                            rgb(crate::theme::active_palette().text_primary)
+                                        })
+                                        .when(access.can_send, |d| d.cursor_text())
+                                        .on_click(cx.listener(|this, _, window, _| {
+                                            this.focus(window);
+                                        }))
+                                        .on_key_down(cx.listener(|this, ev, _, cx| {
+                                            this.handle_key_down(ev, cx);
+                                        }))
+                                        .child(composer_content),
+                                )
+                                // Character count near limit
+                                .when(access.can_send && char_count >= 1600, |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(if char_count >= 1950 {
+                                                DND_RED
+                                            } else {
+                                                crate::theme::active_palette().text_muted
+                                            }))
+                                            .child(format!("{char_count}/{MAX_MESSAGE_CHARS}")),
+                                    )
                                 })
-                                .cursor_text()
-                                .on_click(cx.listener(|this, _, window, _| {
-                                    this.focus(window);
-                                }))
-                                .on_key_down(cx.listener(|this, ev, _, cx| {
-                                    this.handle_key_down(ev, cx);
-                                }))
-                                .child(if self.content.is_empty() {
-                                    self.placeholder.clone()
-                                } else {
-                                    self.content.clone()
-                                }),
-                        )
-                        // Character count near limit
-                        .when(char_count >= 1600, |row| {
-                            row.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(if char_count >= 1950 {
-                                        DND_RED
+                                // Emoji Picker Toggle (Lucide Smile)
+                                .child(
+                                    div()
+                                        .id("composer-emoji-btn")
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .when(access.can_send, |d| {
+                                            d.hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ComposerEvent::TogglePicker(
+                                                        PickerTab::Emojis,
+                                                    ));
+                                                }))
+                                        })
+                                        .when(!access.can_send, |d| d.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon("icons/smile.svg", 19.0, rgb(crate::theme::active_palette().text_muted))),
+                                )
+                                // GIF Picker Toggle (clean borderless label)
+                                .child(
+                                    div()
+                                        .id("composer-gif-btn")
+                                        .px(px(6.0))
+                                        .h(px(30.0))
+                                        .rounded(px(6.0))
+                                        .when(self.picker_open && access.can_send, |d| {
+                                            d.bg(rgb(crate::theme::active_palette().bg_active))
+                                        })
+                                        .when(access.can_send, |d| {
+                                            d.hover(|s| {
+                                                s.bg(rgb(crate::theme::active_palette().bg_hover)).text_color(rgb(crate::theme::active_palette().text_primary))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ComposerEvent::TogglePicker(
+                                                    PickerTab::Gifs,
+                                                ));
+                                            }))
+                                        })
+                                        .when(!access.can_send, |d| d.opacity(0.4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                                        .child("GIF"),
+                                )
+                                // Voice Note Recorder when empty, Send button (or slowmode countdown) when ready
+                                .when(!can_submit_content, |row| {
+                                    row.child(
+                                        div()
+                                            .id("composer-voice-btn")
+                                            .w(px(30.0))
+                                            .h(px(30.0))
+                                            .rounded(px(6.0))
+                                            .when(access.can_send, |d| {
+                                                d.hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.recorder.update(cx, |rec, cx| {
+                                                            rec.start(cx);
+                                                        });
+                                                    }))
+                                            })
+                                            .when(!access.can_send, |d| d.opacity(0.4))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_icon(
+                                                "icons/mic.svg",
+                                                19.0,
+                                                rgb(crate::theme::active_palette().text_muted),
+                                            )),
+                                    )
+                                })
+                                .when(can_submit_content && access.can_send, |row| {
+                                    if slowmode_remaining > 0 {
+                                        row.child(
+                                            div()
+                                                .id("composer-slowmode-btn")
+                                                .px(px(8.0))
+                                                .h(px(30.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(crate::theme::active_palette().bg_active))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(IDLE_YELLOW))
+                                                .child(format!("{slowmode_remaining}s")),
+                                        )
                                     } else {
-                                        TEXT_MUTED
-                                    }))
-                                    .child(format!("{char_count}/{MAX_MESSAGE_CHARS}")),
-                            )
-                        })
-                        // Emoji Picker Toggle (Lucide Smile)
-                        .child(
-                            div()
-                                .id("composer-emoji-btn")
-                                .w(px(30.0))
-                                .h(px(30.0))
-                                .rounded(px(6.0))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(ComposerEvent::TogglePicker(PickerTab::Emojis));
-                                }))
-                                .child(svg_icon("icons/smile.svg", 19.0, rgb(TEXT_MUTED))),
-                        )
-                        // GIF Picker Toggle (clean borderless label)
-                        .child(
-                            div()
-                                .id("composer-gif-btn")
-                                .px(px(6.0))
-                                .h(px(30.0))
-                                .rounded(px(6.0))
-                                .when(self.picker_open, |d| d.bg(rgb(BG_ACTIVE)))
-                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT_MUTED))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(ComposerEvent::TogglePicker(PickerTab::Gifs));
-                                }))
-                                .child("GIF"),
-                        )
-                        // Voice Note Recorder when empty, Send button when typing/editing
-                        .when(!has_text, |row| {
-                            row.child(
-                                div()
-                                    .id("composer-voice-btn")
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded(px(6.0))
-                                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.recorder.update(cx, |rec, cx| {
-                                            rec.start(cx);
-                                        });
-                                    }))
-                                    .child(svg_icon("icons/mic.svg", 19.0, rgb(TEXT_MUTED))),
-                            )
-                        })
-                        .when(has_text, |row| {
-                            row.child(
-                                div()
-                                    .id("composer-send-btn")
-                                    .w(px(30.0))
-                                    .h(px(30.0))
-                                    .rounded(px(8.0))
-                                    .bg(rgb(BRAND))
-                                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.submit(cx);
-                                    }))
-                                    .child(svg_icon("icons/send.svg", 16.0, rgb(TEXT_PRIMARY))),
-                            )
-                        }),
-                    ),
+                                        row.child(
+                                            div()
+                                                .id("composer-send-btn")
+                                                .w(px(30.0))
+                                                .h(px(30.0))
+                                                .rounded(px(8.0))
+                                                .bg(rgb(crate::theme::active_palette().brand))
+                                                .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit(cx);
+                                                }))
+                                                .child(svg_icon(
+                                                    "icons/send.svg",
+                                                    16.0,
+                                                    rgb(crate::theme::active_palette().text_primary),
+                                                )),
+                                        )
+                                    }
+                                }),
+                        ),
+                )
+            })
+            // Slowmode status row
+            .when(access.slowmode_seconds > 0 && access.can_send, |el| {
+                let text = if slowmode_remaining > 0 {
+                    format!("Modo lento: aguarde {slowmode_remaining}s")
+                } else if access.is_slowmode_immune {
+                    format!("Modo lento: {}s (Imune)", access.slowmode_seconds)
+                } else {
+                    format!("Modo lento: {}s", access.slowmode_seconds)
+                };
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(6.0))
+                        .flex()
+                        .justify_end()
+                        .text_xs()
+                        .text_color(rgb(if slowmode_remaining > 0 {
+                            IDLE_YELLOW
+                        } else {
+                            crate::theme::active_palette().text_muted
+                        }))
+                        .child(text),
                 )
             })
     }
