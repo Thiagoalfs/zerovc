@@ -1,7 +1,9 @@
 pub mod conversation;
 pub mod emoji_gif_picker;
+pub mod markdown;
 pub mod message_input;
 pub mod message_item;
+pub mod time;
 pub mod voice_note;
 
 #[allow(unused_imports)]

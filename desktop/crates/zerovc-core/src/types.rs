@@ -296,6 +296,28 @@ pub struct MessageEmbed {
     pub timestamp: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct LinkPreview {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub site_name: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub video_url: Option<String>,
+    #[serde(default)]
+    pub favicon: Option<String>,
+    #[serde(default)]
+    pub theme_color: Option<String>,
+    #[serde(default)]
+    pub media_type: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Message {
     pub id: String,
@@ -344,6 +366,8 @@ pub struct Message {
     pub e2ee_ciphertext: Option<String>,
     #[serde(default)]
     pub e2ee_meta: Option<serde_json::Value>,
+    #[serde(default)]
+    pub decryption_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -590,6 +614,8 @@ pub struct UserSettings {
     pub audio_input_device_id: String,
     pub audio_output_device_id: String,
     pub splash_colors: Option<SplashColors>,
+    #[serde(default = "default_true")]
+    pub censor_usernames: bool,
 }
 
 impl Default for UserSettings {
@@ -634,6 +660,7 @@ impl Default for UserSettings {
             audio_input_device_id: String::new(),
             audio_output_device_id: String::new(),
             splash_colors: None,
+            censor_usernames: true,
         }
     }
 }

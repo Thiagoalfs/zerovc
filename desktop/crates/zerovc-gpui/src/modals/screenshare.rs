@@ -12,8 +12,9 @@ use zerovc_media::screenshare::{get_screen_sources, NativeScreenShareOptions, Sc
 
 use crate::bridge::AppBridge;
 use crate::theme::{
-    pill_badge, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE,
-    BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    pill_badge, svg_icon, svg_icon_button, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST,
+    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,13 +544,38 @@ impl Render for ScreenShareModal {
                         .items_center()
                         .justify_center()
                         .gap(px(4.0))
-                        .child(div().text_lg().child(if is_screen { "🖥" } else { "🪟" }))
+                        .child(svg_icon(
+                            if is_screen {
+                                "icons/monitor.svg"
+                            } else {
+                                "icons/square.svg"
+                            },
+                            24.0,
+                            rgb(TEXT_MUTED),
+                        ))
                         .child(pill_badge(
                             if is_screen { "Tela" } else { "Janela" },
                             BG_ACTIVE,
                             TEXT_SECONDARY,
                         ))
-                };
+                }
+                .relative()
+                .when(is_selected, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .right(px(6.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .bg(rgb(BRAND))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(svg_icon("icons/check.svg", 12.0, rgb(TEXT_PRIMARY))),
+                    )
+                });
 
                 sources_grid = sources_grid.child(
                     div()
@@ -584,11 +610,15 @@ impl Render for ScreenShareModal {
                                 .flex()
                                 .items_center()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .child(if is_screen { "🖥" } else { "🪟" }),
-                                )
+                                .child(svg_icon(
+                                    if is_screen {
+                                        "icons/monitor.svg"
+                                    } else {
+                                        "icons/square.svg"
+                                    },
+                                    13.0,
+                                    rgb(TEXT_SECONDARY),
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
@@ -627,7 +657,7 @@ impl Render for ScreenShareModal {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_base().child("🖥"))
+                            .child(svg_icon("icons/monitor.svg", 18.0, rgb(TEXT_PRIMARY)))
                             .child(
                                 div()
                                     .text_color(rgb(TEXT_PRIMARY))
@@ -637,21 +667,10 @@ impl Render for ScreenShareModal {
                             ),
                     )
                     .child(
-                        div()
-                            .id("screenshare-modal-close-x")
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(TEXT_MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                        svg_icon_button("screenshare-modal-close-x", "icons/x.svg", false, false)
                             .on_click(move |_, _, cx| {
                                 bridge_close.update(cx, |b, cx| b.close_modal(cx));
-                            })
-                            .child("✕"),
+                            }),
                     ),
             )
             .child(
@@ -688,12 +707,16 @@ impl Render for ScreenShareModal {
                             .text_color(rgb(TEXT_SECONDARY))
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reload_sources(cx);
                             }))
-                            .child("↻ Atualizar"),
+                            .child(svg_icon("icons/refresh-cw.svg", 13.0, rgb(TEXT_SECONDARY)))
+                            .child("Atualizar"),
                     ),
             )
             .child(sources_grid)

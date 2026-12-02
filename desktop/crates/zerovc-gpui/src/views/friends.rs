@@ -5,11 +5,11 @@ use gpui::{
 };
 use zerovc_core::types::{Friendship, User, UserStatus};
 
-use crate::bridge::{ActiveModal, AppBridge};
+use crate::bridge::AppBridge;
 use crate::theme::{
-    avatar_circle, handle_text_input_key, icon_button, pill_badge, status_label, BG_ACTIVE,
-    BG_DARK, BG_DARKER, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED,
-    SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    avatar_circle, handle_text_input_key, pill_badge, status_label, svg_icon, svg_icon_button,
+    BG_ACTIVE, BG_DARK, BG_DARKER, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER,
+    DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +124,8 @@ impl Render for FriendsView {
                             .text_color(rgb(TEXT_PRIMARY))
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
-                            .child("👥  Amigos"),
+                            .child(svg_icon("icons/users.svg", 18.0, rgb(TEXT_SECONDARY)))
+                            .child("Amigos"),
                     )
                     .child(div().w(px(1.0)).h(px(20.0)).bg(rgba(BORDER_SUBTLE)))
                     .child(self.render_tab_btn("Online", FriendsTab::Online, None, cx))
@@ -151,6 +152,9 @@ impl Render for FriendsView {
                     .text_color(rgb(TEXT_PRIMARY))
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
                     .cursor_pointer()
                     .hover(|s| s.opacity(0.9))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -160,6 +164,7 @@ impl Render for FriendsView {
                         }
                         cx.notify();
                     }))
+                    .child(svg_icon("icons/user-plus.svg", 14.0, rgb(TEXT_PRIMARY)))
                     .child("Adicionar Amigo"),
             );
 
@@ -304,7 +309,12 @@ impl Render for FriendsView {
                     online_list.len()
                 )));
                 if online_list.is_empty() {
-                    content = content.child(empty_state("Nenhum amigo online no momento."));
+                    content = content.child(self.render_empty_state(
+                        "empty-online",
+                        "Nenhum amigo online no momento.",
+                        true,
+                        cx,
+                    ));
                 } else {
                     for (f, u) in online_list {
                         content = content.child(self.render_friend_row(f.id, u, false));
@@ -325,7 +335,12 @@ impl Render for FriendsView {
                     all_list.len()
                 )));
                 if all_list.is_empty() {
-                    content = content.child(empty_state("Você ainda não adicionou nenhum amigo."));
+                    content = content.child(self.render_empty_state(
+                        "empty-all",
+                        "Você ainda não adicionou nenhum amigo.",
+                        true,
+                        cx,
+                    ));
                 } else {
                     for (f, u) in all_list {
                         content = content.child(self.render_friend_row(f.id, u, false));
@@ -338,7 +353,12 @@ impl Render for FriendsView {
                     incoming.len()
                 )));
                 if incoming.is_empty() {
-                    content = content.child(empty_state("Nenhum pedido de amizade recebido."));
+                    content = content.child(self.render_empty_state(
+                        "empty-incoming",
+                        "Nenhum pedido de amizade recebido.",
+                        false,
+                        cx,
+                    ));
                 } else {
                     for f in incoming {
                         if let Some(u) = Self::peer_user(&f, &my_id).cloned() {
@@ -356,7 +376,12 @@ impl Render for FriendsView {
                         ))),
                 );
                 if pending.is_empty() {
-                    content = content.child(empty_state("Nenhum pedido pendente enviado."));
+                    content = content.child(self.render_empty_state(
+                        "empty-pending",
+                        "Nenhum pedido pendente enviado.",
+                        false,
+                        cx,
+                    ));
                 } else {
                     for f in pending {
                         if let Some(u) = Self::peer_user(&f, &my_id).cloned() {
@@ -371,7 +396,12 @@ impl Render for FriendsView {
                     blocked.len()
                 )));
                 if blocked.is_empty() {
-                    content = content.child(empty_state("Nenhum usuário bloqueado."));
+                    content = content.child(self.render_empty_state(
+                        "empty-blocked",
+                        "Nenhum usuário bloqueado.",
+                        false,
+                        cx,
+                    ));
                 } else {
                     for u in blocked {
                         content = content.child(self.render_blocked_row(u));
@@ -456,9 +486,11 @@ impl FriendsView {
             status_label(user.status).to_string()
         };
 
+        let bridge_row = self.bridge.clone();
         let bridge_dm = self.bridge.clone();
         let bridge_remove = self.bridge.clone();
         let bridge_profile = self.bridge.clone();
+        let uid_for_row = user.id.clone();
         let uid_for_dm = user.id.clone();
         let fid_for_rm = friendship_id.clone();
         let user_for_profile = user.clone();
@@ -475,28 +507,45 @@ impl FriendsView {
             .items_center()
             .justify_between()
             .gap(px(10.0))
+            .cursor_pointer()
             .hover(|s| s.bg(rgb(BG_HOVER)))
+            .on_click(move |_, _, cx| {
+                let uid = uid_for_row.clone();
+                bridge_row.update(cx, |b, cx| {
+                    b.open_dm_with_user(uid, cx);
+                });
+            })
             .child(
                 div()
-                    .id(SharedString::from(format!("friend-prof-{}", user.id)))
                     .flex_1()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        let u = user_for_profile.clone();
-                        bridge_profile.update(cx, |b, cx| {
-                            b.open_modal(ActiveModal::UserProfile(u), cx);
-                        });
-                    })
-                    .child(avatar_circle(
-                        &name,
-                        user.avatar_url.as_deref(),
-                        36.0,
-                        false,
-                        Some(user.status),
-                    ))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("friend-prof-{}", user.id)))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |ev, _, cx| {
+                                cx.stop_propagation();
+                                let u = user_for_profile.clone();
+                                let pos = ev.position();
+                                bridge_profile.update(cx, |b, cx| {
+                                    b.open_user_profile(
+                                        u,
+                                        Some((f32::from(pos.x), f32::from(pos.y))),
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child(avatar_circle(
+                                &name,
+                                user.avatar_url.as_deref(),
+                                36.0,
+                                false,
+                                Some(user.status),
+                            )),
+                    )
                     .child(
                         div()
                             .flex()
@@ -533,14 +582,16 @@ impl FriendsView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        icon_button(
+                        svg_icon_button(
                             SharedString::from(format!("friend-dm-{}", user.id)),
-                            "💬",
+                            "icons/message-square.svg",
                             false,
                             false,
                         )
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             let uid = uid_for_dm.clone();
                             bridge_dm.update(cx, |b, cx| {
                                 b.open_dm_with_user(uid, cx);
@@ -548,13 +599,14 @@ impl FriendsView {
                         }),
                     )
                     .child(
-                        icon_button(
+                        svg_icon_button(
                             SharedString::from(format!("friend-rm-{friendship_id}")),
-                            "✕",
+                            "icons/trash-2.svg",
                             false,
                             true,
                         )
                         .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
                             let fid = fid_for_rm.clone();
                             bridge_remove.update(cx, |b, cx| {
                                 b.remove_friend(fid, cx);
@@ -579,9 +631,9 @@ impl FriendsView {
         let mut actions = div().flex().items_center().gap(px(6.0));
         if is_incoming {
             actions = actions.child(
-                icon_button(
+                svg_icon_button(
                     SharedString::from(format!("friend-accept-{friendship_id}")),
-                    "✓",
+                    "icons/check.svg",
                     true,
                     false,
                 )
@@ -594,9 +646,9 @@ impl FriendsView {
             );
         }
         actions = actions.child(
-            icon_button(
+            svg_icon_button(
                 SharedString::from(format!("friend-reject-{friendship_id}")),
-                "✕",
+                "icons/x.svg",
                 false,
                 true,
             )
@@ -730,6 +782,61 @@ impl FriendsView {
                     .child("Desbloquear"),
             )
     }
+    fn render_empty_state(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        show_add_btn: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut box_el = div()
+            .py(px(32.0))
+            .px(px(16.0))
+            .rounded(px(8.0))
+            .bg(rgb(BG_DARK))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .child(svg_icon("icons/users.svg", 36.0, rgb(TEXT_MUTED)))
+            .child(
+                div()
+                    .text_color(rgb(TEXT_MUTED))
+                    .text_sm()
+                    .text_center()
+                    .child(text),
+            );
+
+        if show_add_btn {
+            box_el = box_el.child(
+                div()
+                    .id(id)
+                    .mt(px(4.0))
+                    .px(px(14.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(BRAND))
+                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_add_form = true;
+                        window.focus(&this.input_focus);
+                        cx.notify();
+                    }))
+                    .child(svg_icon("icons/user-plus.svg", 14.0, rgb(TEXT_PRIMARY)))
+                    .child("Adicionar Amigo"),
+            );
+        }
+
+        box_el
+    }
 }
 
 fn section_label(text: impl Into<SharedString>) -> Div {
@@ -738,16 +845,4 @@ fn section_label(text: impl Into<SharedString>) -> Div {
         .text_size(px(11.0))
         .font_weight(FontWeight::BOLD)
         .child(text.into())
-}
-
-fn empty_state(text: &'static str) -> Div {
-    div()
-        .py(px(24.0))
-        .px(px(12.0))
-        .rounded(px(8.0))
-        .bg(rgb(BG_DARK))
-        .text_color(rgb(TEXT_MUTED))
-        .text_sm()
-        .text_center()
-        .child(text)
 }

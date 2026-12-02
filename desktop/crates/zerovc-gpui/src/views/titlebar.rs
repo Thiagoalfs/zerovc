@@ -1,14 +1,23 @@
 use gpui::{
-    div, px, rgb, rgba, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    WindowControlArea,
+    div, img, px, rgb, rgba, Context, Entity, FontWeight, InteractiveElement, IntoElement,
+    MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, WindowControlArea,
 };
 
 use crate::bridge::{ActiveView, AppBridge};
 use crate::theme::{
-    pill_badge, BG_DARKEST, BG_HOVER, BORDER_SUBTLE, BRAND, DND_RED, SPEAKING_GREEN,
-    STREAMER_PURPLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    initials_for, pill_badge, resolve_media_url, svg_icon, BG_DARKEST, BG_HOVER, BORDER_SUBTLE,
+    BRAND, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
+
+enum CenterTitle {
+    Guild {
+        initial: String,
+        icon_url: Option<String>,
+        label: String,
+    },
+    Plain(String),
+}
 
 pub struct TitleBar {
     bridge: Entity<AppBridge>,
@@ -21,9 +30,13 @@ impl TitleBar {
         Self { bridge, _sub: sub }
     }
 
-    fn context_subtitle(bridge: &AppBridge) -> Option<String> {
+    fn center_title(bridge: &AppBridge) -> Option<CenterTitle> {
         match &bridge.active_view {
-            ActiveView::Home => bridge.snapshot.current_user.as_ref().map(|_| "Amigos".to_string()),
+            ActiveView::Home => bridge
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|_| CenterTitle::Plain("Amigos".to_string())),
             ActiveView::GuildChannel {
                 guild_id,
                 channel_id,
@@ -34,9 +47,25 @@ impl TitleBar {
                     .iter()
                     .find(|c| &c.id == channel_id)
                     .map(|c| format!("#{}", c.name));
-                Some(match ch_name {
+                let label = match ch_name {
                     Some(ch) => format!("{}  •  {}", guild.name, ch),
                     None => guild.name.clone(),
+                };
+                let icon_url = guild
+                    .icon_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| resolve_media_url(&bridge.base_url, u));
+                let initial = initials_for(&guild.name)
+                    .chars()
+                    .next()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                Some(CenterTitle::Guild {
+                    initial,
+                    icon_url,
+                    label,
                 })
             }
             ActiveView::Dm { room_id } => bridge
@@ -50,76 +79,62 @@ impl TitleBar {
                         .display_name
                         .as_deref()
                         .unwrap_or(&r.recipient.username);
-                    format!("@{name}")
+                    CenterTitle::Plain(format!("@{name}"))
                 }),
             ActiveView::DmGroup { group_id } => bridge
                 .snapshot
                 .dm_groups
                 .iter()
                 .find(|g| &g.id == group_id)
-                .map(|g| g.name.clone().unwrap_or_else(|| "Grupo DM".to_string())),
-            ActiveView::VoiceStage => Some("Palco de Voz".to_string()),
+                .map(|g| CenterTitle::Plain(g.name.clone().unwrap_or_else(|| "Grupo DM".to_string()))),
+            ActiveView::VoiceStage => Some(CenterTitle::Plain("Palco de Voz".to_string())),
         }
     }
 }
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_streamer, update_available, is_updating, update_progress, update_error, subtitle) = {
+        let (update_available, is_updating, update_progress, update_error, center_title) = {
             let b = self.bridge.read(cx);
             (
-                b.is_streamer_mode(),
                 b.update_available.clone(),
                 b.is_updating,
                 b.update_progress,
                 b.update_error.clone(),
-                Self::context_subtitle(b),
+                Self::center_title(b),
             )
         };
         let is_maximized = window.is_maximized();
         let bridge_for_update = self.bridge.clone();
 
-        let mut left = div()
+        let left = div()
             .flex()
             .items_center()
             .gap(px(8.0))
             .pl(px(12.0))
+            .flex_shrink_0()
+            .child(svg_icon("icons/zerovc-logo.svg", 16.0, rgb(BRAND)))
             .child(
                 div()
-                    .w(px(14.0))
-                    .h(px(14.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(BRAND))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_size(px(9.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child("Z"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("ZeroVC"),
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("ZeroVC"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_MUTED))
+                            .text_xs()
+                            .child(format!("(v{})", env!("CARGO_PKG_VERSION"))),
+                    ),
             );
-
-        if let Some(sub) = subtitle {
-            left = left.child(
-                div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_xs()
-                    .child(format!("— {sub}")),
-            );
-        }
 
         let mut right = div().flex().items_center().gap(px(6.0)).h_full();
-
-        if is_streamer {
-            right = right.child(pill_badge("Modo Streamer", STREAMER_PURPLE, TEXT_PRIMARY));
-        }
 
         if let Some(update) = update_available {
             let (label, badge_bg) = if is_updating {
@@ -177,14 +192,12 @@ impl Render for TitleBar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .text_xs()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
                     .on_click(|_, window, _| {
                         window.minimize_window();
                     })
-                    .child("─"),
+                    .child(svg_icon("icons/minus.svg", 14.0, rgb(TEXT_SECONDARY))),
             )
             .child(
                 div()
@@ -195,14 +208,20 @@ impl Render for TitleBar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .text_xs()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
                     .on_click(|_, window, _| {
                         window.zoom_window();
                     })
-                    .child(if is_maximized { "❐" } else { "□" }),
+                    .child(svg_icon(
+                        if is_maximized {
+                            "icons/copy.svg"
+                        } else {
+                            "icons/square.svg"
+                        },
+                        12.0,
+                        rgb(TEXT_SECONDARY),
+                    )),
             )
             .child(
                 div()
@@ -213,17 +232,90 @@ impl Render for TitleBar {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(rgb(TEXT_SECONDARY))
-                    .text_xs()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| s.bg(rgb(DND_RED)))
                     .on_click(|_, window, _| {
                         window.remove_window();
                     })
-                    .child("✕"),
+                    .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_SECONDARY))),
             );
 
-        right = right.child(win_controls);
+        right = right.flex_shrink_0().child(win_controls);
+
+        let mut drag_area = div()
+            .id("titlebar-drag-area")
+            .flex_1()
+            .h_full()
+            .px(px(12.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            });
+
+        match center_title {
+            Some(CenterTitle::Guild {
+                initial,
+                icon_url,
+                label,
+            }) => {
+                let badge = if let Some(url) = icon_url {
+                    div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .flex_shrink_0()
+                        .child(
+                            img(url)
+                                .size_full()
+                                .rounded_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                } else {
+                    div()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(rgba(0x5865f24d))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_size(px(9.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(initial)
+                };
+                drag_area = drag_area.child(badge).child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(label),
+                );
+            }
+            Some(CenterTitle::Plain(label)) => {
+                drag_area = drag_area.child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(TEXT_MUTED))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                );
+            }
+            None => {}
+        }
 
         div()
             .w_full()
@@ -236,16 +328,7 @@ impl Render for TitleBar {
             .items_center()
             .justify_between()
             .child(left)
-            .child(
-                div()
-                    .id("titlebar-drag-area")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    }),
-            )
+            .child(drag_area)
             .child(right)
     }
 }

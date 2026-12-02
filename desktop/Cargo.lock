@@ -9878,6 +9878,7 @@ dependencies = [
 name = "zerovc-gpui"
 version = "2.0.0"
 dependencies = [
+ "chrono",
  "gpui",
  "image",
  "serde_json",

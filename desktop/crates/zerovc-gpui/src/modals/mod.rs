@@ -1,4 +1,7 @@
+pub mod channel_settings;
+pub mod context_menu;
 pub mod dialog;
+pub mod dm_group;
 pub mod recovery_key;
 pub mod screenshare;
 pub mod server_settings;

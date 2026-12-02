@@ -1,17 +1,21 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    div, img, px, rgb, rgba, Context, Div, Entity, FontWeight, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage, Subscription, Task, Window,
+    div, img, linear_color_stop, linear_gradient, px, rgb, rgba, AnyElement, Context, Div, Entity,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
 };
-use zerovc_core::types::{Channel, ChannelType, Guild, User, UserStatus, VoiceSession};
+use zerovc_core::types::{Channel, ChannelType, DMGroup, Guild, Role, User, UserStatus, VoiceSession};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
+use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
 use crate::theme::{
-    avatar_accent, avatar_circle, icon_button, initials_for, pill_badge, resolve_media_url,
-    status_label, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_HOVER, BG_USER_BAR,
-    BORDER_SUBTLE, BRAND, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    avatar_accent, avatar_circle, initials_for, pill_badge, resolve_media_url, status_color,
+    status_label, svg_icon, svg_icon_button, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_HOVER,
+    BORDER_SUBTLE, BRAND, DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 
 // ============================================================================
@@ -32,12 +36,13 @@ impl ServerList {
 
 impl Render for ServerList {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (guilds, active_view, selected_guild_id, base_url) = {
+        let (guilds, active_view, selected_guild_id, read_states, base_url) = {
             let b = self.bridge.read(cx);
             (
                 b.snapshot.guilds.clone(),
                 b.active_view.clone(),
                 b.selected_guild_id.clone(),
+                b.snapshot.read_states.clone(),
                 b.base_url.clone(),
             )
         };
@@ -65,10 +70,12 @@ impl Render for ServerList {
             .overflow_y_scroll()
             .child(render_rail_item(
                 "rail-home-btn",
-                "DM",
+                svg_icon("icons/message-square.svg", 20.0, rgb(TEXT_PRIMARY)).into_any_element(),
                 None,
                 is_home_active,
+                0,
                 if is_home_active { BRAND } else { BG_DARK },
+                None,
                 move |_, _, cx| {
                     bridge_home.update(cx, |b, cx| {
                         b.set_active_view(ActiveView::Home, cx);
@@ -88,6 +95,13 @@ impl Render for ServerList {
             let gid = guild.id.clone();
             let is_active = selected_guild_id.as_deref() == Some(gid.as_str())
                 || matches!(&active_view, ActiveView::GuildChannel { guild_id, .. } if guild_id == &gid);
+            let unread_count: u32 = guild
+                .channels
+                .iter()
+                .filter(|c| c.channel_type != ChannelType::Category)
+                .filter_map(|c| read_states.get(&c.id))
+                .map(|r| r.unread_count)
+                .sum();
             let initials = initials_for(&guild.name);
             let accent = if is_active {
                 BRAND
@@ -102,10 +116,12 @@ impl Render for ServerList {
 
             list = list.child(render_rail_item(
                 SharedString::from(format!("rail-guild-{}", guild.id)),
-                initials,
+                div().child(initials).into_any_element(),
                 resolved_icon.as_deref(),
                 is_active,
+                unread_count,
                 accent,
+                Some((gid.clone(), self.bridge.clone())),
                 move |_, _, cx| {
                     let gid_clone = gid.clone();
                     bridge_click.update(cx, |b, cx| {
@@ -122,17 +138,13 @@ impl Render for ServerList {
                 .h(px(48.0))
                 .rounded_full()
                 .bg(rgb(BG_DARK))
-                .text_color(rgb(SPEAKING_GREEN))
-                .text_xl()
-                .font_weight(FontWeight::BOLD)
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| {
-                    s.bg(rgb(SPEAKING_GREEN))
-                        .text_color(rgb(TEXT_PRIMARY))
+                    s.bg(rgba((SPEAKING_GREEN << 8) | 0x26))
                         .rounded(px(16.0))
                 })
                 .on_click(move |_, _, cx| {
@@ -140,20 +152,22 @@ impl Render for ServerList {
                         b.open_modal(ActiveModal::CreateServer, cx);
                     });
                 })
-                .child("+"),
+                .child(svg_icon("icons/plus.svg", 20.0, rgb(SPEAKING_GREEN))),
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_rail_item(
     id: impl Into<gpui::ElementId>,
-    fallback_label: impl Into<SharedString>,
+    fallback_content: AnyElement,
     icon_url: Option<&str>,
     is_active: bool,
+    unread_count: u32,
     bg_hex: u32,
+    guild_menu: Option<(String, Entity<AppBridge>)>,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Div {
-    let label = fallback_label.into();
     let mut icon_box = div()
         .id(id)
         .w(px(48.0))
@@ -171,7 +185,50 @@ fn render_rail_item(
         .cursor_pointer()
         .hover(|s| s.rounded(px(16.0)).bg(rgb(BRAND)))
         .on_click(on_click)
-        .child(label);
+        .child(fallback_content);
+
+    if let Some((gid, bridge_ctx)) = guild_menu {
+        icon_box = icon_box.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+            cx.stop_propagation();
+            let pos = ev.position;
+            let entries = vec![
+                ContextMenuEntry::Item {
+                    label: "Configurações do Servidor".to_string(),
+                    icon: Some("icons/settings.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::OpenServerSettings(gid.clone()),
+                },
+                ContextMenuEntry::Item {
+                    label: "Convidar Pessoas".to_string(),
+                    icon: Some("icons/user-plus.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::OpenInvite(gid.clone()),
+                },
+                ContextMenuEntry::Item {
+                    label: "Criar Canal".to_string(),
+                    icon: Some("icons/plus.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::OpenCreateChannel(gid.clone()),
+                },
+                ContextMenuEntry::Separator,
+                ContextMenuEntry::Item {
+                    label: "Copiar ID do Servidor".to_string(),
+                    icon: Some("icons/copy.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::CopyText(gid.clone()),
+                },
+                ContextMenuEntry::Item {
+                    label: "Sair do Servidor".to_string(),
+                    icon: Some("icons/external-link.svg"),
+                    destructive: true,
+                    action: ContextMenuAction::LeaveGuild(gid.clone()),
+                },
+            ];
+            bridge_ctx.update(cx, |b, cx| {
+                b.open_context_menu((f32::from(pos.x), f32::from(pos.y)), entries, cx);
+            });
+        });
+    }
 
     if let Some(url) = icon_url.map(str::trim).filter(|u| !u.is_empty()) {
         icon_box = icon_box.child(
@@ -183,6 +240,40 @@ fn render_rail_item(
         );
     }
 
+    let mut avatar_wrap = div()
+        .relative()
+        .w(px(48.0))
+        .h(px(48.0))
+        .child(icon_box);
+
+    if unread_count > 0 && !is_active {
+        let badge_text = if unread_count > 99 {
+            "99+".to_string()
+        } else {
+            unread_count.to_string()
+        };
+        avatar_wrap = avatar_wrap.child(
+            div()
+                .absolute()
+                .bottom(px(-2.0))
+                .right(px(-2.0))
+                .min_w(px(18.0))
+                .h(px(18.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(rgb(DND_RED))
+                .border_2()
+                .border_color(rgb(BG_DARKEST))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(TEXT_PRIMARY))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::BOLD)
+                .child(badge_text),
+        );
+    }
+
     let mut row = div()
         .w_full()
         .relative()
@@ -190,7 +281,7 @@ fn render_rail_item(
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .child(icon_box);
+        .child(avatar_wrap);
 
     if is_active {
         row = row.child(
@@ -198,7 +289,17 @@ fn render_rail_item(
                 .absolute()
                 .left(px(0.0))
                 .w(px(4.0))
-                .h(px(32.0))
+                .h(px(36.0))
+                .rounded_r(px(4.0))
+                .bg(rgb(TEXT_PRIMARY)),
+        );
+    } else if unread_count > 0 {
+        row = row.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .w(px(4.0))
+                .h(px(8.0))
                 .rounded_r(px(4.0))
                 .bg(rgb(TEXT_PRIMARY)),
         );
@@ -213,13 +314,18 @@ fn render_rail_item(
 
 pub struct ChannelList {
     bridge: Entity<AppBridge>,
+    collapsed_categories: HashSet<String>,
     _sub: Subscription,
 }
 
 impl ChannelList {
     pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
         let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
-        Self { bridge, _sub: sub }
+        Self {
+            bridge,
+            collapsed_categories: HashSet::new(),
+            _sub: sub,
+        }
     }
 
     fn channel_voice_sessions(
@@ -267,58 +373,119 @@ impl Render for ChannelList {
         let bridge_create_ch = self.bridge.clone();
         let bridge_settings = self.bridge.clone();
 
-        let header = div()
-            .w_full()
-            .h(px(48.0))
-            .px(px(14.0))
-            .border_b_1()
-            .border_color(rgba(BORDER_SUBTLE))
+        let header_controls = div()
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(2.0))
             .flex_shrink_0()
             .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_sm()
-                    .font_weight(FontWeight::BOLD)
-                    .child(guild.name.clone()),
+                svg_icon_button("ch-invite-btn", "icons/user-plus.svg", false, false).on_click(
+                    move |_, _, cx| {
+                        bridge_invite.update(cx, |b, cx| {
+                            b.open_modal(ActiveModal::Invite, cx);
+                        });
+                    },
+                ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .child(
-                        icon_button("ch-invite-btn", "👤+", false, false).on_click(
-                            move |_, _, cx| {
-                                bridge_invite.update(cx, |b, cx| {
-                                    b.open_modal(ActiveModal::Invite, cx);
-                                });
-                            },
-                        ),
-                    )
-                    .child(
-                        icon_button("ch-add-btn", "+", false, false).on_click(move |_, _, cx| {
-                            bridge_create_ch.update(cx, |b, cx| {
-                                b.open_modal(ActiveModal::CreateChannel, cx);
-                            });
-                        }),
-                    )
-                    .child(
-                        icon_button("ch-srv-settings-btn", "⚙", false, false).on_click(
-                            move |_, _, cx| {
-                                bridge_settings.update(cx, |b, cx| {
-                                    b.open_modal(ActiveModal::ServerSettings, cx);
-                                });
-                            },
-                        ),
-                    ),
+                svg_icon_button("ch-add-btn", "icons/plus.svg", false, false).on_click(
+                    move |_, _, cx| {
+                        bridge_create_ch.update(cx, |b, cx| {
+                            b.open_modal(ActiveModal::CreateChannel, cx);
+                        });
+                    },
+                ),
+            )
+            .child(
+                svg_icon_button("ch-srv-settings-btn", "icons/settings.svg", false, false).on_click(
+                    move |_, _, cx| {
+                        bridge_settings.update(cx, |b, cx| {
+                            b.open_modal(ActiveModal::ServerSettings, cx);
+                        });
+                    },
+                ),
             );
+
+        let banner_url = guild
+            .banner_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(|u| resolve_media_url(&base_url, u));
+
+        let header = if let Some(banner) = banner_url {
+            div()
+                .w_full()
+                .h(px(96.0))
+                .relative()
+                .overflow_hidden()
+                .border_b_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .flex_shrink_0()
+                .child(
+                    img(banner)
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(linear_gradient(
+                            180.0,
+                            linear_color_stop(rgba(0x000000cc), 0.0),
+                            linear_color_stop(rgba(0x00000022), 1.0),
+                        )),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .px(px(14.0))
+                        .pt(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(guild.name.clone()),
+                        )
+                        .child(header_controls),
+                )
+        } else {
+            div()
+                .w_full()
+                .h(px(48.0))
+                .px(px(14.0))
+                .border_b_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .child(guild.name.clone()),
+                )
+                .child(header_controls)
+        };
 
         let mut categories: Vec<&Channel> = guild
             .channels
@@ -360,38 +527,66 @@ impl Render for ChannelList {
         }
 
         for cat in categories {
+            let is_collapsed = self.collapsed_categories.contains(&cat.id);
+            let cat_id = cat.id.clone();
+
             body = body.child(
                 div()
+                    .id(SharedString::from(format!("cat-header-{}", cat.id)))
                     .mt(px(12.0))
                     .mb(px(4.0))
-                    .px(px(8.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
                     .text_color(rgb(TEXT_MUTED))
                     .text_size(px(11.0))
                     .font_weight(FontWeight::BOLD)
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(rgb(TEXT_SECONDARY)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_categories.remove(&cat_id) {
+                            this.collapsed_categories.insert(cat_id.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(svg_icon(
+                        if is_collapsed {
+                            "icons/chevron-right.svg"
+                        } else {
+                            "icons/chevron-down.svg"
+                        },
+                        12.0,
+                        rgb(TEXT_MUTED),
+                    ))
                     .child(cat.name.to_uppercase()),
             );
 
-            let mut children: Vec<&Channel> = guild
-                .channels
-                .iter()
-                .filter(|c| {
-                    c.channel_type != ChannelType::Category
-                        && c.category_id.as_deref() == Some(cat.id.as_str())
-                })
-                .collect();
-            children.sort_by_key(|c| c.position);
+            if !is_collapsed {
+                let mut children: Vec<&Channel> = guild
+                    .channels
+                    .iter()
+                    .filter(|c| {
+                        c.channel_type != ChannelType::Category
+                            && c.category_id.as_deref() == Some(cat.id.as_str())
+                    })
+                    .collect();
+                children.sort_by_key(|c| c.position);
 
-            for ch in children {
-                body = body.child(self.render_channel_block(
-                    &guild,
-                    ch,
-                    active_channel_id,
-                    active_voice_id.as_deref(),
-                    read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
-                    Self::channel_voice_sessions(b_ref, ch),
-                    &speaking_ids,
-                    &base_url,
-                ));
+                for ch in children {
+                    body = body.child(self.render_channel_block(
+                        &guild,
+                        ch,
+                        active_channel_id,
+                        active_voice_id.as_deref(),
+                        read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
+                        Self::channel_voice_sessions(b_ref, ch),
+                        &speaking_ids,
+                        &base_url,
+                    ));
+                }
             }
         }
 
@@ -426,12 +621,20 @@ impl ChannelList {
         } else {
             active_channel_id == Some(channel.id.as_str())
         };
+        let is_private = channel.is_private.unwrap_or(false);
 
         let guild_id = guild.id.clone();
         let channel_id = channel.id.clone();
+        let guild_id_ctx = guild.id.clone();
+        let channel_id_ctx = channel.id.clone();
         let bridge_click = self.bridge.clone();
+        let bridge_ctx = self.bridge.clone();
 
-        let prefix = if is_voice { "🔊" } else { "#" };
+        let prefix_icon = if is_voice {
+            "icons/volume.svg"
+        } else {
+            "icons/hash.svg"
+        };
         let row_bg = if is_selected {
             rgb(BG_ACTIVE)
         } else {
@@ -442,6 +645,41 @@ impl ChannelList {
         } else {
             rgb(TEXT_MUTED)
         };
+
+        let mut name_row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .flex_1()
+            .overflow_hidden()
+            .child(svg_icon(
+                prefix_icon,
+                15.0,
+                if is_selected && is_voice {
+                    rgb(SPEAKING_GREEN)
+                } else {
+                    rgb(TEXT_MUTED)
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(text_col)
+                    .text_sm()
+                    .font_weight(if is_selected || unread_count > 0 {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(channel.name.clone()),
+            );
+
+        if is_private {
+            name_row = name_row.child(svg_icon("icons/lock.svg", 13.0, rgb(TEXT_MUTED)));
+        }
 
         let mut row = div()
             .id(SharedString::from(format!("channel-row-{}", channel.id)))
@@ -473,39 +711,38 @@ impl ChannelList {
                     }
                 });
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .flex_1()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .text_color(if is_selected && is_voice {
-                                rgb(SPEAKING_GREEN)
-                            } else {
-                                rgb(TEXT_MUTED)
-                            })
-                            .text_sm()
-                            .child(prefix),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_color(text_col)
-                            .text_sm()
-                            .font_weight(if is_selected || unread_count > 0 {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(channel.name.clone()),
-                    ),
-            );
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let pos = ev.position;
+                let entries = vec![
+                    ContextMenuEntry::Item {
+                        label: "Configurações do Canal".to_string(),
+                        icon: Some("icons/settings.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::OpenChannelSettings(channel_id_ctx.clone()),
+                    },
+                    ContextMenuEntry::Item {
+                        label: "Copiar ID do Canal".to_string(),
+                        icon: Some("icons/copy.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::CopyText(channel_id_ctx.clone()),
+                    },
+                    ContextMenuEntry::Separator,
+                    ContextMenuEntry::Item {
+                        label: "Excluir Canal".to_string(),
+                        icon: Some("icons/trash-2.svg"),
+                        destructive: true,
+                        action: ContextMenuAction::DeleteChannel {
+                            guild_id: guild_id_ctx.clone(),
+                            channel_id: channel_id_ctx.clone(),
+                        },
+                    },
+                ];
+                bridge_ctx.update(cx, |b, cx| {
+                    b.open_context_menu((f32::from(pos.x), f32::from(pos.y)), entries, cx);
+                });
+            })
+            .child(name_row);
 
         if unread_count > 0 && !is_voice {
             row = row.child(pill_badge(unread_count.to_string(), BRAND, TEXT_PRIMARY));
@@ -529,20 +766,12 @@ impl ChannelList {
                     state_icons = state_icons.child(pill_badge("LIVE", DND_RED, TEXT_PRIMARY));
                 }
                 if vs.is_muted || vs.server_muted.unwrap_or(false) {
-                    state_icons = state_icons.child(
-                        div()
-                            .text_color(rgb(DND_RED))
-                            .text_xs()
-                            .child("🔇"),
-                    );
+                    state_icons =
+                        state_icons.child(svg_icon("icons/mic-off.svg", 12.0, rgb(DND_RED)));
                 }
                 if vs.is_deafened || vs.server_deafened.unwrap_or(false) {
-                    state_icons = state_icons.child(
-                        div()
-                            .text_color(rgb(DND_RED))
-                            .text_xs()
-                            .child("🔕"),
-                    );
+                    state_icons =
+                        state_icons.child(svg_icon("icons/headphone-off.svg", 12.0, rgb(DND_RED)));
                 }
 
                 participants_col = participants_col.child(
@@ -629,6 +858,7 @@ impl Render for DMChannelList {
 
         let is_friends_active = matches!(active_view, ActiveView::Home);
         let bridge_friends = self.bridge.clone();
+        let bridge_create_group = self.bridge.clone();
 
         let header = div()
             .w_full()
@@ -652,9 +882,9 @@ impl Render for DMChannelList {
             .w_full()
             .px(px(10.0))
             .py(px(8.0))
-            .rounded(px(6.0))
+            .rounded(px(8.0))
             .bg(if is_friends_active {
-                rgb(BG_ACTIVE)
+                rgb(BRAND)
             } else {
                 rgba(0x00000000)
             })
@@ -662,7 +892,13 @@ impl Render for DMChannelList {
             .items_center()
             .justify_between()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
+            .hover(move |s| {
+                if is_friends_active {
+                    s.bg(rgb(BRAND))
+                } else {
+                    s.bg(rgb(BG_HOVER))
+                }
+            })
             .on_click(move |_, _, cx| {
                 bridge_friends.update(cx, |b, cx| {
                     b.set_active_view(ActiveView::Home, cx);
@@ -673,7 +909,15 @@ impl Render for DMChannelList {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().text_sm().child("👥"))
+                    .child(svg_icon(
+                        "icons/users.svg",
+                        16.0,
+                        if is_friends_active {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgb(TEXT_SECONDARY)
+                        },
+                    ))
                     .child(
                         div()
                             .text_color(if is_friends_active {
@@ -710,10 +954,34 @@ impl Render for DMChannelList {
                     .mt(px(12.0))
                     .mb(px(4.0))
                     .px(px(8.0))
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child("MENSAGENS DIRETAS"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_MUTED))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("MENSAGENS DIRETAS"),
+                    )
+                    .child(
+                        div()
+                            .id("dm-create-group-btn")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .on_click(move |_, _, cx| {
+                                bridge_create_group.update(cx, |b, cx| {
+                                    b.open_modal(ActiveModal::CreateDMGroup, cx);
+                                });
+                            })
+                            .child(svg_icon("icons/plus.svg", 14.0, rgb(TEXT_MUTED))),
+                    ),
             );
 
         for room in dm_rooms {
@@ -732,6 +1000,8 @@ impl Render for DMChannelList {
                 None
             };
             let bridge_dm = self.bridge.clone();
+            let bridge_ctx = self.bridge.clone();
+            let recipient_for_ctx = room.recipient.clone();
 
             list = list.child(
                 div()
@@ -754,6 +1024,29 @@ impl Render for DMChannelList {
                         let room_id = rid.clone();
                         bridge_dm.update(cx, |b, cx| {
                             b.set_active_view(ActiveView::Dm { room_id }, cx);
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let pos = ev.position;
+                        let entries = vec![
+                            ContextMenuEntry::Item {
+                                label: "Ver Perfil".to_string(),
+                                icon: Some("icons/users.svg"),
+                                destructive: false,
+                                action: ContextMenuAction::OpenUserProfile(
+                                    recipient_for_ctx.clone(),
+                                ),
+                            },
+                            ContextMenuEntry::Item {
+                                label: "Copiar ID".to_string(),
+                                icon: Some("icons/copy.svg"),
+                                destructive: false,
+                                action: ContextMenuAction::CopyText(recipient_for_ctx.id.clone()),
+                            },
+                        ];
+                        bridge_ctx.update(cx, |b, cx| {
+                            b.open_context_menu((f32::from(pos.x), f32::from(pos.y)), entries, cx);
                         });
                     })
                     .child(avatar_circle(
@@ -818,6 +1111,7 @@ impl Render for DMChannelList {
 
             for group in dm_groups {
                 let gid = group.id.clone();
+                let gid_ctx = group.id.clone();
                 let is_active =
                     matches!(&active_view, ActiveView::DmGroup { group_id } if group_id == &gid);
                 let label = group.name.clone().unwrap_or_else(|| {
@@ -835,6 +1129,7 @@ impl Render for DMChannelList {
                 });
                 let member_count = group.members.len();
                 let bridge_grp = self.bridge.clone();
+                let bridge_ctx = self.bridge.clone();
 
                 list = list.child(
                     div()
@@ -857,6 +1152,23 @@ impl Render for DMChannelList {
                             let group_id = gid.clone();
                             bridge_grp.update(cx, |b, cx| {
                                 b.set_active_view(ActiveView::DmGroup { group_id }, cx);
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            let entries = vec![ContextMenuEntry::Item {
+                                label: "Copiar ID do Grupo".to_string(),
+                                icon: Some("icons/copy.svg"),
+                                destructive: false,
+                                action: ContextMenuAction::CopyText(gid_ctx.clone()),
+                            }];
+                            bridge_ctx.update(cx, |b, cx| {
+                                b.open_context_menu(
+                                    (f32::from(pos.x), f32::from(pos.y)),
+                                    entries,
+                                    cx,
+                                );
                             });
                         })
                         .child(avatar_circle(
@@ -914,7 +1226,7 @@ impl Render for DMChannelList {
 }
 
 // ============================================================================
-// MemberList (Online / Offline sections; hides custom_status when offline!)
+// MemberList (Hoisted Roles / Online / Offline; also supports DM Groups)
 // ============================================================================
 
 pub struct MemberList {
@@ -927,34 +1239,69 @@ impl MemberList {
         let sub = cx.observe(&bridge, |_, _, cx| cx.notify());
         Self { bridge, _sub: sub }
     }
-}
 
-impl Render for MemberList {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (guild_opt, speaking_ids, base_url) = {
-            let b = self.bridge.read(cx);
-            (
-                b.active_guild().cloned(),
-                b.speaking_user_ids.clone(),
-                b.base_url.clone(),
-            )
-        };
+    fn parse_hex_color(raw: &str) -> Option<u32> {
+        let hex = raw.trim().trim_start_matches('#');
+        if hex.len() != 6 {
+            return None;
+        }
+        let val = u32::from_str_radix(hex, 16).ok()?;
+        if val == 0 || val == 0x99aab5 {
+            return None;
+        }
+        Some(val)
+    }
 
-        let Some(guild) = guild_opt else {
-            return div()
-                .w_full()
-                .h_full()
-                .bg(rgb(BG_DARKER))
-                .into_any_element();
-        };
+    fn resolve_member_roles(member: &User, role_map: &HashMap<&str, &Role>) -> Vec<Role> {
+        member
+            .roles
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .map(|r| {
+                role_map
+                    .get(r.id.as_str())
+                    .copied()
+                    .cloned()
+                    .unwrap_or_else(|| r.clone())
+            })
+            .filter(|r| r.name != "@everyone")
+            .collect()
+    }
 
+    fn member_role_color(roles: &[Role]) -> Option<u32> {
+        let mut sorted: Vec<&Role> = roles.iter().collect();
+        sorted.sort_by(|a, b| b.position.cmp(&a.position));
+        sorted
+            .into_iter()
+            .find_map(|r| Self::parse_hex_color(&r.color))
+    }
+
+    fn render_section_header(title: String, top_margin: f32) -> Div {
+        div()
+            .mt(px(top_margin))
+            .px(px(8.0))
+            .pb(px(4.0))
+            .text_color(rgb(TEXT_MUTED))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .child(title)
+    }
+
+    fn render_dm_group_members(
+        &self,
+        group: DMGroup,
+        speaking_ids: &[String],
+        base_url: &str,
+        self_user_id: Option<&str>,
+    ) -> AnyElement {
         let mut online: Vec<User> = Vec::new();
         let mut offline: Vec<User> = Vec::new();
-        for member in guild.members {
-            if member.status == UserStatus::Offline {
-                offline.push(member);
+        for m in group.members {
+            if m.status == UserStatus::Offline {
+                offline.push(m);
             } else {
-                online.push(member);
+                online.push(m);
             }
         }
 
@@ -973,34 +1320,211 @@ impl Render for MemberList {
             .gap(px(4.0));
 
         if !online.is_empty() {
-            container = container.child(
-                div()
-                    .px(px(8.0))
-                    .pb(px(4.0))
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("DISPONÍVEL — {}", online.len())),
-            );
+            container = container.child(Self::render_section_header(
+                format!("DISPONÍVEL — {}", online.len()),
+                0.0,
+            ));
             for m in online {
                 let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
-                container = container.child(self.render_member_row(m, is_speaking, false, &base_url));
+                let is_owner = group.owner_id == m.id;
+                container = container.child(self.render_member_row(
+                    m,
+                    None,
+                    self_user_id,
+                    is_owner,
+                    None,
+                    is_speaking,
+                    false,
+                    base_url,
+                ));
             }
         }
 
         if !offline.is_empty() {
-            container = container.child(
-                div()
-                    .mt(px(12.0))
-                    .px(px(8.0))
-                    .pb(px(4.0))
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(format!("OFFLINE — {}", offline.len())),
-            );
+            container = container.child(Self::render_section_header(
+                format!("OFFLINE — {}", offline.len()),
+                12.0,
+            ));
             for m in offline {
-                container = container.child(self.render_member_row(m, false, true, &base_url));
+                let is_owner = group.owner_id == m.id;
+                container = container.child(self.render_member_row(
+                    m,
+                    None,
+                    self_user_id,
+                    is_owner,
+                    None,
+                    false,
+                    true,
+                    base_url,
+                ));
+            }
+        }
+
+        container.into_any_element()
+    }
+}
+
+impl Render for MemberList {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (active_view, guild_opt, dm_groups, speaking_ids, base_url, self_user_id) = {
+            let b = self.bridge.read(cx);
+            (
+                b.active_view.clone(),
+                b.active_guild().cloned(),
+                b.snapshot.dm_groups.clone(),
+                b.speaking_user_ids.clone(),
+                b.base_url.clone(),
+                b.snapshot.current_user.as_ref().map(|u| u.id.clone()),
+            )
+        };
+
+        if let ActiveView::DmGroup { group_id } = active_view {
+            if let Some(group) = dm_groups.into_iter().find(|g| g.id == group_id) {
+                return self.render_dm_group_members(
+                    group,
+                    &speaking_ids,
+                    &base_url,
+                    self_user_id.as_deref(),
+                );
+            }
+            return div()
+                .w_full()
+                .h_full()
+                .bg(rgb(BG_DARKER))
+                .into_any_element();
+        }
+
+        let Some(guild) = guild_opt else {
+            return div()
+                .w_full()
+                .h_full()
+                .bg(rgb(BG_DARKER))
+                .into_any_element();
+        };
+
+        let mut role_map: HashMap<&str, &Role> = HashMap::new();
+        for r in &guild.roles {
+            role_map.entry(r.id.as_str()).or_insert(r);
+        }
+
+        let mut hoisted_roles: Vec<&Role> = role_map
+            .values()
+            .copied()
+            .filter(|r| r.hoist.unwrap_or(false) && r.name != "@everyone")
+            .collect();
+        hoisted_roles.sort_by(|a, b| b.position.cmp(&a.position));
+
+        let mut hoisted_buckets: HashMap<&str, Vec<(User, Option<u32>)>> = HashMap::new();
+        let mut general_online: Vec<(User, Option<u32>)> = Vec::new();
+        let mut offline: Vec<(User, Option<u32>)> = Vec::new();
+
+        for member in &guild.members {
+            let resolved_roles = Self::resolve_member_roles(member, &role_map);
+            let name_color = Self::member_role_color(&resolved_roles);
+            if member.status == UserStatus::Offline {
+                offline.push((member.clone(), name_color));
+                continue;
+            }
+            let top_hoisted = resolved_roles
+                .iter()
+                .filter(|r| r.hoist.unwrap_or(false))
+                .max_by_key(|r| r.position);
+            if let Some(hr) = top_hoisted {
+                if let Some(role_ref) = role_map.get(hr.id.as_str()) {
+                    hoisted_buckets
+                        .entry(role_ref.id.as_str())
+                        .or_default()
+                        .push((member.clone(), name_color));
+                    continue;
+                }
+            }
+            general_online.push((member.clone(), name_color));
+        }
+
+        let mut container = div()
+            .id("member-list-scroll")
+            .w_full()
+            .h_full()
+            .bg(rgb(BG_DARKER))
+            .border_l_1()
+            .border_color(rgba(BORDER_SUBTLE))
+            .px(px(10.0))
+            .py(px(14.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+
+        let mut has_previous_section = false;
+
+        for role in hoisted_roles {
+            let Some(members_in_role) = hoisted_buckets.remove(role.id.as_str()) else {
+                continue;
+            };
+            if members_in_role.is_empty() {
+                continue;
+            }
+            container = container.child(Self::render_section_header(
+                format!("{} — {}", role.name.to_uppercase(), members_in_role.len()),
+                if has_previous_section { 12.0 } else { 0.0 },
+            ));
+            has_previous_section = true;
+
+            for (m, name_color) in members_in_role {
+                let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
+                let is_owner = guild.owner_id == m.id;
+                container = container.child(self.render_member_row(
+                    m,
+                    Some(&guild.id),
+                    self_user_id.as_deref(),
+                    is_owner,
+                    name_color,
+                    is_speaking,
+                    false,
+                    &base_url,
+                ));
+            }
+        }
+
+        if !general_online.is_empty() {
+            container = container.child(Self::render_section_header(
+                format!("DISPONÍVEL — {}", general_online.len()),
+                if has_previous_section { 12.0 } else { 0.0 },
+            ));
+            has_previous_section = true;
+            for (m, name_color) in general_online {
+                let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
+                let is_owner = guild.owner_id == m.id;
+                container = container.child(self.render_member_row(
+                    m,
+                    Some(&guild.id),
+                    self_user_id.as_deref(),
+                    is_owner,
+                    name_color,
+                    is_speaking,
+                    false,
+                    &base_url,
+                ));
+            }
+        }
+
+        if !offline.is_empty() {
+            container = container.child(Self::render_section_header(
+                format!("OFFLINE — {}", offline.len()),
+                if has_previous_section { 12.0 } else { 0.0 },
+            ));
+            for (m, name_color) in offline {
+                let is_owner = guild.owner_id == m.id;
+                container = container.child(self.render_member_row(
+                    m,
+                    Some(&guild.id),
+                    self_user_id.as_deref(),
+                    is_owner,
+                    name_color,
+                    false,
+                    true,
+                    &base_url,
+                ));
             }
         }
 
@@ -1009,9 +1533,14 @@ impl Render for MemberList {
 }
 
 impl MemberList {
+    #[allow(clippy::too_many_arguments)]
     fn render_member_row(
         &self,
         member: User,
+        guild_id: Option<&str>,
+        self_user_id: Option<&str>,
+        is_owner: bool,
+        name_color: Option<u32>,
         is_speaking: bool,
         is_offline: bool,
         base_url: &str,
@@ -1022,6 +1551,12 @@ impl MemberList {
             .filter(|s| !s.is_empty())
             .unwrap_or(&member.username)
             .to_string();
+
+        let is_muted = member
+            .muted_until
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let is_self = self_user_id == Some(member.id.as_str());
 
         // Requirement: hide custom_status (and custom_activity) when offline/invisible!
         let subtitle: Option<String> = if is_offline {
@@ -1038,22 +1573,43 @@ impl MemberList {
         };
 
         let bridge_profile = self.bridge.clone();
+        let bridge_ctx = self.bridge.clone();
         let member_for_click = member.clone();
+        let member_for_ctx = member.clone();
+        let guild_id_owned = guild_id.map(str::to_string);
 
-        let mut text_col = div().flex_1().overflow_hidden().flex().flex_col().child(
-            div()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .text_color(if is_offline {
-                    rgb(TEXT_MUTED)
-                } else {
-                    rgb(TEXT_PRIMARY)
-                })
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child(name.clone()),
-        );
+        let display_color = if is_offline {
+            rgb(TEXT_MUTED)
+        } else if let Some(hex) = name_color {
+            rgb(hex)
+        } else {
+            rgb(TEXT_PRIMARY)
+        };
+
+        let mut name_row = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_color(display_color)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name.clone()),
+            );
+
+        if is_owner {
+            name_row = name_row.child(svg_icon("icons/crown.svg", 12.0, rgb(IDLE_YELLOW)));
+        }
+        if is_muted {
+            name_row = name_row.child(svg_icon("icons/volume-x.svg", 12.0, rgb(DND_RED)));
+        }
+
+        let mut text_col = div().flex_1().overflow_hidden().flex().flex_col().child(name_row);
 
         if let Some(sub) = subtitle {
             text_col = text_col.child(
@@ -1079,10 +1635,75 @@ impl MemberList {
             .gap(px(10.0))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(BG_HOVER)))
-            .on_click(move |_, _, cx| {
+            .on_click(move |ev, _, cx| {
                 let user = member_for_click.clone();
+                let pos = ev.position();
                 bridge_profile.update(cx, |b, cx| {
-                    b.open_modal(ActiveModal::UserProfile(user), cx);
+                    b.open_user_profile(user, Some((f32::from(pos.x), f32::from(pos.y))), cx);
+                });
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let pos = ev.position;
+                let mut entries = vec![
+                    ContextMenuEntry::Item {
+                        label: "Ver Perfil".to_string(),
+                        icon: Some("icons/users.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::OpenUserProfile(member_for_ctx.clone()),
+                    },
+                    ContextMenuEntry::Item {
+                        label: "Enviar Mensagem".to_string(),
+                        icon: Some("icons/message-square.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::OpenDmWithUser(member_for_ctx.id.clone()),
+                    },
+                ];
+
+                if let Some(ref gid) = guild_id_owned {
+                    if !is_self {
+                        entries.push(ContextMenuEntry::Separator);
+                        entries.push(ContextMenuEntry::Item {
+                            label: "Silenciar (5 min)".to_string(),
+                            icon: Some("icons/volume-x.svg"),
+                            destructive: false,
+                            action: ContextMenuAction::MuteMember {
+                                guild_id: gid.clone(),
+                                user_id: member_for_ctx.id.clone(),
+                                duration_secs: 300,
+                            },
+                        });
+                        entries.push(ContextMenuEntry::Item {
+                            label: "Expulsar".to_string(),
+                            icon: Some("icons/x.svg"),
+                            destructive: true,
+                            action: ContextMenuAction::KickMember {
+                                guild_id: gid.clone(),
+                                user_id: member_for_ctx.id.clone(),
+                            },
+                        });
+                        entries.push(ContextMenuEntry::Item {
+                            label: "Banir".to_string(),
+                            icon: Some("icons/trash-2.svg"),
+                            destructive: true,
+                            action: ContextMenuAction::BanMember {
+                                guild_id: gid.clone(),
+                                user_id: member_for_ctx.id.clone(),
+                            },
+                        });
+                    }
+                }
+
+                entries.push(ContextMenuEntry::Separator);
+                entries.push(ContextMenuEntry::Item {
+                    label: "Copiar ID".to_string(),
+                    icon: Some("icons/copy.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::CopyText(member_for_ctx.id.clone()),
+                });
+
+                bridge_ctx.update(cx, |b, cx| {
+                    b.open_context_menu((f32::from(pos.x), f32::from(pos.y)), entries, cx);
                 });
             })
             .child(avatar_circle(
@@ -1106,6 +1727,7 @@ impl MemberList {
 
 pub struct UserBar {
     bridge: Entity<AppBridge>,
+    show_status_menu: bool,
     _sub: Subscription,
     _activity_timer: Option<Task<()>>,
 }
@@ -1118,11 +1740,42 @@ impl UserBar {
         });
         let mut bar = Self {
             bridge,
+            show_status_menu: false,
             _sub: sub,
             _activity_timer: None,
         };
         bar.sync_activity_timer(cx);
         bar
+    }
+
+    fn set_user_status(&mut self, status: UserStatus, cx: &mut Context<Self>) {
+        self.show_status_menu = false;
+        let (core, rt) = self.bridge.update(cx, |b, cx| {
+            if let Some(ref mut user) = b.snapshot.current_user {
+                user.status = status;
+            }
+            cx.notify();
+            (Arc::clone(&b.core), b.rt.clone())
+        });
+
+        let task = rt.spawn(async move {
+            core.update_presence(Some(status), None, None)
+                .await
+                .map_err(|e| e.to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            match task.await {
+                Ok(Ok(_)) => {
+                    let _ = this.update(cx, |bar, cx| {
+                        bar.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    });
+                }
+                Ok(Err(err)) => tracing::warn!("set_user_status failed: {err}"),
+                Err(err) => tracing::warn!("set_user_status join failed: {err}"),
+            }
+        })
+        .detach();
     }
 
     fn has_active_activity(bridge: &AppBridge) -> bool {
@@ -1253,18 +1906,20 @@ impl Render for UserBar {
             )
         };
 
-        let mut wrapper = div()
-            .w_full()
-            .bg(rgb(BG_USER_BAR))
-            .border_t_1()
-            .border_color(rgba(BORDER_SUBTLE))
+        let mut card = div()
+            .mx(px(6.0))
+            .mb(px(6.0))
+            .rounded(px(12.0))
+            .bg(rgb(BG_DARKEST))
+            .border_1()
+            .border_color(rgba(0xffffff0f))
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            .flex_shrink_0();
+            .flex_col();
 
         if let Some(err) = voice_error {
             let bridge_clear = self.bridge.clone();
-            wrapper = wrapper.child(
+            card = card.child(
                 div()
                     .w_full()
                     .px(px(10.0))
@@ -1287,18 +1942,17 @@ impl Render for UserBar {
                     .child(
                         div()
                             .id("userbar-voice-err-dismiss")
-                            .px(px(4.0))
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .text_xs()
+                            .p(px(2.0))
+                            .rounded(px(4.0))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
                             .on_click(move |_, _, cx| {
                                 bridge_clear.update(cx, |b, cx| {
                                     b.voice_error = None;
                                     cx.notify();
                                 });
                             })
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 12.0, rgb(TEXT_SECONDARY))),
                     ),
             );
         }
@@ -1310,13 +1964,13 @@ impl Render for UserBar {
             let bridge_disc = self.bridge.clone();
             let next_cam = !cam_on;
 
-            wrapper = wrapper.child(
+            card = card.child(
                 div()
                     .w_full()
                     .px(px(10.0))
                     .py(px(8.0))
                     .border_b_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(rgba(0xffffff0f))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1350,30 +2004,47 @@ impl Render for UserBar {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                icon_button("voice-cam-btn", "📷", cam_on, false).on_click(
-                                    move |_, _, cx| {
-                                        bridge_cam.update(cx, |b, cx| {
-                                            b.toggle_camera(next_cam, cx);
-                                        });
+                                svg_icon_button(
+                                    "voice-cam-btn",
+                                    if cam_on {
+                                        "icons/video.svg"
+                                    } else {
+                                        "icons/video-off.svg"
                                     },
-                                ),
+                                    cam_on,
+                                    false,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_cam.update(cx, |b, cx| {
+                                        b.toggle_camera(next_cam, cx);
+                                    });
+                                }),
                             )
                             .child(
-                                icon_button("voice-screen-btn", "🖥", screenshare_on, false)
-                                    .on_click(move |_, _, cx| {
-                                        bridge_screen.update(cx, |b, cx| {
-                                            b.open_modal(ActiveModal::ScreenShare, cx);
-                                        });
-                                    }),
+                                svg_icon_button(
+                                    "voice-screen-btn",
+                                    "icons/monitor.svg",
+                                    screenshare_on,
+                                    false,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_screen.update(cx, |b, cx| {
+                                        b.open_modal(ActiveModal::ScreenShare, cx);
+                                    });
+                                }),
                             )
                             .child(
-                                icon_button("voice-disc-btn", "📞", false, true).on_click(
-                                    move |_, _, cx| {
-                                        bridge_disc.update(cx, |b, cx| {
-                                            b.leave_voice(cx);
-                                        });
-                                    },
-                                ),
+                                svg_icon_button(
+                                    "voice-disc-btn",
+                                    "icons/phone-off.svg",
+                                    false,
+                                    true,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_disc.update(cx, |b, cx| {
+                                        b.leave_voice(cx);
+                                    });
+                                }),
                             ),
                     ),
             );
@@ -1385,9 +2056,8 @@ impl Render for UserBar {
                 .w_full()
                 .px(px(10.0))
                 .py(px(6.0))
-                .bg(rgb(BG_DARKEST))
                 .border_b_1()
-                .border_color(rgba(BORDER_SUBTLE))
+                .border_color(rgba(0xffffff0f))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -1399,7 +2069,7 @@ impl Render for UserBar {
                         .gap(px(6.0))
                         .flex_1()
                         .overflow_hidden()
-                        .child(div().text_xs().child("🎮"))
+                        .child(svg_icon("icons/gamepad-2.svg", 13.0, rgb(TEXT_SECONDARY)))
                         .child(
                             div()
                                 .flex_1()
@@ -1423,11 +2093,134 @@ impl Render for UserBar {
                 );
             }
 
-            wrapper = wrapper.child(act_row);
+            card = card.child(act_row);
         }
 
-        // 3. Local user avatar (with green speaking ring when speaking) + mic/deafen/settings
+        // 3. Quick status popover menu + local user row
         if let Some(user) = user_opt {
+            if self.show_status_menu {
+                let mut status_menu = div()
+                    .w_full()
+                    .p(px(6.0))
+                    .border_b_1()
+                    .border_color(rgba(0xffffff0f))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .text_color(rgb(TEXT_MUTED))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("DEFINIR STATUS"),
+                    );
+
+                let status_options = [
+                    (UserStatus::Online, "Disponível", "status-opt-online"),
+                    (UserStatus::Idle, "Ausente", "status-opt-idle"),
+                    (UserStatus::Dnd, "Não Perturbe", "status-opt-dnd"),
+                    (UserStatus::Offline, "Invisível", "status-opt-offline"),
+                ];
+
+                for (st, label, btn_id) in status_options {
+                    let is_current = user.status == st;
+                    let mut row = div()
+                        .id(btn_id)
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(if is_current {
+                            rgb(BG_ACTIVE)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_user_status(st, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(status_color(st)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(label),
+                                ),
+                        );
+
+                    if is_current {
+                        row = row.child(svg_icon("icons/check.svg", 13.0, rgb(BRAND)));
+                    }
+
+                    status_menu = status_menu.child(row);
+                }
+
+                let bridge_profile = self.bridge.clone();
+                let user_for_profile = user.clone();
+                status_menu = status_menu
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .my(px(2.0))
+                            .bg(rgba(0xffffff0f)),
+                    )
+                    .child(
+                        div()
+                            .id("userbar-view-profile-btn")
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                this.show_status_menu = false;
+                                let u = user_for_profile.clone();
+                                let pos = ev.position();
+                                bridge_profile.update(cx, |b, cx| {
+                                    b.open_user_profile(
+                                        u,
+                                        Some((f32::from(pos.x), f32::from(pos.y))),
+                                        cx,
+                                    );
+                                });
+                                cx.notify();
+                            }))
+                            .child(svg_icon("icons/users.svg", 13.0, rgb(TEXT_SECONDARY)))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Ver Perfil"),
+                            ),
+                    );
+
+                card = card.child(status_menu);
+            }
+
             let display = user
                 .display_name
                 .as_deref()
@@ -1446,10 +2239,8 @@ impl Render for UserBar {
             let bridge_mute = self.bridge.clone();
             let bridge_deaf = self.bridge.clone();
             let bridge_settings = self.bridge.clone();
-            let bridge_profile = self.bridge.clone();
-            let user_for_profile = user.clone();
 
-            wrapper = wrapper.child(
+            card = card.child(
                 div()
                     .w_full()
                     .h(px(54.0))
@@ -1464,19 +2255,17 @@ impl Render for UserBar {
                             .flex_1()
                             .px(px(4.0))
                             .py(px(4.0))
-                            .rounded(px(6.0))
+                            .rounded(px(8.0))
                             .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)))
-                            .on_click(move |_, _, cx| {
-                                let u = user_for_profile.clone();
-                                bridge_profile.update(cx, |b, cx| {
-                                    b.open_modal(ActiveModal::UserProfile(u), cx);
-                                });
-                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_status_menu = !this.show_status_menu;
+                                cx.notify();
+                            }))
                             .child(avatar_circle(
                                 &display,
                                 user.avatar_url
@@ -1520,9 +2309,13 @@ impl Render for UserBar {
                             .items_center()
                             .gap(px(2.0))
                             .child(
-                                icon_button(
+                                svg_icon_button(
                                     "userbar-mute-btn",
-                                    if muted { "🔇" } else { "🎤" },
+                                    if muted {
+                                        "icons/mic-off.svg"
+                                    } else {
+                                        "icons/mic.svg"
+                                    },
                                     false,
                                     muted,
                                 )
@@ -1531,9 +2324,13 @@ impl Render for UserBar {
                                 }),
                             )
                             .child(
-                                icon_button(
+                                svg_icon_button(
                                     "userbar-deaf-btn",
-                                    if deafened { "🔕" } else { "🎧" },
+                                    if deafened {
+                                        "icons/headphone-off.svg"
+                                    } else {
+                                        "icons/headphones.svg"
+                                    },
                                     false,
                                     deafened,
                                 )
@@ -1542,18 +2339,22 @@ impl Render for UserBar {
                                 }),
                             )
                             .child(
-                                icon_button("userbar-settings-btn", "⚙", false, false).on_click(
-                                    move |_, _, cx| {
-                                        bridge_settings.update(cx, |b, cx| {
-                                            b.open_modal(ActiveModal::Settings, cx);
-                                        });
-                                    },
-                                ),
+                                svg_icon_button(
+                                    "userbar-settings-btn",
+                                    "icons/settings.svg",
+                                    false,
+                                    false,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_settings.update(cx, |b, cx| {
+                                        b.open_modal(ActiveModal::Settings, cx);
+                                    });
+                                }),
                             ),
                     ),
             );
         }
 
-        wrapper
+        div().w_full().flex_shrink_0().child(card)
     }
 }

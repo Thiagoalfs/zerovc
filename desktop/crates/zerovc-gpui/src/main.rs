@@ -1,5 +1,6 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
+mod assets;
 mod bridge;
 mod modals;
 mod theme;
@@ -134,6 +135,7 @@ fn main() {
     let http_client = Arc::new(CoreHttpClient::new(Arc::clone(&core), rt_handle.clone()));
 
     Application::new()
+        .with_assets(assets::EmbeddedAssets)
         .with_http_client(http_client)
         .run(move |cx: &mut App| {
         let bridge = cx.new(|cx| {

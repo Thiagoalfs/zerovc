@@ -1,17 +1,18 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, rgb, rgba, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, PathPromptOptions,
+    Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
 };
 use zerovc_core::types::{Message, User};
 
 use crate::bridge::{ActiveView, AppBridge};
 use crate::theme::{
-    handle_text_input_key, BG_ACTIVE, BG_DARK, BG_DARKER, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE,
-    BRAND, BRAND_HOVER, DND_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    handle_text_input_key_with_clipboard, svg_icon, BG_ACTIVE, BG_DARKER, BG_HOVER,
+    BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 use super::emoji_gif_picker::PickerTab;
@@ -40,6 +41,11 @@ pub enum ComposerEvent {
         duration_ms: u64,
         reply_to_id: Option<String>,
     },
+    SendAttachment {
+        path: PathBuf,
+        reply_to_id: Option<String>,
+    },
+    EditLastMessage,
     Typing,
 }
 
@@ -346,6 +352,27 @@ impl MessageInputView {
         cx.notify();
     }
 
+    fn pick_and_send_attachment(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Selecionar anexo".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |view, cx| {
+                        let reply_to_id = view.replying_to.take().map(|m| m.id);
+                        cx.emit(ComposerEvent::SendAttachment { path, reply_to_id });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         let is_guild = matches!(
@@ -371,14 +398,20 @@ impl MessageInputView {
             return;
         }
 
-        if key == "up" && (!slash_items.is_empty() || !mention_items.is_empty()) {
-            let total = slash_items.len().max(mention_items.len());
-            if total > 0 {
-                self.selected_suggestion_idx =
-                    (self.selected_suggestion_idx + total - 1) % total;
-                cx.notify();
+        if key == "up" {
+            if !slash_items.is_empty() || !mention_items.is_empty() {
+                let total = slash_items.len().max(mention_items.len());
+                if total > 0 {
+                    self.selected_suggestion_idx =
+                        (self.selected_suggestion_idx + total - 1) % total;
+                    cx.notify();
+                }
+                return;
             }
-            return;
+            if self.content.is_empty() && self.editing_message.is_none() {
+                cx.emit(ComposerEvent::EditLastMessage);
+                return;
+            }
         }
 
         if key == "down" && (!slash_items.is_empty() || !mention_items.is_empty()) {
@@ -427,16 +460,19 @@ impl MessageInputView {
         }
 
         let prev_len = self.content.len();
-        let _ = handle_text_input_key(&mut self.content, ev);
-        if self.content.chars().count() > MAX_MESSAGE_CHARS {
-            self.content = self.content.chars().take(MAX_MESSAGE_CHARS).collect();
-        }
+        let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
+        let _ = handle_text_input_key_with_clipboard(
+            &mut self.content,
+            ev,
+            MAX_MESSAGE_CHARS,
+            clipboard_text.as_deref(),
+        );
         self.selected_suggestion_idx = 0;
 
         if self.content.len() > prev_len && !self.content.trim_start().starts_with('/') {
             let should_emit = self
                 .last_typing_sent
-                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
             if should_emit {
                 self.last_typing_sent = Some(Instant::now());
                 cx.emit(ComposerEvent::Typing);
@@ -596,101 +632,6 @@ impl Render for MessageInputView {
                         })),
                 )
             })
-            // Reply or Edit context banner
-            .when_some(self.replying_to.clone(), |el, reply| {
-                let author = reply
-                    .author
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&reply.author.username)
-                    .to_string();
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(BG_DARKER))
-                        .border_1()
-                        .border_color(rgba(BORDER_SUBTLE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child("↩ Respondendo a")
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(format!("@{author}")),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(TEXT_MUTED))
-                                        .truncate()
-                                        .child(reply.content.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("cancel-reply-btn")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_xs()
-                                .text_color(rgb(TEXT_MUTED))
-                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_replying_to(None, Some(window), cx);
-                                }))
-                                .child("✕"),
-                        ),
-                )
-            })
-            .when_some(self.editing_message.clone(), |el, _| {
-                el.child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(8.0))
-                        .bg(rgba(0x5865f224))
-                        .border_1()
-                        .border_color(rgb(BRAND))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_xs()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .child("✎ Editando mensagem  •  Enter para salvar, Esc para cancelar"),
-                        )
-                        .child(
-                            div()
-                                .id("cancel-edit-btn")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_editing(None, Some(window), cx);
-                                }))
-                                .child("Cancelar"),
-                        ),
-                )
-            })
             .when_some(rec_error, |el, err| {
                 el.child(
                     div()
@@ -703,26 +644,175 @@ impl Render for MessageInputView {
                         .child(format!("Microfone: {err}")),
                 )
             })
-            // Either active voice recorder bar OR text composer bar
+            // Either active voice recorder bar OR reply/edit banner flush onto pill input
             .when(is_recording, |el| el.child(self.recorder.clone()))
             .when(!is_recording, |el| {
+                let has_text = !self.content.trim().is_empty() || self.editing_message.is_some();
+                let has_banner = self.replying_to.is_some() || self.editing_message.is_some();
                 el.child(
                     div()
                         .w_full()
-                        .min_h(px(44.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(10.0))
-                        .bg(rgb(BG_ELEVATED))
-                        .border_1()
-                        .border_color(if is_focused {
-                            rgb(BRAND)
-                        } else {
-                            rgba(BORDER_SUBTLE)
-                        })
                         .flex()
-                        .items_center()
-                        .gap(px(8.0))
+                        .flex_col()
+                        .when_some(self.replying_to.clone(), |col, reply| {
+                            let author = reply
+                                .author
+                                .display_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&reply.author.username)
+                                .to_string();
+                            col.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded_t(px(12.0))
+                                    .rounded_b(px(0.0))
+                                    .bg(rgb(BG_DARKER))
+                                    .border_1()
+                                    .border_b_0()
+                                    .border_color(rgba(BORDER_SUBTLE))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .child(svg_icon(
+                                                "icons/reply.svg",
+                                                13.0,
+                                                rgb(TEXT_SECONDARY),
+                                            ))
+                                            .child("Respondendo a")
+                                            .child(
+                                                div()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_PRIMARY))
+                                                    .child(format!("@{author}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(TEXT_MUTED))
+                                                    .truncate()
+                                                    .child(reply.content.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cancel-reply-btn")
+                                            .w(px(22.0))
+                                            .h(px(22.0))
+                                            .rounded(px(4.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_replying_to(None, Some(window), cx);
+                                            }))
+                                            .child(svg_icon(
+                                                "icons/x.svg",
+                                                13.0,
+                                                rgb(TEXT_MUTED),
+                                            )),
+                                    ),
+                            )
+                        })
+                        .when_some(self.editing_message.clone(), |col, _| {
+                            col.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded_t(px(12.0))
+                                    .rounded_b(px(0.0))
+                                    .bg(rgba(0x5865f224))
+                                    .border_1()
+                                    .border_b_0()
+                                    .border_color(rgb(BRAND))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .child(svg_icon(
+                                                "icons/pencil.svg",
+                                                13.0,
+                                                rgb(TEXT_PRIMARY),
+                                            ))
+                                            .child(
+                                                "Editando mensagem  •  Enter para salvar, Esc para cancelar",
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("cancel-edit-btn")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .text_color(rgb(TEXT_SECONDARY))
+                                            .hover(|s| {
+                                                s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY))
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_editing(None, Some(window), cx);
+                                            }))
+                                            .child("Cancelar"),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .min_h(px(46.0))
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .when(has_banner, |d| d.rounded_t(px(0.0)).rounded_b(px(14.0)))
+                                .when(!has_banner, |d| d.rounded(px(14.0)))
+                                .bg(rgb(BG_DARKER))
+                                .border_1()
+                                .border_color(if is_focused {
+                                    rgba(0x5865f280)
+                                } else {
+                                    rgba(0xffffff12)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                // Left attach icon (opens OS file picker)
+                                .child(
+                                    div()
+                                        .id("composer-attach-btn")
+                                        .w(px(30.0))
+                                        .h(px(30.0))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_and_send_attachment(cx);
+                                        }))
+                                        .child(svg_icon(
+                                            "icons/plus-circle.svg",
+                                            19.0,
+                                            rgb(TEXT_MUTED),
+                                        )),
+                                )
                         // Text input area
                         .child(
                             div()
@@ -730,7 +820,7 @@ impl Render for MessageInputView {
                                 .track_focus(&self.focus_handle)
                                 .flex_1()
                                 .min_h(px(28.0))
-                                .px(px(6.0))
+                                .px(px(4.0))
                                 .py(px(4.0))
                                 .flex()
                                 .items_center()
@@ -766,32 +856,7 @@ impl Render for MessageInputView {
                                     .child(format!("{char_count}/{MAX_MESSAGE_CHARS}")),
                             )
                         })
-                        // GIF Picker Toggle
-                        .child(
-                            div()
-                                .id("composer-gif-btn")
-                                .px(px(7.0))
-                                .h(px(30.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(if self.picker_open {
-                                    BG_ACTIVE
-                                } else {
-                                    BG_DARK
-                                }))
-                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|_, _, _, cx| {
-                                    cx.emit(ComposerEvent::TogglePicker(PickerTab::Gifs));
-                                }))
-                                .child("GIF"),
-                        )
-                        // Emoji Picker Toggle
+                        // Emoji Picker Toggle (Lucide Smile)
                         .child(
                             div()
                                 .id("composer-emoji-btn")
@@ -802,63 +867,74 @@ impl Render for MessageInputView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_base()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(ComposerEvent::TogglePicker(PickerTab::Emojis));
                                 }))
-                                .child("😀"),
+                                .child(svg_icon("icons/smile.svg", 19.0, rgb(TEXT_MUTED))),
                         )
-                        // Voice Note Recorder Toggle
+                        // GIF Picker Toggle (clean borderless label)
                         .child(
                             div()
-                                .id("composer-voice-btn")
-                                .w(px(30.0))
+                                .id("composer-gif-btn")
+                                .px(px(6.0))
                                 .h(px(30.0))
                                 .rounded(px(6.0))
-                                .hover(|s| s.bg(rgb(BG_HOVER)))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_sm()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.recorder.update(cx, |rec, cx| {
-                                        rec.start(cx);
-                                    });
-                                }))
-                                .child("🎤"),
-                        )
-                        // Send button
-                        .child(
-                            div()
-                                .id("composer-send-btn")
-                                .px(px(12.0))
-                                .h(px(30.0))
-                                .rounded(px(6.0))
-                                .bg(rgb(if self.content.trim().is_empty() {
-                                    BG_ACTIVE
-                                } else {
-                                    BRAND
-                                }))
-                                .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                .when(self.picker_open, |d| d.bg(rgb(BG_ACTIVE)))
+                                .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_PRIMARY))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(TEXT_MUTED))
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.submit(cx);
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    cx.emit(ComposerEvent::TogglePicker(PickerTab::Gifs));
                                 }))
-                                .child(if self.editing_message.is_some() {
-                                    "Salvar"
-                                } else {
-                                    "Enviar"
-                                }),
-                        ),
+                                .child("GIF"),
+                        )
+                        // Voice Note Recorder when empty, Send button when typing/editing
+                        .when(!has_text, |row| {
+                            row.child(
+                                div()
+                                    .id("composer-voice-btn")
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.recorder.update(cx, |rec, cx| {
+                                            rec.start(cx);
+                                        });
+                                    }))
+                                    .child(svg_icon("icons/mic.svg", 19.0, rgb(TEXT_MUTED))),
+                            )
+                        })
+                        .when(has_text, |row| {
+                            row.child(
+                                div()
+                                    .id("composer-send-btn")
+                                    .w(px(30.0))
+                                    .h(px(30.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(BRAND))
+                                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit(cx);
+                                    }))
+                                    .child(svg_icon("icons/send.svg", 16.0, rgb(TEXT_PRIMARY))),
+                            )
+                        }),
+                    ),
                 )
             })
     }

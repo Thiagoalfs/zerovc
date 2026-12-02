@@ -1,8 +1,8 @@
 use crate::storage::TokenVault;
 use crate::types::{
     Channel, ChannelReadState, ChannelType, CustomActivity, DMGroup, DMRoom, FavoriteGif,
-    Friendship, GameIconResult, GameSearchResult, GifItem, Guild, Invite, Message, Role,
-    ServerEmoji, ServerFolder, User, UserStatus, VoiceJoinResponse, VoiceSession,
+    Friendship, GameIconResult, GameSearchResult, GifItem, Guild, Invite, LinkPreview, Message,
+    Role, ServerEmoji, ServerFolder, User, UserStatus, VoiceJoinResponse, VoiceSession,
 };
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{multipart, Method, StatusCode};
@@ -1552,6 +1552,12 @@ impl ApiClient {
         let p = page.to_string();
         let qs = encode_query(&[("q", query), ("per_page", pp.as_str()), ("page", p.as_str())]);
         self.request(Method::GET, &format!("/gifs/search?{qs}"))
+            .await
+    }
+
+    pub async fn get_link_preview(&self, target_url: &str) -> Result<LinkPreview, ApiError> {
+        let qs = encode_query(&[("url", target_url)]);
+        self.request(Method::GET, &format!("/link-preview?{qs}"))
             .await
     }
 

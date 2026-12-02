@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, AppContext, Context, Div, Entity, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, px, rgb, rgba, AnyElement, AppContext, ClickEvent, Context, Div, Entity, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window,
 };
 use zerovc_core::events::CoreEvent;
 use zerovc_core::types::{User, VoiceJoinResponse};
@@ -12,9 +14,9 @@ use zerovc_media::{AudioInputConfig, BridgeParticipant, MediaEvent};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::theme::{
-    avatar_circle, icon_button, pill_badge, resolve_media_url, BG_ACTIVE, BG_DARK, BG_DARKER,
-    BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED,
-    SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    avatar_circle, icon_circle_button, pill_badge, resolve_media_url, svg_icon, svg_icon_button,
+    BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND,
+    BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::video::VideoSurfaceView;
 
@@ -300,19 +302,10 @@ impl ParticipantVolumePopover {
                             .child(format!("Áudio: {target_name}")),
                     )
                     .child(
-                        div()
-                            .id("vol-popover-close")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .text_color(rgb(TEXT_MUTED))
-                            .text_xs()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                        svg_icon_button("vol-popover-close", "icons/x.svg", false, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_close(this, cx);
-                            }))
-                            .child("✕"),
+                            })),
                     ),
             )
             .child(
@@ -550,26 +543,133 @@ impl ParticipantVolumePopover {
 pub struct VoiceControlBar;
 
 impl VoiceControlBar {
+    #[allow(clippy::too_many_arguments)]
     pub fn render<V: 'static>(
         bridge: Entity<AppBridge>,
         muted: bool,
         deafened: bool,
         camera_on: bool,
         screensharing: bool,
+        show_screenshare_menu: bool,
         has_spotlight: bool,
         is_fullscreen: bool,
         cx: &mut Context<V>,
+        on_set_screenshare_menu: impl Fn(&mut V, bool, &mut Context<V>) + Clone + 'static,
         on_toggle_fullscreen: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> Div {
         let bridge_mute = bridge.clone();
         let bridge_deaf = bridge.clone();
         let bridge_cam = bridge.clone();
-        let bridge_screen = bridge.clone();
+        let bridge_screen_open = bridge.clone();
+        let bridge_ss_switch = bridge.clone();
+        let bridge_ss_stop = bridge.clone();
         let bridge_disc = bridge.clone();
+
+        let on_ss_btn = on_set_screenshare_menu.clone();
+        let on_ss_switch = on_set_screenshare_menu.clone();
+        let on_ss_stop = on_set_screenshare_menu;
+
+        let mut screenshare_wrap = div()
+            .relative()
+            .flex()
+            .items_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                icon_circle_button("voicebar-screenshare", "icons/monitor.svg", screensharing, false)
+                    .when(screensharing, |d| {
+                        d.bg(rgb(SPEAKING_GREEN)).hover(|s| s.opacity(0.9))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if screensharing {
+                            on_ss_btn(this, !show_screenshare_menu, cx);
+                        } else {
+                            on_ss_btn(this, false, cx);
+                            bridge_screen_open.update(cx, |b, cx| {
+                                b.open_modal(ActiveModal::ScreenShare, cx);
+                            });
+                        }
+                    })),
+            );
+
+        if screensharing && show_screenshare_menu {
+            screenshare_wrap = screenshare_wrap.child(
+                div()
+                    .id("voicebar-screenshare-menu")
+                    .absolute()
+                    .bottom(px(48.0))
+                    .left(px(-78.0))
+                    .w(px(196.0))
+                    .p(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(BG_DARKER))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .id("voicebar-ss-switch")
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(BG_HOVER)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                on_ss_switch(this, false, cx);
+                                bridge_ss_switch.update(cx, |b, cx| {
+                                    b.open_modal(ActiveModal::ScreenShare, cx);
+                                });
+                            }))
+                            .child(svg_icon("icons/monitor.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child("Trocar tela"),
+                    )
+                    .child(
+                        div()
+                            .id("voicebar-ss-stop")
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_color(rgb(DND_RED))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba((DND_RED << 8) | 0x22)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                on_ss_stop(this, false, cx);
+                                let (media, rt) = {
+                                    let b = bridge_ss_stop.read(cx);
+                                    (Arc::clone(&b.media), b.rt.clone())
+                                };
+                                let b_refresh = bridge_ss_stop.clone();
+                                let task = rt.spawn(async move {
+                                    media.stop_screen_share(true).await;
+                                });
+                                cx.spawn(async move |_, cx| {
+                                    let _ = task.await;
+                                    let _ = b_refresh.update(cx, |b, cx| b.refresh_snapshot(cx));
+                                })
+                                .detach();
+                            }))
+                            .child(svg_icon("icons/x.svg", 14.0, rgb(DND_RED)))
+                            .child("Parar compartilhamento"),
+                    ),
+            );
+        }
 
         let mut bar = div()
             .px(px(14.0))
-            .py(px(10.0))
+            .py(px(8.0))
             .rounded(px(999.0))
             .bg(rgb(BG_DARK))
             .border_1()
@@ -577,164 +677,86 @@ impl VoiceControlBar {
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(Self::control_pill(
-                "voicebar-mute",
-                if muted { "🔇" } else { "🎤" },
-                if muted { "Ativar Mic" } else { "Silenciar" },
-                !muted,
-                muted,
-                move |_, _, cx| {
-                    bridge_mute.update(cx, |b, cx| b.toggle_mute(cx));
-                },
-            ))
-            .child(Self::control_pill(
-                "voicebar-deaf",
-                if deafened { "🔕" } else { "🎧" },
-                if deafened { "Ouvir" } else { "Ensurdecer" },
-                !deafened,
-                deafened,
-                move |_, _, cx| {
-                    bridge_deaf.update(cx, |b, cx| b.toggle_deafen(cx));
-                },
-            ))
-            .child(Self::control_pill(
-                "voicebar-camera",
-                "📷",
-                if camera_on { "Parar Câmera" } else { "Câmera" },
-                camera_on,
-                false,
-                move |_, _, cx| {
-                    bridge_cam.update(cx, |b, cx| b.toggle_camera(!camera_on, cx));
-                },
-            ))
-            .child(Self::control_pill(
-                "voicebar-screenshare",
-                "🖥",
-                if screensharing {
-                    "Parar Tela"
-                } else {
-                    "Compartilhar Tela"
-                },
-                screensharing,
-                false,
-                move |_, _, cx| {
-                    if screensharing {
-                        let (media, rt) = {
-                            let b = bridge_screen.read(cx);
-                            (Arc::clone(&b.media), b.rt.clone())
-                        };
-                        let b_refresh = bridge_screen.clone();
-                        let task = rt.spawn(async move {
-                            media.stop_screen_share(true).await;
-                        });
-                        cx.spawn(async move |cx| {
-                            let _ = task.await;
-                            let _ = b_refresh.update(cx, |b, cx| b.refresh_snapshot(cx));
-                        })
-                        .detach();
+            .child(
+                icon_circle_button(
+                    "voicebar-mute",
+                    if muted {
+                        "icons/mic-off.svg"
                     } else {
-                        bridge_screen.update(cx, |b, cx| {
-                            b.open_modal(ActiveModal::ScreenShare, cx);
-                        });
-                    }
-                },
-            ));
+                        "icons/mic.svg"
+                    },
+                    !muted,
+                    muted,
+                )
+                .on_click(move |_, _, cx| {
+                    bridge_mute.update(cx, |b, cx| b.toggle_mute(cx));
+                }),
+            )
+            .child(
+                icon_circle_button(
+                    "voicebar-deaf",
+                    if deafened {
+                        "icons/headphone-off.svg"
+                    } else {
+                        "icons/headphones.svg"
+                    },
+                    !deafened,
+                    deafened,
+                )
+                .on_click(move |_, _, cx| {
+                    bridge_deaf.update(cx, |b, cx| b.toggle_deafen(cx));
+                }),
+            )
+            .child(
+                icon_circle_button(
+                    "voicebar-camera",
+                    if camera_on {
+                        "icons/video.svg"
+                    } else {
+                        "icons/video-off.svg"
+                    },
+                    camera_on,
+                    false,
+                )
+                .when(camera_on, |d| {
+                    d.bg(rgb(BRAND)).hover(|s| s.bg(rgb(BRAND_HOVER)))
+                })
+                .on_click(move |_, _, cx| {
+                    bridge_cam.update(cx, |b, cx| b.toggle_camera(!camera_on, cx));
+                }),
+            )
+            .child(screenshare_wrap);
 
         if has_spotlight {
             bar = bar.child(
-                div()
-                    .id("voicebar-fullscreen")
-                    .h(px(38.0))
-                    .px(px(14.0))
-                    .rounded_full()
-                    .bg(if is_fullscreen {
-                        rgb(BRAND)
+                icon_circle_button(
+                    "voicebar-fullscreen",
+                    if is_fullscreen {
+                        "icons/minimize-2.svg"
                     } else {
-                        rgb(BG_ACTIVE)
-                    })
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_toggle_fullscreen(this, window, cx);
-                    }))
-                    .child(if is_fullscreen { "🗗" } else { "⛶" })
-                    .child(if is_fullscreen {
-                        "Sair Tela Cheia"
-                    } else {
-                        "Tela Cheia"
-                    }),
+                        "icons/maximize-2.svg"
+                    },
+                    is_fullscreen,
+                    false,
+                )
+                .when(is_fullscreen, |d| {
+                    d.bg(rgb(BRAND)).hover(|s| s.bg(rgb(BRAND_HOVER)))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    on_toggle_fullscreen(this, window, cx);
+                })),
             );
         }
 
         bar.child(
-            div()
-                .id("voicebar-disconnect")
-                .h(px(38.0))
-                .px(px(16.0))
-                .rounded_full()
-                .bg(rgb(DND_RED))
-                .text_color(rgb(TEXT_PRIMARY))
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.9))
-                .on_click(move |_, _, cx| {
+            icon_circle_button("voicebar-disconnect", "icons/phone-off.svg", false, true).on_click(
+                move |_, _, cx| {
                     bridge_disc.update(cx, |b, cx| {
                         b.leave_voice(cx);
                     });
-                })
-                .child("📞")
-                .child("Desconectar"),
+                },
+            ),
         )
-    }
-
-    fn control_pill(
-        id: &'static str,
-        icon: &'static str,
-        label: &'static str,
-        active: bool,
-        danger: bool,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    ) -> impl IntoElement {
-        let bg = if danger {
-            rgba(0xda373c33)
-        } else if active {
-            rgb(BG_ACTIVE)
-        } else {
-            rgb(BG_ELEVATED)
-        };
-        let fg = if danger {
-            rgb(DND_RED)
-        } else {
-            rgb(TEXT_PRIMARY)
-        };
-
-        div()
-            .id(id)
-            .h(px(38.0))
-            .px(px(14.0))
-            .rounded_full()
-            .bg(bg)
-            .text_color(fg)
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(BG_HOVER)))
-            .on_click(on_click)
-            .child(icon)
-            .child(label)
     }
 }
 
@@ -750,12 +772,16 @@ impl FullscreenVideoOverlay {
         surface: Entity<VideoSurfaceView>,
         control_bar: Div,
         cx: &mut Context<V>,
-        on_exit_fullscreen: impl Fn(&mut V, &mut Context<V>) + 'static,
+        on_exit_fullscreen: impl Fn(&mut V, &mut Context<V>) + Clone + 'static,
     ) -> Stateful<Div> {
+        let on_exit_btn = on_exit_fullscreen.clone();
+        let on_exit_dbl = on_exit_fullscreen;
+
         div()
             .id("voice-fullscreen-overlay")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgb(BG_DARKEST))
             .flex()
             .flex_col()
@@ -794,12 +820,16 @@ impl FullscreenVideoOverlay {
                             .text_color(rgb(TEXT_PRIMARY))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                on_exit_fullscreen(this, cx);
+                                on_exit_btn(this, cx);
                             }))
-                            .child("🗗 Sair da Tela Cheia (Esc)"),
+                            .child(svg_icon("icons/minimize-2.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child("Sair da Tela Cheia (Esc)"),
                     ),
             )
             .child(
@@ -808,7 +838,17 @@ impl FullscreenVideoOverlay {
                     .w_full()
                     .overflow_hidden()
                     .relative()
-                    .child(surface)
+                    .child(
+                        div()
+                            .id("fullscreen-video-surface")
+                            .size_full()
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() >= 2 {
+                                    on_exit_dbl(this, cx);
+                                }
+                            }))
+                            .child(surface),
+                    )
                     .child(
                         div()
                             .absolute()
@@ -834,6 +874,7 @@ pub struct VoiceStageView {
     video_surfaces: HashMap<String, Entity<VideoSurfaceView>>,
     spotlight_stream_key: Option<String>,
     is_fullscreen: bool,
+    show_screenshare_menu: bool,
     volume_popover_user_id: Option<String>,
     user_volumes: HashMap<String, f32>,
     stream_volumes: HashMap<String, f32>,
@@ -907,6 +948,7 @@ impl VoiceStageView {
             video_surfaces: HashMap::new(),
             spotlight_stream_key: None,
             is_fullscreen: false,
+            show_screenshare_menu: false,
             volume_popover_user_id: None,
             user_volumes: HashMap::new(),
             stream_volumes: HashMap::new(),
@@ -931,6 +973,7 @@ impl VoiceStageView {
                 self.deafened_identities.clear();
                 self.spotlight_stream_key = None;
                 self.is_fullscreen = false;
+                self.show_screenshare_menu = false;
                 self.volume_popover_user_id = None;
             }
             MediaEvent::TrackUpdated | MediaEvent::NativeScreenShareEvent { .. } => {}
@@ -1067,9 +1110,18 @@ impl VoiceStageView {
             .justify_center();
 
         if let Some(target_key) = spotlight_target {
-            card = card.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                this.spotlight_stream(target_key.clone(), cx);
-            }));
+            card = card.cursor_pointer().on_click(cx.listener(
+                move |this, ev: &ClickEvent, window, cx| {
+                    this.spotlight_stream(target_key.clone(), cx);
+                    if ev.click_count() >= 2 {
+                        this.is_fullscreen = !this.is_fullscreen;
+                        if this.is_fullscreen {
+                            window.focus(&this.focus_handle);
+                        }
+                        cx.notify();
+                    }
+                },
+            ));
         }
 
         if let Some(surface) = cam_surface {
@@ -1133,10 +1185,11 @@ impl VoiceStageView {
         // Bottom info + status badges + per-participant volume trigger
         let mut status_badges = div().flex().items_center().gap(px(4.0));
         if p.is_muted {
-            status_badges = status_badges.child(div().text_color(rgb(DND_RED)).text_xs().child("🔇"));
+            status_badges = status_badges.child(svg_icon("icons/mic-off.svg", 13.0, rgb(DND_RED)));
         }
         if p.is_deafened {
-            status_badges = status_badges.child(div().text_color(rgb(DND_RED)).text_xs().child("🔕"));
+            status_badges =
+                status_badges.child(svg_icon("icons/headphone-off.svg", 13.0, rgb(DND_RED)));
         }
         if !p.is_local {
             let uid_vol = p.user_id.clone();
@@ -1153,7 +1206,6 @@ impl VoiceStageView {
                         rgba(0x111214aa)
                     })
                     .text_color(rgb(TEXT_PRIMARY))
-                    .text_xs()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1169,7 +1221,7 @@ impl VoiceStageView {
                         }
                         cx.notify();
                     }))
-                    .child("🔊"),
+                    .child(svg_icon("icons/volume.svg", 13.0, rgb(TEXT_PRIMARY))),
             );
         }
 
@@ -1243,6 +1295,10 @@ impl Render for VoiceStageView {
 
         let participants = self.current_participants(cx);
         let has_spotlight = self.spotlight_stream_key.is_some();
+        if !screensharing {
+            self.show_screenshare_menu = false;
+        }
+        let show_screenshare_menu = self.show_screenshare_menu;
 
         let control_bar = VoiceControlBar::render(
             self.bridge.clone(),
@@ -1250,9 +1306,14 @@ impl Render for VoiceStageView {
             deafened,
             camera_on,
             screensharing,
+            show_screenshare_menu,
             has_spotlight,
             self.is_fullscreen,
             cx,
+            |this, open, cx| {
+                this.show_screenshare_menu = open;
+                cx.notify();
+            },
             |this, window, cx| {
                 this.is_fullscreen = !this.is_fullscreen;
                 if this.is_fullscreen {
@@ -1275,7 +1336,17 @@ impl Render for VoiceStageView {
                         .bg(rgb(BG_DARKEST))
                         .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                             if ev.keystroke.key == "escape" {
-                                this.is_fullscreen = false;
+                                if this.show_screenshare_menu {
+                                    this.show_screenshare_menu = false;
+                                } else {
+                                    this.is_fullscreen = false;
+                                }
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            if this.show_screenshare_menu {
+                                this.show_screenshare_menu = false;
                                 cx.notify();
                             }
                         }))
@@ -1324,6 +1395,9 @@ impl Render for VoiceStageView {
                         .text_color(rgb(TEXT_PRIMARY))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(rgb(BRAND_HOVER)))
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1331,7 +1405,8 @@ impl Render for VoiceStageView {
                             window.focus(&this.focus_handle);
                             cx.notify();
                         }))
-                        .child("⛶ Tela Cheia"),
+                        .child(svg_icon("icons/maximize-2.svg", 13.0, rgb(TEXT_PRIMARY)))
+                        .child("Tela Cheia"),
                 );
         }
 
@@ -1351,7 +1426,7 @@ impl Render for VoiceStageView {
                     .flex()
                     .items_center()
                     .gap(px(10.0))
-                    .child(div().text_sm().child("🔊"))
+                    .child(svg_icon("icons/volume.svg", 16.0, rgb(TEXT_SECONDARY)))
                     .child(
                         div()
                             .text_color(rgb(TEXT_PRIMARY))
@@ -1412,6 +1487,7 @@ impl Render for VoiceStageView {
             }
 
             let spotlight_box = div()
+                .id("stage-spotlight-video")
                 .flex_1()
                 .w_full()
                 .min_h(px(220.0))
@@ -1421,6 +1497,15 @@ impl Render for VoiceStageView {
                 .border_color(rgba(BORDER_SUBTLE))
                 .overflow_hidden()
                 .relative()
+                .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                    if ev.click_count() >= 2 {
+                        this.is_fullscreen = !this.is_fullscreen;
+                        if this.is_fullscreen {
+                            window.focus(&this.focus_handle);
+                        }
+                        cx.notify();
+                    }
+                }))
                 .child(if let Some(surface) = surface_opt {
                     div().size_full().child(surface)
                 } else {
@@ -1497,7 +1582,10 @@ impl Render for VoiceStageView {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    if this.is_fullscreen {
+                    if this.show_screenshare_menu {
+                        this.show_screenshare_menu = false;
+                        cx.notify();
+                    } else if this.is_fullscreen {
                         this.is_fullscreen = false;
                         cx.notify();
                     } else if this.volume_popover_user_id.is_some() {
@@ -1507,8 +1595,16 @@ impl Render for VoiceStageView {
                 }
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                let mut changed = false;
                 if this.volume_popover_user_id.is_some() {
                     this.volume_popover_user_id = None;
+                    changed = true;
+                }
+                if this.show_screenshare_menu {
+                    this.show_screenshare_menu = false;
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -1593,6 +1689,7 @@ pub struct VoiceFloatingPiP {
     live_participants: Vec<BridgeParticipant>,
     active_preview_key: Option<String>,
     preview_surface: Option<Entity<VideoSurfaceView>>,
+    is_minimized: bool,
     _sub: Subscription,
     _media_task: Task<()>,
 }
@@ -1640,6 +1737,7 @@ impl VoiceFloatingPiP {
                             }
                             MediaEvent::Disconnected { .. } => {
                                 pip.live_participants.clear();
+                                pip.is_minimized = false;
                             }
                             _ => {}
                         }
@@ -1663,6 +1761,7 @@ impl VoiceFloatingPiP {
             live_participants: Vec::new(),
             active_preview_key: None,
             preview_surface: None,
+            is_minimized: false,
             _sub: sub,
             _media_task: media_task,
         };
@@ -1741,23 +1840,28 @@ impl Render for VoiceFloatingPiP {
             .flex()
             .flex_col();
 
-        if let Some(ref surface) = self.preview_surface {
-            let b_click = self.bridge.clone();
-            card = card.child(
-                div()
-                    .id("pip-video-preview")
-                    .w_full()
-                    .h(px(142.0))
-                    .bg(rgb(BG_DARKEST))
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        b_click.update(cx, |b, cx| {
-                            b.set_active_view(ActiveView::VoiceStage, cx);
-                        });
-                    })
-                    .child(surface.clone()),
-            );
+        if !self.is_minimized {
+            if let Some(ref surface) = self.preview_surface {
+                let b_click = self.bridge.clone();
+                card = card.child(
+                    div()
+                        .id("pip-video-preview")
+                        .w_full()
+                        .h(px(142.0))
+                        .bg(rgb(BG_DARKEST))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            b_click.update(cx, |b, cx| {
+                                b.set_active_view(ActiveView::VoiceStage, cx);
+                            });
+                        })
+                        .child(surface.clone()),
+                );
+            }
         }
+
+        let has_preview = self.preview_surface.is_some();
+        let is_minimized = self.is_minimized;
 
         card = card.child(
             div()
@@ -1815,10 +1919,32 @@ impl Render for VoiceFloatingPiP {
                         .flex()
                         .items_center()
                         .gap(px(2.0))
+                        .when(has_preview, |d| {
+                            d.child(
+                                svg_icon_button(
+                                    "pip-minimize-btn",
+                                    if is_minimized {
+                                        "icons/chevron-up.svg"
+                                    } else {
+                                        "icons/chevron-down.svg"
+                                    },
+                                    false,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.is_minimized = !this.is_minimized;
+                                    cx.notify();
+                                })),
+                            )
+                        })
                         .child(
-                            icon_button(
+                            svg_icon_button(
                                 "pip-mute-btn",
-                                if muted { "🔇" } else { "🎤" },
+                                if muted {
+                                    "icons/mic-off.svg"
+                                } else {
+                                    "icons/mic.svg"
+                                },
                                 false,
                                 muted,
                             )
@@ -1827,9 +1953,13 @@ impl Render for VoiceFloatingPiP {
                             }),
                         )
                         .child(
-                            icon_button(
+                            svg_icon_button(
                                 "pip-deaf-btn",
-                                if deafened { "🔕" } else { "🎧" },
+                                if deafened {
+                                    "icons/headphone-off.svg"
+                                } else {
+                                    "icons/headphones.svg"
+                                },
                                 false,
                                 deafened,
                             )
@@ -1838,11 +1968,10 @@ impl Render for VoiceFloatingPiP {
                             }),
                         )
                         .child(
-                            icon_button("pip-disc-btn", "📞", false, true).on_click(
-                                move |_, _, cx| {
+                            svg_icon_button("pip-disc-btn", "icons/phone-off.svg", false, true)
+                                .on_click(move |_, _, cx| {
                                     bridge_disc.update(cx, |b, cx| b.leave_voice(cx));
-                                },
-                            ),
+                                }),
                         ),
                 ),
         );
@@ -1865,8 +1994,16 @@ pub struct IncomingCallOverlay {
     bridge: Entity<AppBridge>,
     incoming: Option<IncomingCallState>,
     is_responding: bool,
+    needs_focus: bool,
+    focus_handle: FocusHandle,
     _sub: Subscription,
     _core_task: Task<()>,
+}
+
+impl Focusable for IncomingCallOverlay {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl IncomingCallOverlay {
@@ -1916,6 +2053,7 @@ impl IncomingCallOverlay {
             if b.read(cx).snapshot.active_voice_channel_id.is_some() && this.incoming.is_some() {
                 this.incoming = None;
                 this.is_responding = false;
+                this.needs_focus = false;
                 cx.notify();
             }
         });
@@ -1924,6 +2062,8 @@ impl IncomingCallOverlay {
             bridge,
             incoming: None,
             is_responding: false,
+            needs_focus: false,
+            focus_handle: cx.focus_handle(),
             _sub: sub,
             _core_task: core_task,
         }
@@ -1944,6 +2084,7 @@ impl IncomingCallOverlay {
                     if let Some(caller) = caller {
                         self.incoming = Some(IncomingCallState { room_id, caller });
                         self.is_responding = false;
+                        self.needs_focus = true;
                         cx.notify();
                     }
                 }
@@ -1957,6 +2098,7 @@ impl IncomingCallOverlay {
                     if ended_room.is_empty() || ended_room == cur.room_id {
                         self.incoming = None;
                         self.is_responding = false;
+                        self.needs_focus = false;
                         cx.notify();
                     }
                 }
@@ -2065,6 +2207,7 @@ impl IncomingCallOverlay {
             return;
         };
         self.is_responding = false;
+        self.needs_focus = false;
         cx.notify();
 
         let (core, rt) = {
@@ -2078,10 +2221,15 @@ impl IncomingCallOverlay {
 }
 
 impl Render for IncomingCallOverlay {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(ref call) = self.incoming else {
             return div().into_any_element();
         };
+
+        if self.needs_focus {
+            self.needs_focus = false;
+            window.focus(&self.focus_handle);
+        }
 
         let base_url = self.bridge.read(cx).base_url.clone();
         let caller_name = call
@@ -2101,6 +2249,7 @@ impl Render for IncomingCallOverlay {
 
         div()
             .id("incoming-call-overlay")
+            .track_focus(&self.focus_handle)
             .w(px(320.0))
             .p(px(16.0))
             .rounded(px(12.0))
@@ -2110,6 +2259,11 @@ impl Render for IncomingCallOverlay {
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.reject_call(cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -2144,7 +2298,11 @@ impl Render for IncomingCallOverlay {
                                     .text_color(rgb(SPEAKING_GREEN))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Chamada de voz recebida..."),
+                                    .child(if disabled {
+                                        "Conectando..."
+                                    } else {
+                                        "Chamada de voz recebida..."
+                                    }),
                             ),
                     ),
             )
@@ -2152,51 +2310,22 @@ impl Render for IncomingCallOverlay {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .justify_center()
+                    .gap(px(16.0))
                     .child(
-                        div()
-                            .id("incoming-call-accept")
-                            .flex_1()
-                            .h(px(36.0))
-                            .rounded(px(8.0))
+                        icon_circle_button("incoming-call-reject", "icons/phone-off.svg", false, true)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reject_call(cx);
+                            })),
+                    )
+                    .child(
+                        icon_circle_button("incoming-call-accept", "icons/phone.svg", true, false)
                             .bg(rgb(SPEAKING_GREEN))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
                             .opacity(if disabled { 0.6 } else { 1.0 })
                             .hover(|s| s.opacity(0.9))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.accept_call(cx);
-                            }))
-                            .child(if disabled {
-                                "Conectando..."
-                            } else {
-                                "📞 Aceitar"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("incoming-call-reject")
-                            .flex_1()
-                            .h(px(36.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(DND_RED))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reject_call(cx);
-                            }))
-                            .child("✕ Recusar"),
+                            })),
                     ),
             )
             .into_any_element()

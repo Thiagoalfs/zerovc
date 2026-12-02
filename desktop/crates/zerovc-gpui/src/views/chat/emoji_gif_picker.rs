@@ -1,19 +1,20 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     div, img, px, rgb, rgba, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Task, Window,
 };
-use zerovc_core::types::{FavoriteGif, GifItem};
+use zerovc_core::types::{FavoriteGif, GifItem, ServerEmoji};
 
 use crate::bridge::AppBridge;
 use crate::theme::{
-    handle_text_input_key, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER,
-    BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    emoji_font_family, handle_text_input_key_with_clipboard, resolve_media_url, svg_icon,
+    BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND,
+    BRAND_HOVER, DND_RED, IDLE_YELLOW, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,96 +49,269 @@ struct EmojiGroup {
 
 const EMOJI_GROUPS: &[EmojiGroup] = &[
     EmojiGroup {
-        title: "Frequentes",
-        items: &[
-            EmojiEntry { glyph: "😀", keywords: "feliz sorriso grin happy" },
-            EmojiEntry { glyph: "😂", keywords: "risada chorando rir lol" },
-            EmojiEntry { glyph: "🤣", keywords: "rofl gargalhada rindo" },
-            EmojiEntry { glyph: "😍", keywords: "amor apaixonado coracao heart" },
-            EmojiEntry { glyph: "🔥", keywords: "fogo fire lit top" },
-            EmojiEntry { glyph: "👍", keywords: "joinha curtir ok like thumbs" },
-            EmojiEntry { glyph: "❤️", keywords: "coracao amor heart red" },
-            EmojiEntry { glyph: "🎉", keywords: "festa comemoracao party" },
-            EmojiEntry { glyph: "😎", keywords: "oculos legal cool" },
-            EmojiEntry { glyph: "🚀", keywords: "foguete rocket lancar" },
-            EmojiEntry { glyph: "👀", keywords: "olhos olhando eyes" },
-            EmojiEntry { glyph: "✨", keywords: "brilho estrelas sparkles" },
-            EmojiEntry { glyph: "💀", keywords: "caveira skull morreu" },
-            EmojiEntry { glyph: "💯", keywords: "cem 100 perfeito" },
-            EmojiEntry { glyph: "🤔", keywords: "pensando duvida thinking" },
-            EmojiEntry { glyph: "😭", keywords: "chorando triste cry" },
-        ],
-    },
-    EmojiGroup {
         title: "Rostos & Emoções",
         items: &[
-            EmojiEntry { glyph: "😊", keywords: "sorriso timido smile" },
-            EmojiEntry { glyph: "🥳", keywords: "festa aniversario party" },
-            EmojiEntry { glyph: "🥺", keywords: "pidindo fofo puppy" },
-            EmojiEntry { glyph: "🤯", keywords: "mente explodindo mindblown" },
-            EmojiEntry { glyph: "😴", keywords: "sono dormindo sleep" },
-            EmojiEntry { glyph: "😤", keywords: "bravo raiva hmph" },
-            EmojiEntry { glyph: "😡", keywords: "raiva bravo angry" },
-            EmojiEntry { glyph: "🥶", keywords: "frio gelado cold" },
-            EmojiEntry { glyph: "🥵", keywords: "calor quente hot" },
-            EmojiEntry { glyph: "🤡", keywords: "palhaco clown" },
-            EmojiEntry { glyph: "👻", keywords: "fantasma ghost" },
-            EmojiEntry { glyph: "😈", keywords: "diabo travesso devil" },
-            EmojiEntry { glyph: "🤓", keywords: "nerd oculos geek" },
-            EmojiEntry { glyph: "🫠", keywords: "derretendo melting" },
-            EmojiEntry { glyph: "🫡", keywords: "continencia salute" },
-            EmojiEntry { glyph: "🤫", keywords: "silencio shh" },
+            EmojiEntry { glyph: "😀", keywords: "grinning sorriso feliz happy" },
+            EmojiEntry { glyph: "😃", keywords: "smiley sorridente" },
+            EmojiEntry { glyph: "😄", keywords: "smile feliz" },
+            EmojiEntry { glyph: "😁", keywords: "grin" },
+            EmojiEntry { glyph: "😆", keywords: "laughing gargalhada" },
+            EmojiEntry { glyph: "😅", keywords: "sweat_smile" },
+            EmojiEntry { glyph: "🤣", keywords: "rofl rolando_de_rir gargalhada" },
+            EmojiEntry { glyph: "😂", keywords: "joy chorando_de_rir risada lol" },
+            EmojiEntry { glyph: "🙂", keywords: "slightly_smiling_face smile_soft" },
+            EmojiEntry { glyph: "🙃", keywords: "upside_down_face" },
+            EmojiEntry { glyph: "😉", keywords: "wink piscadela" },
+            EmojiEntry { glyph: "😊", keywords: "blush envergonhado sorriso" },
+            EmojiEntry { glyph: "😇", keywords: "innocent angel anjo" },
+            EmojiEntry { glyph: "😍", keywords: "heart_eyes apaixonado amor" },
+            EmojiEntry { glyph: "🤩", keywords: "star_struck estrelas" },
+            EmojiEntry { glyph: "😘", keywords: "kissing_heart beijo kiss" },
+            EmojiEntry { glyph: "😗", keywords: "kissing" },
+            EmojiEntry { glyph: "😋", keywords: "yum delicia gostoso" },
+            EmojiEntry { glyph: "😛", keywords: "stuck_out_tongue lingua" },
+            EmojiEntry { glyph: "😜", keywords: "stuck_out_tongue_winking_eye" },
+            EmojiEntry { glyph: "🤪", keywords: "zany_face doido" },
+            EmojiEntry { glyph: "😝", keywords: "stuck_out_tongue_closed_eyes" },
+            EmojiEntry { glyph: "🤑", keywords: "money_mouth_face dinheiro rico" },
+            EmojiEntry { glyph: "🤗", keywords: "hugging_face abraco hug" },
+            EmojiEntry { glyph: "🤭", keywords: "hand_over_mouth eita ops" },
+            EmojiEntry { glyph: "🤫", keywords: "shushing_face silencio shh" },
+            EmojiEntry { glyph: "🤔", keywords: "thinking pensando pensativo duvida" },
+            EmojiEntry { glyph: "🤐", keywords: "zipper_mouth_face bico_calado" },
+            EmojiEntry { glyph: "🤨", keywords: "raised_eyebrow desconfiado" },
+            EmojiEntry { glyph: "😐", keywords: "neutral_face neutro" },
+            EmojiEntry { glyph: "😑", keywords: "expressionless" },
+            EmojiEntry { glyph: "😶", keywords: "no_mouth" },
+            EmojiEntry { glyph: "😏", keywords: "smirk safado" },
+            EmojiEntry { glyph: "😒", keywords: "unamused chateado" },
+            EmojiEntry { glyph: "🙄", keywords: "roll_eyes revirando_olhos" },
+            EmojiEntry { glyph: "😬", keywords: "grimacing careta" },
+            EmojiEntry { glyph: "🤥", keywords: "lying_face mentiroso" },
+            EmojiEntry { glyph: "😌", keywords: "relieved aliviado" },
+            EmojiEntry { glyph: "😔", keywords: "pensive triste" },
+            EmojiEntry { glyph: "😪", keywords: "sleepy sono" },
+            EmojiEntry { glyph: "🤤", keywords: "drooling_face babando" },
+            EmojiEntry { glyph: "😴", keywords: "sleeping dormindo zzz sono" },
+            EmojiEntry { glyph: "😷", keywords: "mask mascara" },
+            EmojiEntry { glyph: "🤒", keywords: "face_with_thermometer febre doente" },
+            EmojiEntry { glyph: "🤕", keywords: "face_with_head_bandage machucado" },
+            EmojiEntry { glyph: "🤢", keywords: "nauseated_face enjoado" },
+            EmojiEntry { glyph: "🤮", keywords: "vomiting_face vomito" },
+            EmojiEntry { glyph: "🤧", keywords: "sneezing_face espirro" },
+            EmojiEntry { glyph: "🥵", keywords: "hot_face calor quente" },
+            EmojiEntry { glyph: "🥶", keywords: "cold_face frio gelado" },
+            EmojiEntry { glyph: "🥴", keywords: "woozy_face bebado tonto" },
+            EmojiEntry { glyph: "😵", keywords: "dizzy_face" },
+            EmojiEntry { glyph: "🤯", keywords: "exploding_head mente_explodida mindblown" },
+            EmojiEntry { glyph: "🤠", keywords: "cowboy" },
+            EmojiEntry { glyph: "🥳", keywords: "partying_face festa comemorando" },
+            EmojiEntry { glyph: "😎", keywords: "sunglasses oculos estilo cool" },
+            EmojiEntry { glyph: "🤓", keywords: "nerd geek oculos" },
+            EmojiEntry { glyph: "🧐", keywords: "monocle" },
+            EmojiEntry { glyph: "😕", keywords: "confused confuso" },
+            EmojiEntry { glyph: "😟", keywords: "worried preocupado" },
+            EmojiEntry { glyph: "🙁", keywords: "slight_frown" },
+            EmojiEntry { glyph: "😮", keywords: "open_mouth boca_aberta" },
+            EmojiEntry { glyph: "😯", keywords: "hushed" },
+            EmojiEntry { glyph: "😲", keywords: "astonished chocado" },
+            EmojiEntry { glyph: "😳", keywords: "flushed corado" },
+            EmojiEntry { glyph: "🥺", keywords: "pleading_face por_favor fofo" },
+            EmojiEntry { glyph: "😦", keywords: "frowning" },
+            EmojiEntry { glyph: "😧", keywords: "anguished" },
+            EmojiEntry { glyph: "😨", keywords: "fearful medo" },
+            EmojiEntry { glyph: "😰", keywords: "cold_sweat suor_frio" },
+            EmojiEntry { glyph: "😥", keywords: "disappointed_relieved" },
+            EmojiEntry { glyph: "😢", keywords: "cry chorando choro" },
+            EmojiEntry { glyph: "😭", keywords: "sob pranto chorando" },
+            EmojiEntry { glyph: "😱", keywords: "scream grito panico" },
+            EmojiEntry { glyph: "😖", keywords: "confounded" },
+            EmojiEntry { glyph: "😣", keywords: "persevere" },
+            EmojiEntry { glyph: "😞", keywords: "disappointed decepcionado" },
+            EmojiEntry { glyph: "😓", keywords: "sweat" },
+            EmojiEntry { glyph: "😩", keywords: "weary" },
+            EmojiEntry { glyph: "😫", keywords: "tired_face cansado" },
+            EmojiEntry { glyph: "🥱", keywords: "yawn bocejo" },
+            EmojiEntry { glyph: "😤", keywords: "triumph bravo" },
+            EmojiEntry { glyph: "😡", keywords: "rage raiva bravo" },
+            EmojiEntry { glyph: "😠", keywords: "angry raiva furioso" },
+            EmojiEntry { glyph: "🤬", keywords: "cursing_face xingamento" },
+            EmojiEntry { glyph: "💀", keywords: "skull caveira morto" },
+            EmojiEntry { glyph: "☠️", keywords: "skull_crossbones" },
+            EmojiEntry { glyph: "💩", keywords: "poop coco" },
+            EmojiEntry { glyph: "🤡", keywords: "clown palhaco" },
+            EmojiEntry { glyph: "👻", keywords: "ghost fantasma" },
+            EmojiEntry { glyph: "👽", keywords: "alien et" },
+            EmojiEntry { glyph: "🤖", keywords: "robot robo" },
+            EmojiEntry { glyph: "🫠", keywords: "melting derretendo" },
+            EmojiEntry { glyph: "✨", keywords: "sparkles brilho estrelas" },
+            EmojiEntry { glyph: "🔥", keywords: "fire fogo chama lit" },
+            EmojiEntry { glyph: "💯", keywords: "100 cem perfeito" },
+            EmojiEntry { glyph: "❤️", keywords: "heart coracao love" },
+            EmojiEntry { glyph: "🧡", keywords: "orange_heart coracao laranja" },
+            EmojiEntry { glyph: "💛", keywords: "yellow_heart coracao amarelo" },
+            EmojiEntry { glyph: "💚", keywords: "green_heart coracao verde" },
+            EmojiEntry { glyph: "💙", keywords: "blue_heart coracao azul" },
+            EmojiEntry { glyph: "💜", keywords: "purple_heart coracao roxo" },
+            EmojiEntry { glyph: "🖤", keywords: "black_heart coracao preto" },
+            EmojiEntry { glyph: "🤍", keywords: "white_heart coracao branco" },
+            EmojiEntry { glyph: "💔", keywords: "broken_heart coracao_partido" },
+            EmojiEntry { glyph: "💖", keywords: "sparkling_heart" },
+            EmojiEntry { glyph: "💕", keywords: "two_hearts" },
         ],
     },
     EmojiGroup {
         title: "Gestos & Pessoas",
         items: &[
-            EmojiEntry { glyph: "👋", keywords: "oi tchau aceno wave" },
-            EmojiEntry { glyph: "🙌", keywords: "maos comemorar aleluia" },
-            EmojiEntry { glyph: "👏", keywords: "palmas aplauso clap" },
-            EmojiEntry { glyph: "🤝", keywords: "acordo aperto maos handshake" },
-            EmojiEntry { glyph: "🙏", keywords: "por favor obrigado pray" },
-            EmojiEntry { glyph: "💪", keywords: "forca musculo strong" },
-            EmojiEntry { glyph: "✌️", keywords: "paz vitoria peace" },
-            EmojiEntry { glyph: "🤞", keywords: "dedos cruzados sorte" },
-            EmojiEntry { glyph: "🫶", keywords: "coracao maos love" },
-            EmojiEntry { glyph: "👎", keywords: "nao dislike thumbs down" },
-            EmojiEntry { glyph: "☝️", keywords: "dedo cima um" },
-            EmojiEntry { glyph: "🤙", keywords: "hang loose call" },
+            EmojiEntry { glyph: "👍", keywords: "thumbsup like joinha curtir ok" },
+            EmojiEntry { glyph: "👎", keywords: "thumbsdown dislike nao" },
+            EmojiEntry { glyph: "👏", keywords: "clap palmas aplauso" },
+            EmojiEntry { glyph: "🙌", keywords: "raised_hands aleluia comemorar" },
+            EmojiEntry { glyph: "🙏", keywords: "pray rezar obrigado por_favor" },
+            EmojiEntry { glyph: "🤝", keywords: "handshake aperto_de_mao acordo" },
+            EmojiEntry { glyph: "✊", keywords: "fist punho soco" },
+            EmojiEntry { glyph: "👋", keywords: "wave tchau ola acenando" },
+            EmojiEntry { glyph: "👀", keywords: "eyes olhos olhando" },
+            EmojiEntry { glyph: "🫡", keywords: "salute continencia" },
+            EmojiEntry { glyph: "💪", keywords: "muscle forca musculo" },
+            EmojiEntry { glyph: "☝️", keywords: "point_up apontar_cima" },
+            EmojiEntry { glyph: "👇", keywords: "point_down apontar_baixo" },
+            EmojiEntry { glyph: "👈", keywords: "point_left" },
+            EmojiEntry { glyph: "👉", keywords: "point_right" },
+            EmojiEntry { glyph: "🖕", keywords: "middle_finger" },
+            EmojiEntry { glyph: "🤙", keywords: "call_me shaka hang loose" },
+            EmojiEntry { glyph: "👌", keywords: "ok_hand ok" },
+            EmojiEntry { glyph: "🤌", keywords: "pinched_fingers chef_kiss" },
+            EmojiEntry { glyph: "✌️", keywords: "peace paz vitoria" },
+            EmojiEntry { glyph: "🤞", keywords: "crossed_fingers sorte" },
+            EmojiEntry { glyph: "🫶", keywords: "heart_hands coracao maos" },
         ],
     },
     EmojiGroup {
-        title: "Símbolos & Cores",
+        title: "Animais & Natureza",
         items: &[
-            EmojiEntry { glyph: "💜", keywords: "coracao roxo purple" },
-            EmojiEntry { glyph: "💙", keywords: "coracao azul blue" },
-            EmojiEntry { glyph: "💚", keywords: "coracao verde green" },
-            EmojiEntry { glyph: "💛", keywords: "coracao amarelo yellow" },
-            EmojiEntry { glyph: "🖤", keywords: "coracao preto black" },
-            EmojiEntry { glyph: "⚡", keywords: "raio energia zap" },
-            EmojiEntry { glyph: "🌟", keywords: "estrela star" },
-            EmojiEntry { glyph: "🌈", keywords: "arco iris rainbow" },
-            EmojiEntry { glyph: "💎", keywords: "diamante gem" },
-            EmojiEntry { glyph: "👑", keywords: "coroa rei crown" },
-            EmojiEntry { glyph: "✅", keywords: "certo check sim" },
-            EmojiEntry { glyph: "❌", keywords: "erro x nao" },
+            EmojiEntry { glyph: "🐶", keywords: "dog cachorro cao" },
+            EmojiEntry { glyph: "🐱", keywords: "cat gato" },
+            EmojiEntry { glyph: "🐭", keywords: "mouse rato" },
+            EmojiEntry { glyph: "🐹", keywords: "hamster" },
+            EmojiEntry { glyph: "🐰", keywords: "rabbit coelho" },
+            EmojiEntry { glyph: "🦊", keywords: "fox raposa" },
+            EmojiEntry { glyph: "🐻", keywords: "bear urso" },
+            EmojiEntry { glyph: "🐼", keywords: "panda" },
+            EmojiEntry { glyph: "🐨", keywords: "koala" },
+            EmojiEntry { glyph: "🐯", keywords: "tiger tigre" },
+            EmojiEntry { glyph: "🦁", keywords: "lion leao" },
+            EmojiEntry { glyph: "🐮", keywords: "cow vaca" },
+            EmojiEntry { glyph: "🐷", keywords: "pig porco" },
+            EmojiEntry { glyph: "🐸", keywords: "frog sapo" },
+            EmojiEntry { glyph: "🐵", keywords: "monkey macaco" },
+            EmojiEntry { glyph: "🙈", keywords: "see_no_evil macaco_olhos" },
+            EmojiEntry { glyph: "🙉", keywords: "hear_no_evil macaco_ouvidos" },
+            EmojiEntry { glyph: "🙊", keywords: "speak_no_evil macaco_boca" },
+            EmojiEntry { glyph: "🐧", keywords: "penguin pinguim" },
+            EmojiEntry { glyph: "🐦", keywords: "bird passaro" },
+            EmojiEntry { glyph: "🦅", keywords: "eagle aguia" },
+            EmojiEntry { glyph: "🦆", keywords: "duck pato" },
+            EmojiEntry { glyph: "🦉", keywords: "owl coruja" },
+            EmojiEntry { glyph: "🦇", keywords: "bat morcego" },
+            EmojiEntry { glyph: "🐺", keywords: "wolf lobo" },
+            EmojiEntry { glyph: "🦄", keywords: "unicorn unicornio" },
+            EmojiEntry { glyph: "🐝", keywords: "bee abelha" },
+            EmojiEntry { glyph: "🐛", keywords: "bug inseto" },
+            EmojiEntry { glyph: "🦋", keywords: "butterfly borboleta" },
+            EmojiEntry { glyph: "🕷️", keywords: "spider aranha" },
+            EmojiEntry { glyph: "🐍", keywords: "snake cobra" },
+            EmojiEntry { glyph: "🐢", keywords: "turtle tartaruga" },
+            EmojiEntry { glyph: "🦖", keywords: "dinosaur trex dinossauro" },
+            EmojiEntry { glyph: "🐙", keywords: "octopus polvo" },
+            EmojiEntry { glyph: "🐟", keywords: "fish peixe" },
+            EmojiEntry { glyph: "🦈", keywords: "shark tubarao" },
+            EmojiEntry { glyph: "🐬", keywords: "dolphin golfinho" },
+            EmojiEntry { glyph: "🐳", keywords: "whale baleia" },
         ],
     },
     EmojiGroup {
-        title: "Jogos, Comida & Diversos",
+        title: "Comida & Bebida",
         items: &[
-            EmojiEntry { glyph: "🎮", keywords: "jogo controle gaming" },
-            EmojiEntry { glyph: "🎧", keywords: "fone musica audio" },
-            EmojiEntry { glyph: "🎤", keywords: "microfone voz mic" },
-            EmojiEntry { glyph: "🏆", keywords: "trofeu vitoria win" },
-            EmojiEntry { glyph: "🍕", keywords: "pizza comida" },
-            EmojiEntry { glyph: "🍔", keywords: "hamburguer lanche" },
-            EmojiEntry { glyph: "🍿", keywords: "pipoca filme" },
-            EmojiEntry { glyph: "☕", keywords: "cafe coffee" },
-            EmojiEntry { glyph: "🍻", keywords: "cerveja brinde beer" },
-            EmojiEntry { glyph: "💻", keywords: "computador pc code" },
-            EmojiEntry { glyph: "📱", keywords: "celular phone" },
-            EmojiEntry { glyph: "🎵", keywords: "musica nota som" },
+            EmojiEntry { glyph: "🍕", keywords: "pizza" },
+            EmojiEntry { glyph: "🍔", keywords: "burger hamburger hamburguer" },
+            EmojiEntry { glyph: "🍟", keywords: "fries batata_frita" },
+            EmojiEntry { glyph: "🌭", keywords: "hotdog cachorro_quente" },
+            EmojiEntry { glyph: "🍿", keywords: "popcorn pipoca" },
+            EmojiEntry { glyph: "🥓", keywords: "bacon" },
+            EmojiEntry { glyph: "🥚", keywords: "egg ovo" },
+            EmojiEntry { glyph: "🌮", keywords: "taco" },
+            EmojiEntry { glyph: "🌯", keywords: "burrito" },
+            EmojiEntry { glyph: "🍣", keywords: "sushi" },
+            EmojiEntry { glyph: "🍜", keywords: "ramen miojo" },
+            EmojiEntry { glyph: "🍪", keywords: "cookie biscoito" },
+            EmojiEntry { glyph: "🍰", keywords: "cake bolo" },
+            EmojiEntry { glyph: "🎂", keywords: "birthday bolo_aniversario" },
+            EmojiEntry { glyph: "🍩", keywords: "donut rosquinha" },
+            EmojiEntry { glyph: "🍫", keywords: "chocolate" },
+            EmojiEntry { glyph: "☕", keywords: "coffee cafe" },
+            EmojiEntry { glyph: "🍵", keywords: "tea cha" },
+            EmojiEntry { glyph: "🍺", keywords: "beer cerveja" },
+            EmojiEntry { glyph: "🍻", keywords: "beers brinde cervejas" },
+            EmojiEntry { glyph: "🍷", keywords: "wine vinho" },
+            EmojiEntry { glyph: "🍸", keywords: "cocktail drink" },
+        ],
+    },
+    EmojiGroup {
+        title: "Atividades & Jogos",
+        items: &[
+            EmojiEntry { glyph: "🎉", keywords: "tada party festa confete" },
+            EmojiEntry { glyph: "🎮", keywords: "game videogame controle gaming" },
+            EmojiEntry { glyph: "🕹️", keywords: "joystick" },
+            EmojiEntry { glyph: "🏆", keywords: "trophy trofeu campeao" },
+            EmojiEntry { glyph: "🥇", keywords: "medal medalha" },
+            EmojiEntry { glyph: "⚽", keywords: "soccer futebol bola" },
+            EmojiEntry { glyph: "🏀", keywords: "basketball basquete" },
+            EmojiEntry { glyph: "🎧", keywords: "headphones fone musica" },
+            EmojiEntry { glyph: "🎤", keywords: "microphone mic microfone" },
+            EmojiEntry { glyph: "🎵", keywords: "musical_note nota_musical" },
+            EmojiEntry { glyph: "🎸", keywords: "guitar violao guitarra" },
+            EmojiEntry { glyph: "🎈", keywords: "balloon balao" },
+            EmojiEntry { glyph: "🎁", keywords: "gift presente" },
+        ],
+    },
+    EmojiGroup {
+        title: "Objetos, Viagem & Símbolos",
+        items: &[
+            EmojiEntry { glyph: "🚀", keywords: "rocket foguete" },
+            EmojiEntry { glyph: "💎", keywords: "gem diamante joia" },
+            EmojiEntry { glyph: "👑", keywords: "crown coroa rei" },
+            EmojiEntry { glyph: "💰", keywords: "moneybag dinheiro" },
+            EmojiEntry { glyph: "⚡", keywords: "zap lightning raio" },
+            EmojiEntry { glyph: "🔔", keywords: "bell sino notificacao" },
+            EmojiEntry { glyph: "⚠️", keywords: "warning aviso alerta" },
+            EmojiEntry { glyph: "✅", keywords: "check certo sim" },
+            EmojiEntry { glyph: "❌", keywords: "x errado nao" },
+            EmojiEntry { glyph: "❓", keywords: "question duvida" },
+            EmojiEntry { glyph: "❗", keywords: "exclamation exclamacao" },
+            EmojiEntry { glyph: "🌈", keywords: "rainbow arco_iris" },
+            EmojiEntry { glyph: "⭐", keywords: "star estrela" },
+            EmojiEntry { glyph: "🌟", keywords: "star2 glowing_star" },
+            EmojiEntry { glyph: "☀️", keywords: "sun sol" },
+            EmojiEntry { glyph: "🌙", keywords: "moon lua" },
+            EmojiEntry { glyph: "❄️", keywords: "snowflake neve" },
+            EmojiEntry { glyph: "☁️", keywords: "cloud nuvem" },
+            EmojiEntry { glyph: "🌍", keywords: "earth terra mundo" },
+            EmojiEntry { glyph: "💻", keywords: "computer computador pc code" },
+            EmojiEntry { glyph: "📱", keywords: "phone celular telefone" },
+            EmojiEntry { glyph: "🛡️", keywords: "shield escudo" },
+            EmojiEntry { glyph: "⚔️", keywords: "sword espada" },
+            EmojiEntry { glyph: "💣", keywords: "bomb bomba" },
+            EmojiEntry { glyph: "🔨", keywords: "hammer martelo" },
+            EmojiEntry { glyph: "🔧", keywords: "wrench chave_inglesa" },
+            EmojiEntry { glyph: "⚙️", keywords: "gear engrenagem" },
+            EmojiEntry { glyph: "🔒", keywords: "lock cadeado" },
+            EmojiEntry { glyph: "🔑", keywords: "key chave" },
+            EmojiEntry { glyph: "🔗", keywords: "link elo" },
+            EmojiEntry { glyph: "📷", keywords: "camera foto" },
+            EmojiEntry { glyph: "📌", keywords: "pin alfinete" },
+            EmojiEntry { glyph: "⏳", keywords: "hourglass ampulheta" },
+            EmojiEntry { glyph: "♻️", keywords: "recycle reciclar" },
         ],
     },
 ];
@@ -154,6 +328,8 @@ pub struct EmojiGifPickerView {
     is_loading_gifs: bool,
     gif_error: Option<String>,
     gifs_loaded_once: bool,
+    gif_search_generation: u64,
+    _gif_search_task: Option<Task<()>>,
 }
 
 impl EventEmitter<PickerEvent> for EmojiGifPickerView {}
@@ -178,6 +354,8 @@ impl EmojiGifPickerView {
             is_loading_gifs: false,
             gif_error: None,
             gifs_loaded_once: false,
+            gif_search_generation: 0,
+            _gif_search_task: None,
         }
     }
 
@@ -243,7 +421,24 @@ impl EmojiGifPickerView {
         .detach();
     }
 
+    fn schedule_debounced_gif_search(&mut self, cx: &mut Context<Self>) {
+        self.gif_search_generation = self.gif_search_generation.wrapping_add(1);
+        let gen = self.gif_search_generation;
+        self._gif_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(300))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.gif_search_generation == gen && view.tab == PickerTab::Gifs {
+                    view.submit_gif_search(cx);
+                }
+            });
+        }));
+    }
+
     fn submit_gif_search(&mut self, cx: &mut Context<Self>) {
+        self.gif_search_generation = self.gif_search_generation.wrapping_add(1);
+        self._gif_search_task = None;
         let query = self.search_query.trim().to_string();
         if query.is_empty() {
             self.gif_mode = GifFilterMode::Trending;
@@ -345,6 +540,24 @@ impl Render for EmojiGifPickerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_focused = self.focus_handle.is_focused(window);
         let search_lower = self.search_query.trim().to_lowercase();
+        let (base_url, server_emojis): (String, Vec<ServerEmoji>) = {
+            let b = self.bridge.read(cx);
+            let emojis = b
+                .active_guild()
+                .map(|g| {
+                    g.emojis
+                        .iter()
+                        .filter(|e| {
+                            search_lower.is_empty()
+                                || e.name.to_lowercase().contains(&search_lower)
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            (b.base_url.clone(), emojis)
+        };
+
         let fav_urls: HashSet<String> = self
             .favorite_gifs
             .iter()
@@ -429,7 +642,7 @@ impl Render for EmojiGifPickerView {
                             .on_click(cx.listener(|_, _, _, cx| {
                                 cx.emit(PickerEvent::Close);
                             }))
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_MUTED))),
                     ),
             )
             .child(
@@ -472,9 +685,24 @@ impl Render for EmojiGifPickerView {
                                     cx.emit(PickerEvent::Close);
                                     return;
                                 }
-                                let enter = handle_text_input_key(&mut this.search_query, ev);
-                                if this.tab == PickerTab::Gifs && enter {
-                                    this.submit_gif_search(cx);
+                                let prev_query = this.search_query.clone();
+                                let clipboard_text =
+                                    cx.read_from_clipboard().and_then(|item| item.text());
+                                let enter = handle_text_input_key_with_clipboard(
+                                    &mut this.search_query,
+                                    ev,
+                                    128,
+                                    clipboard_text.as_deref(),
+                                );
+                                if this.tab == PickerTab::Gifs {
+                                    if enter {
+                                        this.submit_gif_search(cx);
+                                    } else if this.search_query != prev_query {
+                                        this.schedule_debounced_gif_search(cx);
+                                        cx.notify();
+                                    } else {
+                                        cx.notify();
+                                    }
                                 } else {
                                     cx.notify();
                                 }
@@ -483,7 +711,7 @@ impl Render for EmojiGifPickerView {
                                 if self.tab == PickerTab::Emojis {
                                     "Buscar emoji...".to_string()
                                 } else {
-                                    "Buscar GIFs no Klipy (Enter)...".to_string()
+                                    "Buscar GIFs no Klipy...".to_string()
                                 }
                             } else {
                                 self.search_query.clone()
@@ -523,6 +751,61 @@ impl Render for EmojiGifPickerView {
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
+                        .when(!server_emojis.is_empty(), |scroll| {
+                            scroll.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .child("Servidor"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(server_emojis.into_iter().enumerate().map(
+                                                |(idx, emoji)| {
+                                                    let shortcode = format!(":{}: ", emoji.name);
+                                                    let img_url = resolve_media_url(
+                                                        &base_url,
+                                                        &emoji.image_url,
+                                                    );
+                                                    let eid: ElementId = SharedString::from(
+                                                        format!("srv-emoji-{}-{idx}", emoji.id),
+                                                    )
+                                                    .into();
+                                                    div()
+                                                        .id(eid)
+                                                        .w(px(34.0))
+                                                        .h(px(34.0))
+                                                        .rounded(px(6.0))
+                                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                                            cx.emit(PickerEvent::SelectEmoji(
+                                                                shortcode.clone(),
+                                                            ));
+                                                        }))
+                                                        .child(
+                                                            img(img_url)
+                                                                .w(px(24.0))
+                                                                .h(px(24.0))
+                                                                .object_fit(ObjectFit::Contain),
+                                                        )
+                                                },
+                                            )),
+                                    ),
+                            )
+                        })
                         .children(EMOJI_GROUPS.iter().filter_map(|group| {
                             let matched: Vec<&EmojiEntry> = group
                                 .items
@@ -569,6 +852,8 @@ impl Render for EmojiGifPickerView {
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
+                                                        .font_family(emoji_font_family())
+                                                        .text_color(rgb(TEXT_PRIMARY))
                                                         .text_lg()
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(move |_, _, _, cx| {
@@ -607,17 +892,48 @@ impl Render for EmojiGifPickerView {
                                 }
                             })),
                         )
-                        .child(
-                            gif_mode_pill(
-                                "gif-mode-favs",
-                                format!("★ Favoritos ({})", self.favorite_gifs.len()),
-                                self.gif_mode == GifFilterMode::Favorites,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.gif_mode = GifFilterMode::Favorites;
-                                cx.notify();
-                            })),
-                        ),
+                        .child({
+                            let fav_active = self.gif_mode == GifFilterMode::Favorites;
+                            let fav_color = rgb(if fav_active {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            });
+                            div()
+                                .id("gif-mode-favs")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .bg(rgb(if fav_active { BRAND } else { BG_ELEVATED }))
+                                .hover(|s| {
+                                    s.bg(rgb(if fav_active {
+                                        BRAND_HOVER
+                                    } else {
+                                        BG_HOVER
+                                    }))
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fav_color)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.gif_mode = GifFilterMode::Favorites;
+                                    cx.notify();
+                                }))
+                                .child(svg_icon(
+                                    "icons/star.svg",
+                                    12.0,
+                                    rgb(if fav_active {
+                                        TEXT_PRIMARY
+                                    } else {
+                                        IDLE_YELLOW
+                                    }),
+                                ))
+                                .child(format!("Favoritos ({})", self.favorite_gifs.len()))
+                        }),
                 )
                 .child(
                     div()
@@ -736,7 +1052,15 @@ impl Render for EmojiGifPickerView {
                                                         cx,
                                                     );
                                                 }))
-                                                .child(if is_fav { "★" } else { "☆" }),
+                                                .child(svg_icon(
+                                                    "icons/star.svg",
+                                                    13.0,
+                                                    rgb(if is_fav {
+                                                        IDLE_YELLOW
+                                                    } else {
+                                                        TEXT_SECONDARY
+                                                    }),
+                                                )),
                                         )
                                 })),
                         ),

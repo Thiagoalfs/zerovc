@@ -6,7 +6,7 @@ use crate::auth::oauth;
 use crate::events::CoreEvent;
 use crate::storage::{LocalStore, TokenVault};
 use crate::types::{
-    ChannelReadState, CustomActivity, DMGroup, DMRoom, Friendship, Guild, Message,
+    ChannelReadState, CustomActivity, DMGroup, DMRoom, Friendship, Guild, LinkPreview, Message,
     RegisteredGame, User, UserSettings, UserStatus, VoiceJoinResponse, VoiceSession,
 };
 use crate::ws::{GatewaySignal, WsEvent, WsGateway};
@@ -187,6 +187,22 @@ impl CoreEngine {
         self.emit(CoreEvent::Hydrated);
         self.start_gateway().await;
         Ok(())
+    }
+
+    /// Fetches full guild details (`members`, `roles`, `channels`, `emojis`) via `GET /api/guilds/{id}`
+    /// and merges them into the cached guild snapshot so `MemberList` and permissions stay populated.
+    pub async fn fetch_guild_details(&self, guild_id: &str) -> Result<Guild, ApiError> {
+        let full = self.api.get_guild(guild_id).await?;
+        {
+            let mut snap = self.snapshot.write().await;
+            if let Some(existing) = snap.guilds.iter_mut().find(|g| g.id == full.id) {
+                *existing = full.clone();
+            } else {
+                snap.guilds.push(full.clone());
+            }
+        }
+        self.emit(CoreEvent::GuildUpdated(full.clone()));
+        Ok(full)
     }
 
     pub async fn start_gateway(&self) {
@@ -499,6 +515,10 @@ impl CoreEngine {
         self.snapshot.write().await.settings = settings.clone();
         self.emit(CoreEvent::SettingsChanged(settings));
         Ok(())
+    }
+
+    pub async fn get_link_preview(&self, target_url: &str) -> Result<LinkPreview, ApiError> {
+        self.api.get_link_preview(target_url).await
     }
 
     pub async fn apply_ws_event(&self, event: WsEvent) {

@@ -1,21 +1,23 @@
+use std::path::Path;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     div, img, px, rgb, rgba, App, AppContext, ClipboardItem, Context, Div, Entity, FocusHandle,
     Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window,
+    ParentElement, PathPromptOptions, Render, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, Window,
 };
 use serde_json::json;
 use zerovc_core::types::{ChannelType, Guild, Invite, Role, ServerEmoji, User, UserStatus};
 
-use crate::bridge::AppBridge;
+use crate::bridge::{ActiveView, AppBridge};
 use crate::modals::dialog::{DialogEvent, DialogView};
 use crate::theme::{
-    avatar_circle, handle_text_input_key, initials_for, pill_badge, resolve_media_url,
-    status_label, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER,
-    BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    avatar_circle, handle_text_input_key_with_clipboard, initials_for, pill_badge,
+    resolve_media_url, status_label, svg_icon, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST,
+    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, SPEAKING_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +97,125 @@ fn format_audit_detail(details: Option<&serde_json::Value>) -> String {
 }
 
 const ROLE_COLOR_PRESETS: &[&str] = &[
-    "#5865f2", "#23a55a", "#f0b232", "#da373c", "#e67e22", "#9b59b6", "#1abc9c", "#3498db",
+    "#5865F2", "#57F287", "#FEE75C", "#EB459E", "#ED4245", "#9B59B6", "#1ABC9C", "#E67E22",
+    "#3498DB", "#99AAB5", "#E91E63", "#607D8B",
 ];
+
+const PERM_ADMINISTRATOR: i64 = 1 << 0;
+
+const PERMISSION_GROUPS: &[(&str, &[(i64, &str, &str)])] = &[
+    (
+        "Permissões Gerais",
+        &[
+            (
+                1 << 0,
+                "Administrador",
+                "Acesso total irrestrito e ignora bloqueios de canais.",
+            ),
+            (1 << 14, "Ver Canais", "Permite ver canais por padrão no servidor."),
+            (
+                1 << 1,
+                "Gerenciar Servidor",
+                "Permite alterar nome, ícone, banner e configurações gerais.",
+            ),
+            (
+                1 << 2,
+                "Gerenciar Cargos",
+                "Permite criar e editar permissões de cargos inferiores.",
+            ),
+            (
+                1 << 3,
+                "Gerenciar Canais e Categorias",
+                "Permite criar, editar, reordenar ou excluir canais.",
+            ),
+        ],
+    ),
+    (
+        "Moderação de Membros",
+        &[
+            (1 << 4, "Expulsar Membros", "Permite expulsar membros inferiores."),
+            (1 << 5, "Banir Membros", "Permite banir membros inferiores."),
+            (
+                1 << 6,
+                "Silenciar / Castigar Membros",
+                "Permite silenciar membros temporariamente ou permanentemente.",
+            ),
+        ],
+    ),
+    (
+        "Permissões de Texto e Chat",
+        &[
+            (1 << 7, "Enviar Mensagens", "Permite enviar mensagens em canais de texto."),
+            (
+                1 << 9,
+                "Anexar Arquivos e Mídias",
+                "Permite enviar imagens, áudios, vídeos e documentos.",
+            ),
+            (
+                1 << 8,
+                "Gerenciar Mensagens",
+                "Permite apagar ou fixar mensagens de outros usuários.",
+            ),
+            (1 << 17, "Permitir TTS", "Permite usar o comando /tts."),
+            (
+                1 << 19,
+                "Usar Comandos de Barra",
+                "Permite utilizar comandos com barra neste servidor.",
+            ),
+        ],
+    ),
+    (
+        "Permissões de Voz e Vídeo",
+        &[
+            (1 << 10, "Conectar em Voz", "Permite entrar nos canais de voz."),
+            (1 << 11, "Falar na Chamada", "Permite transmitir áudio do microfone."),
+            (
+                1 << 15,
+                "Compartilhar Tela e Câmera",
+                "Permite transmitir vídeo da tela ou webcam.",
+            ),
+            (
+                1 << 12,
+                "Silenciar Membros em Voz",
+                "Permite mutar outros membros na chamada.",
+            ),
+            (
+                1 << 13,
+                "Ensurdecer Membros em Voz",
+                "Permite ensurdecer outros membros na chamada.",
+            ),
+            (
+                1 << 18,
+                "Mover Membros",
+                "Permite mover membros entre canais de voz.",
+            ),
+        ],
+    ),
+    (
+        "Convites & Acesso",
+        &[(
+            1 << 16,
+            "Criar Convites Instantâneos",
+            "Permite gerar links de convite para o servidor.",
+        )],
+    ),
+];
+
+const MUTE_DURATIONS: &[(&str, i64)] = &[
+    ("15 min", 900),
+    ("1 hora", 3600),
+    ("24 horas", 86400),
+    ("7 dias", 604800),
+    ("Permanente", -1),
+    ("Remover Mute", 0),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UploadTarget {
+    GuildIcon,
+    GuildBanner,
+    Emoji,
+}
 
 const AUDIT_FILTERS: &[(&str, &str)] = &[
     ("ALL", "Todas"),
@@ -125,6 +244,66 @@ fn format_invite_url(base_url: &str, code: &str) -> String {
         base
     };
     format!("{base}/invite/{code}")
+}
+
+fn extract_invite_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let after_prefix = if let Some((_, rest)) = trimmed.rsplit_once("/invite/") {
+        rest
+    } else if let Some((_, rest)) = trimmed.rsplit_once('/') {
+        rest
+    } else {
+        trimmed
+    };
+    after_prefix
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('/')
+        .to_string()
+}
+
+fn guess_image_mime(path: &Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg") | Some("jpeg") => Some("image/jpeg"),
+        Some("gif") => Some("image/gif"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn handle_input_with_clipboard(buf: &mut String, ev: &KeyDownEvent, cx: &App) -> bool {
+    let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
+    handle_text_input_key_with_clipboard(buf, ev, usize::MAX, clipboard_text.as_deref())
+}
+
+fn render_toggle_pill(id: impl Into<SharedString>, checked: bool, disabled: bool) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w(px(40.0))
+        .h(px(22.0))
+        .p(px(2.0))
+        .rounded_full()
+        .flex_shrink_0()
+        .bg(if checked {
+            rgb(SPEAKING_GREEN)
+        } else {
+            rgb(BG_ACTIVE)
+        })
+        .when(disabled, |d| d.opacity(0.5))
+        .flex()
+        .items_center()
+        .justify_end()
+        .when(!checked, |d| d.justify_start())
+        .when(!disabled, |d| d.cursor_pointer())
+        .child(div().w(px(18.0)).h(px(18.0)).rounded_full().bg(rgb(TEXT_PRIMARY)))
 }
 
 fn render_input_box(
@@ -171,7 +350,10 @@ fn render_input_box(
                 window.focus(&focus);
                 on_focus_click(&(), window, cx);
             })
-            .on_key_down(move |ev, window, cx| on_key(ev, window, cx))
+            .on_key_down(move |ev, window, cx| {
+                on_key(ev, window, cx);
+                cx.stop_propagation();
+            })
             .child(display),
     )
 }
@@ -186,15 +368,25 @@ pub struct ServerSettingsModal {
     banner_url_input: String,
     system_channel_id: String,
     is_saving_profile: bool,
+    is_uploading_icon: bool,
+    is_uploading_banner: bool,
     // Roles state
     roles: Vec<Role>,
     selected_role_id: Option<String>,
     new_role_name: String,
     new_role_color: String,
     edit_role_name: String,
+    edit_role_color: String,
+    edit_role_hoist: bool,
+    edit_role_mentionable: bool,
+    edit_role_permissions: i64,
     is_loading_roles: bool,
+    is_saving_role: bool,
     // Members state
     member_search: String,
+    member_role_filter: Option<String>,
+    mute_target: Option<User>,
+    mute_duration_secs: i64,
     // Invites state
     invites: Vec<Invite>,
     is_loading_invites: bool,
@@ -204,6 +396,7 @@ pub struct ServerSettingsModal {
     new_emoji_name: String,
     new_emoji_url: String,
     is_loading_emojis: bool,
+    is_uploading_emoji: bool,
     // Audit logs state
     audit_filter: String,
     audit_logs: Vec<AuditLogEntry>,
@@ -240,13 +433,23 @@ impl ServerSettingsModal {
             banner_url_input: String::new(),
             system_channel_id: String::new(),
             is_saving_profile: false,
+            is_uploading_icon: false,
+            is_uploading_banner: false,
             roles: Vec::new(),
             selected_role_id: None,
             new_role_name: String::new(),
             new_role_color: ROLE_COLOR_PRESETS[0].to_string(),
             edit_role_name: String::new(),
+            edit_role_color: ROLE_COLOR_PRESETS[0].to_string(),
+            edit_role_hoist: false,
+            edit_role_mentionable: false,
+            edit_role_permissions: 0,
             is_loading_roles: false,
+            is_saving_role: false,
             member_search: String::new(),
+            member_role_filter: None,
+            mute_target: None,
+            mute_duration_secs: 900,
             invites: Vec::new(),
             is_loading_invites: false,
             copied_invite_code: None,
@@ -254,6 +457,7 @@ impl ServerSettingsModal {
             new_emoji_name: String::new(),
             new_emoji_url: String::new(),
             is_loading_emojis: false,
+            is_uploading_emoji: false,
             audit_filter: "ALL".to_string(),
             audit_logs: Vec::new(),
             audit_notice: None,
@@ -290,6 +494,28 @@ impl ServerSettingsModal {
             .or_else(|| b.active_guild().cloned())
     }
 
+    fn apply_selected_role(&mut self, role: Option<&Role>) {
+        if let Some(r) = role {
+            self.selected_role_id = Some(r.id.clone());
+            self.edit_role_name = r.name.clone();
+            self.edit_role_color = if r.color.trim().is_empty() {
+                ROLE_COLOR_PRESETS[0].to_string()
+            } else {
+                r.color.clone()
+            };
+            self.edit_role_hoist = r.hoist.unwrap_or(false);
+            self.edit_role_mentionable = r.mentionable.unwrap_or(false);
+            self.edit_role_permissions = r.permissions;
+        } else {
+            self.selected_role_id = None;
+            self.edit_role_name.clear();
+            self.edit_role_color = ROLE_COLOR_PRESETS[0].to_string();
+            self.edit_role_hoist = false;
+            self.edit_role_mentionable = false;
+            self.edit_role_permissions = 0;
+        }
+    }
+
     fn hydrate_from_guild(&mut self, cx: &mut Context<Self>) {
         if let Some(g) = self.current_guild(cx) {
             self.name_input = g.name.clone();
@@ -298,12 +524,8 @@ impl ServerSettingsModal {
             self.system_channel_id = g.system_channel_id.clone().unwrap_or_default();
             self.roles = g.roles.clone();
             self.roles.sort_by(|a, b| b.position.cmp(&a.position));
-            self.selected_role_id = self.roles.first().map(|r| r.id.clone());
-            self.edit_role_name = self
-                .roles
-                .first()
-                .map(|r| r.name.clone())
-                .unwrap_or_default();
+            let first = self.roles.first().cloned();
+            self.apply_selected_role(first.as_ref());
             self.emojis = g.emojis.clone();
         }
     }
@@ -313,6 +535,10 @@ impl ServerSettingsModal {
             if self.roles.is_empty() && !g.roles.is_empty() {
                 self.roles = g.roles.clone();
                 self.roles.sort_by(|a, b| b.position.cmp(&a.position));
+                if self.selected_role_id.is_none() {
+                    let first = self.roles.first().cloned();
+                    self.apply_selected_role(first.as_ref());
+                }
             }
             if self.emojis.is_empty() && !g.emojis.is_empty() {
                 self.emojis = g.emojis.clone();
@@ -349,6 +575,142 @@ impl ServerSettingsModal {
             ActiveInput::NewEmojiName => Some(&mut self.new_emoji_name),
             ActiveInput::NewEmojiUrl => Some(&mut self.new_emoji_url),
         }
+    }
+
+    fn pick_and_upload_image(&mut self, target: UploadTarget, cx: &mut Context<Self>) {
+        let prompt = match target {
+            UploadTarget::GuildIcon => "Selecionar ícone do servidor",
+            UploadTarget::GuildBanner => "Selecionar banner do servidor",
+            UploadTarget::Emoji => "Selecionar imagem do emoji",
+        };
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |modal, cx| {
+                let Some(mime) = guess_image_mime(&path) else {
+                    modal.status_message = Some((
+                        "Formato inválido. Use PNG, JPG, GIF ou WebP.".to_string(),
+                        true,
+                    ));
+                    cx.notify();
+                    return;
+                };
+                match target {
+                    UploadTarget::GuildIcon => modal.is_uploading_icon = true,
+                    UploadTarget::GuildBanner => modal.is_uploading_banner = true,
+                    UploadTarget::Emoji => modal.is_uploading_emoji = true,
+                }
+                modal.status_message = None;
+                cx.notify();
+
+                let (core, rt) = {
+                    let b = modal.bridge.read(cx);
+                    (Arc::clone(&b.core), b.rt.clone())
+                };
+                let filename = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png")
+                    .to_string();
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let path_clone = path.clone();
+
+                let task = rt.spawn(async move {
+                    let bytes = tokio::fs::read(&path_clone)
+                        .await
+                        .map_err(|e| format!("Falha ao ler arquivo: {e}"))?;
+                    let res = match target {
+                        UploadTarget::GuildIcon => {
+                            core.api().upload_guild_icon(bytes, &filename, mime).await
+                        }
+                        UploadTarget::GuildBanner => {
+                            core.api().upload_guild_banner(bytes, &filename, mime).await
+                        }
+                        UploadTarget::Emoji => {
+                            core.api()
+                                .upload_attachment(bytes, &filename, mime, false)
+                                .await
+                        }
+                    }
+                    .map_err(|e| e.to_string())?;
+                    Ok::<String, String>(res.url)
+                });
+
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |modal, cx| {
+                        match target {
+                            UploadTarget::GuildIcon => modal.is_uploading_icon = false,
+                            UploadTarget::GuildBanner => modal.is_uploading_banner = false,
+                            UploadTarget::Emoji => modal.is_uploading_emoji = false,
+                        }
+                        match res {
+                            Ok(Ok(url)) => match target {
+                                UploadTarget::GuildIcon => {
+                                    modal.icon_url_input = url;
+                                    modal.status_message = Some((
+                                        "Ícone enviado. Clique em Salvar Alterações para aplicar."
+                                            .to_string(),
+                                        false,
+                                    ));
+                                }
+                                UploadTarget::GuildBanner => {
+                                    modal.banner_url_input = url;
+                                    modal.status_message = Some((
+                                        "Banner enviado. Clique em Salvar Alterações para aplicar."
+                                            .to_string(),
+                                        false,
+                                    ));
+                                }
+                                UploadTarget::Emoji => {
+                                    modal.new_emoji_url = url;
+                                    if modal.new_emoji_name.trim().is_empty() && !stem.is_empty() {
+                                        let sanitized: String = stem
+                                            .to_lowercase()
+                                            .chars()
+                                            .map(|c| {
+                                                if c.is_ascii_alphanumeric() || c == '_' {
+                                                    c
+                                                } else {
+                                                    '_'
+                                                }
+                                            })
+                                            .take(32)
+                                            .collect();
+                                        modal.new_emoji_name = sanitized;
+                                    }
+                                    modal.status_message = Some((
+                                        "Imagem do emoji enviada. Clique em Adicionar."
+                                            .to_string(),
+                                        false,
+                                    ));
+                                }
+                            },
+                            Ok(Err(err)) => modal.status_message = Some((err, true)),
+                            Err(err) => modal.status_message = Some((err.to_string(), true)),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            });
+        })
+        .detach();
     }
 
     fn save_profile(&mut self, cx: &mut Context<Self>) {
@@ -415,23 +777,48 @@ impl ServerSettingsModal {
             .current_guild(cx)
             .map(|g| g.name)
             .unwrap_or_else(|| "este servidor".to_string());
-        let (title, msg, btn_label) = if is_owner {
-            (
-                format!("Excluir {guild_name}"),
-                "Tem certeza que deseja excluir este servidor permanentemente? Esta ação não pode ser desfeita.".to_string(),
-                "Excluir Servidor",
-            )
+
+        let dialog = if is_owner {
+            cx.new(|cx| {
+                DialogView::single_input(
+                    format!("Excluir {guild_name}"),
+                    format!(
+                        "Esta ação é permanente e não pode ser desfeita. Digite \"{guild_name}\" para confirmar:"
+                    ),
+                    guild_name.clone(),
+                    "",
+                    "Excluir Servidor",
+                    cx,
+                )
+            })
         } else {
-            (
-                format!("Sair de {guild_name}"),
-                "Você deixará de participar dos canais deste servidor.".to_string(),
-                "Sair do Servidor",
-            )
+            cx.new(|cx| {
+                DialogView::confirm(
+                    format!("Sair de {guild_name}"),
+                    "Você deixará de participar dos canais deste servidor.".to_string(),
+                    "Sair do Servidor",
+                    true,
+                    cx,
+                )
+            })
         };
 
-        let dialog = cx.new(|cx| DialogView::confirm(title, msg, btn_label, true, cx));
-        let sub = cx.subscribe(&dialog, move |modal, _, ev: &DialogEvent, cx| match ev {
-            DialogEvent::Confirmed(_) => {
+        let expected_name = guild_name;
+        let sub = cx.subscribe(&dialog, move |modal, dialog_entity, ev: &DialogEvent, cx| match ev {
+            DialogEvent::Confirmed(typed) => {
+                if is_owner {
+                    if typed.as_deref().map(str::trim) != Some(expected_name.trim()) {
+                        dialog_entity.update(cx, |d, cx| {
+                            d.set_error(
+                                Some(format!(
+                                    "Digite exatamente \"{expected_name}\" para confirmar."
+                                )),
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                }
                 modal.confirm_dialog = None;
                 modal._dialog_sub = None;
                 modal.execute_delete_or_leave(is_owner, cx);
@@ -516,14 +903,13 @@ impl ServerSettingsModal {
                 if let Ok(Ok(mut roles)) = res {
                     roles.sort_by(|a, b| b.position.cmp(&a.position));
                     modal.roles = roles;
-                    if modal.selected_role_id.is_none() {
-                        modal.selected_role_id = modal.roles.first().map(|r| r.id.clone());
-                        modal.edit_role_name = modal
-                            .roles
-                            .first()
-                            .map(|r| r.name.clone())
-                            .unwrap_or_default();
-                    }
+                    let current = modal
+                        .selected_role_id
+                        .as_ref()
+                        .and_then(|id| modal.roles.iter().find(|r| &r.id == id))
+                        .cloned()
+                        .or_else(|| modal.roles.first().cloned());
+                    modal.apply_selected_role(current.as_ref());
                 }
                 cx.notify();
             });
@@ -561,8 +947,7 @@ impl ServerSettingsModal {
             let _ = this.update(cx, |modal, cx| {
                 match res {
                     Ok(Ok(role)) => {
-                        modal.selected_role_id = Some(role.id.clone());
-                        modal.edit_role_name = role.name.clone();
+                        modal.apply_selected_role(Some(&role));
                         modal.roles.push(role);
                         modal.roles.sort_by(|a, b| b.position.cmp(&a.position));
                         modal.status_message = Some(("Cargo criado com sucesso.".to_string(), false));
@@ -577,25 +962,50 @@ impl ServerSettingsModal {
         .detach();
     }
 
-    fn rename_selected_role(&mut self, cx: &mut Context<Self>) {
+    fn save_selected_role(&mut self, cx: &mut Context<Self>) {
         let Some(role_id) = self.selected_role_id.clone() else {
             return;
         };
+        let is_everyone = self
+            .roles
+            .iter()
+            .find(|r| r.id == role_id)
+            .is_some_and(|r| r.name == "@everyone");
         let name = self.edit_role_name.trim().to_string();
-        if name.is_empty() {
+        if !is_everyone && name.is_empty() {
             self.status_message = Some(("O nome do cargo não pode estar vazio.".to_string(), true));
             cx.notify();
             return;
         }
+        let patch = if is_everyone {
+            json!({
+                "color": self.edit_role_color,
+                "mentionable": self.edit_role_mentionable,
+                "permissions": self.edit_role_permissions,
+            })
+        } else {
+            json!({
+                "name": name,
+                "color": self.edit_role_color,
+                "hoist": self.edit_role_hoist,
+                "mentionable": self.edit_role_mentionable,
+                "permissions": self.edit_role_permissions,
+            })
+        };
+
         let (core, rt) = {
             let b = self.bridge.read(cx);
             (Arc::clone(&b.core), b.rt.clone())
         };
         let guild_id = self.guild_id.clone();
+        self.is_saving_role = true;
+        self.status_message = None;
+        cx.notify();
+
         let task = rt.spawn(async move {
             let role = core
                 .api()
-                .update_role(&guild_id, &role_id, &json!({ "name": name }))
+                .update_role(&guild_id, &role_id, &patch)
                 .await
                 .map_err(|e| e.to_string())?;
             let _ = core.hydrate().await;
@@ -605,13 +1015,15 @@ impl ServerSettingsModal {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |modal, cx| {
+                modal.is_saving_role = false;
                 match res {
                     Ok(Ok(updated)) => {
                         if let Some(existing) =
                             modal.roles.iter_mut().find(|r| r.id == updated.id)
                         {
-                            *existing = updated;
+                            *existing = updated.clone();
                         }
+                        modal.apply_selected_role(Some(&updated));
                         modal.status_message = Some(("Cargo atualizado.".to_string(), false));
                         modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
                     }
@@ -674,12 +1086,8 @@ impl ServerSettingsModal {
                     Ok(Ok(deleted_id)) => {
                         modal.roles.retain(|r| r.id != deleted_id);
                         if modal.selected_role_id.as_deref() == Some(&deleted_id) {
-                            modal.selected_role_id = modal.roles.first().map(|r| r.id.clone());
-                            modal.edit_role_name = modal
-                                .roles
-                                .first()
-                                .map(|r| r.name.clone())
-                                .unwrap_or_default();
+                            let first = modal.roles.first().cloned();
+                            modal.apply_selected_role(first.as_ref());
                         }
                         modal.status_message = Some(("Cargo removido.".to_string(), false));
                         modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
@@ -716,22 +1124,13 @@ impl ServerSettingsModal {
                     cx,
                 )
             }),
-            "ban" => cx.new(|cx| {
+            _ => cx.new(|cx| {
                 DialogView::single_input(
                     format!("Banir {display}"),
                     format!("Informe o motivo do banimento para @{}:", member.username),
                     "Motivo (opcional)",
                     "",
                     "Banir",
-                    cx,
-                )
-            }),
-            _ => cx.new(|cx| {
-                DialogView::confirm(
-                    format!("Silenciar {display}"),
-                    format!("Silenciar @{} temporariamente no servidor?", member.username),
-                    "Silenciar",
-                    true,
                     cx,
                 )
             }),
@@ -780,22 +1179,64 @@ impl ServerSettingsModal {
                         .map_err(|e| e.to_string())?;
                     format!("@{username} foi expulso do servidor.")
                 }
-                "ban" => {
+                _ => {
                     core.api()
                         .ban_member(&guild_id, &user_id, reason_owned.as_deref())
                         .await
                         .map_err(|e| e.to_string())?;
                     format!("@{username} foi banido do servidor.")
                 }
-                _ => {
-                    core.api()
-                        .mute_member(&guild_id, &user_id, 300)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    format!("@{username} foi silenciado por 5 minutos.")
-                }
             };
             let _ = core.hydrate().await;
+            Ok::<String, String>(msg)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                match res {
+                    Ok(Ok(msg)) => {
+                        modal.status_message = Some((msg, false));
+                        modal.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => modal.status_message = Some((err, true)),
+                    Err(err) => modal.status_message = Some((err.to_string(), true)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn execute_mute_member(
+        &mut self,
+        member: &User,
+        duration_seconds: i64,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let guild_id = self.guild_id.clone();
+        let user_id = member.id.clone();
+        let username = member.username.clone();
+
+        let task = rt.spawn(async move {
+            core.api()
+                .mute_member(&guild_id, &user_id, duration_seconds)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            let msg = match duration_seconds {
+                0 => format!("Silenciamento removido de @{username}."),
+                s if s < 0 => format!("@{username} foi silenciado permanentemente."),
+                900 => format!("@{username} foi silenciado por 15 minutos."),
+                3600 => format!("@{username} foi silenciado por 1 hora."),
+                86400 => format!("@{username} foi silenciado por 24 horas."),
+                604800 => format!("@{username} foi silenciado por 7 dias."),
+                s => format!("@{username} foi silenciado por {s}s."),
+            };
             Ok::<String, String>(msg)
         });
 
@@ -1183,6 +1624,8 @@ impl ServerSettingsModal {
         } else {
             Some(resolve_media_url(base_url, self.banner_url_input.trim()))
         };
+        let has_icon = !self.icon_url_input.trim().is_empty();
+        let has_banner = !self.banner_url_input.trim().is_empty();
 
         let left_col = div()
             .flex_1()
@@ -1216,7 +1659,7 @@ impl ServerSettingsModal {
                                 this.close(cx);
                                 return;
                             }
-                            if handle_text_input_key(&mut this.name_input, ev) {
+                            if handle_input_with_clipboard(&mut this.name_input, ev, cx) {
                                 this.save_profile(cx);
                             } else {
                                 cx.notify();
@@ -1235,30 +1678,87 @@ impl ServerSettingsModal {
                             .text_color(rgb(TEXT_SECONDARY))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("URL DO ÍCONE"),
+                            .child("ÍCONE DO SERVIDOR"),
                     )
-                    .child(render_input_box(
-                        "srv-icon-input",
-                        &self.icon_url_input,
-                        "https://... ou /assets/...",
-                        self.input_focus.clone(),
-                        input_focused && self.active_input == ActiveInput::GuildIconUrl,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::GuildIconUrl;
-                            cx.notify();
-                        }),
-                        cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.close(cx);
-                                return;
-                            }
-                            if handle_text_input_key(&mut this.icon_url_input, ev) {
-                                this.save_profile(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(render_input_box(
+                                "srv-icon-input",
+                                &self.icon_url_input,
+                                "https://... ou /assets/...",
+                                self.input_focus.clone(),
+                                input_focused && self.active_input == ActiveInput::GuildIconUrl,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_input = ActiveInput::GuildIconUrl;
+                                    cx.notify();
+                                }),
+                                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.close(cx);
+                                        return;
+                                    }
+                                    if handle_input_with_clipboard(&mut this.icon_url_input, ev, cx)
+                                    {
+                                        this.save_profile(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )))
+                            .child(
+                                div()
+                                    .id("srv-pick-icon-btn")
+                                    .h(px(38.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(BG_ELEVATED))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.is_uploading_icon {
+                                            this.pick_and_upload_image(UploadTarget::GuildIcon, cx);
+                                        }
+                                    }))
+                                    .child(if self.is_uploading_icon {
+                                        "Enviando..."
+                                    } else {
+                                        "Arquivo"
+                                    }),
+                            )
+                            .when(has_icon, |d| {
+                                d.child(
+                                    div()
+                                        .id("srv-remove-icon-btn")
+                                        .h(px(38.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(0xda373c22))
+                                        .text_color(rgb(DND_RED))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.icon_url_input.clear();
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon("icons/trash-2.svg", 13.0, rgb(DND_RED)))
+                                        .child("Remover Ícone"),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -1270,30 +1770,93 @@ impl ServerSettingsModal {
                             .text_color(rgb(TEXT_SECONDARY))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("URL DO BANNER"),
+                            .child("BANNER DO SERVIDOR"),
                     )
-                    .child(render_input_box(
-                        "srv-banner-input",
-                        &self.banner_url_input,
-                        "https://... (opcional)",
-                        self.input_focus.clone(),
-                        input_focused && self.active_input == ActiveInput::GuildBannerUrl,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::GuildBannerUrl;
-                            cx.notify();
-                        }),
-                        cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.close(cx);
-                                return;
-                            }
-                            if handle_text_input_key(&mut this.banner_url_input, ev) {
-                                this.save_profile(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(render_input_box(
+                                "srv-banner-input",
+                                &self.banner_url_input,
+                                "https://... (opcional)",
+                                self.input_focus.clone(),
+                                input_focused && self.active_input == ActiveInput::GuildBannerUrl,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_input = ActiveInput::GuildBannerUrl;
+                                    cx.notify();
+                                }),
+                                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                    if ev.keystroke.key == "escape" {
+                                        this.close(cx);
+                                        return;
+                                    }
+                                    if handle_input_with_clipboard(
+                                        &mut this.banner_url_input,
+                                        ev,
+                                        cx,
+                                    ) {
+                                        this.save_profile(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }),
+                            )))
+                            .child(
+                                div()
+                                    .id("srv-pick-banner-btn")
+                                    .h(px(38.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(BG_ELEVATED))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.is_uploading_banner {
+                                            this.pick_and_upload_image(
+                                                UploadTarget::GuildBanner,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(if self.is_uploading_banner {
+                                        "Enviando..."
+                                    } else {
+                                        "Arquivo"
+                                    }),
+                            )
+                            .when(has_banner, |d| {
+                                d.child(
+                                    div()
+                                        .id("srv-remove-banner-btn")
+                                        .h(px(38.0))
+                                        .px(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgba(0xda373c22))
+                                        .text_color(rgb(DND_RED))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.banner_url_input.clear();
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon("icons/trash-2.svg", 13.0, rgb(DND_RED)))
+                                        .child("Remover Banner"),
+                                )
+                            }),
+                    ),
             )
             .child({
                 let mut ch_list = div().flex().flex_wrap().gap(px(6.0));
@@ -1329,12 +1892,16 @@ impl ServerSettingsModal {
                             .bg(if selected { rgb(BRAND) } else { rgb(BG_DARKEST) })
                             .text_color(rgb(TEXT_PRIMARY))
                             .text_xs()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.system_channel_id = cid.clone();
                                 cx.notify();
                             }))
-                            .child(format!("# {}", ch.name)),
+                            .child(svg_icon("icons/hash.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .child(ch.name.clone()),
                     );
                 }
 
@@ -1445,7 +2012,7 @@ impl ServerSettingsModal {
         }
 
         let right_col = div()
-            .w(px(270.0))
+            .w(px(250.0))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1488,8 +2055,32 @@ impl ServerSettingsModal {
                                     .gap(px(12.0))
                                     .text_xs()
                                     .text_color(rgb(TEXT_MUTED))
-                                    .child(format!("🟢 {online_count} Online"))
-                                    .child(format!("👥 {} Membros", guild.members.len())),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .w(px(8.0))
+                                                    .h(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(SPEAKING_GREEN)),
+                                            )
+                                            .child(format!("{online_count} Online")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(svg_icon(
+                                                "icons/users.svg",
+                                                13.0,
+                                                rgb(TEXT_MUTED),
+                                            ))
+                                            .child(format!("{} Membros", guild.members.len())),
+                                    ),
                             ),
                     ),
             );
@@ -1500,16 +2091,16 @@ impl ServerSettingsModal {
     fn render_cargos_tab(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let input_focused = self.input_focus.is_focused(window);
 
-        let mut swatches = div().flex().items_center().gap(px(6.0));
+        let mut swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
         for hex in ROLE_COLOR_PRESETS {
             let color_val = parse_hex_color(hex, BRAND);
-            let selected = self.new_role_color == *hex;
+            let selected = self.new_role_color.eq_ignore_ascii_case(hex);
             let hex_owned = (*hex).to_string();
             swatches = swatches.child(
                 div()
                     .id(SharedString::from(format!("role-swatch-{hex}")))
-                    .w(px(22.0))
-                    .h(px(22.0))
+                    .w(px(20.0))
+                    .h(px(20.0))
                     .rounded_full()
                     .bg(rgb(color_val))
                     .border_2()
@@ -1555,7 +2146,7 @@ impl ServerSettingsModal {
                                 this.close(cx);
                                 return;
                             }
-                            if handle_text_input_key(&mut this.new_role_name, ev) {
+                            if handle_input_with_clipboard(&mut this.new_role_name, ev, cx) {
                                 this.create_role(cx);
                             } else {
                                 cx.notify();
@@ -1575,12 +2166,14 @@ impl ServerSettingsModal {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BRAND_HOVER)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.create_role(cx);
                             }))
-                            .child("+ Criar Cargo"),
+                            .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
+                            .child("Criar Cargo"),
                     ),
             )
             .child(swatches);
@@ -1604,10 +2197,14 @@ impl ServerSettingsModal {
             for role in &self.roles {
                 let color_hex = parse_hex_color(&role.color, TEXT_MUTED);
                 let is_selected = self.selected_role_id.as_deref() == Some(role.id.as_str());
-                let rid = role.id.clone();
-                let rname = role.name.clone();
+                let role_cloned = role.clone();
                 let rid_del = role.id.clone();
                 let rname_del = role.name.clone();
+                let perm_summary = if (role.permissions & PERM_ADMINISTRATOR) != 0 {
+                    "Admin".to_string()
+                } else {
+                    format!("{} perms", role.permissions.count_ones())
+                };
 
                 let mut row = div()
                     .id(SharedString::from(format!("srv-role-{}", role.id)))
@@ -1619,15 +2216,18 @@ impl ServerSettingsModal {
                         rgb(BG_DARKER)
                     })
                     .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
+                    .border_color(if is_selected {
+                        rgb(BRAND)
+                    } else {
+                        rgba(BORDER_SUBTLE)
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.0))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_role_id = Some(rid.clone());
-                        this.edit_role_name = rname.clone();
+                        this.apply_selected_role(Some(&role_cloned));
                         cx.notify();
                     }))
                     .child(
@@ -1643,11 +2243,7 @@ impl ServerSettingsModal {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(role.name.clone()),
                             )
-                            .child(pill_badge(
-                                format!("Perms: 0x{:x}", role.permissions),
-                                BG_DARKEST,
-                                TEXT_MUTED,
-                            )),
+                            .child(pill_badge(perm_summary, BG_DARKEST, TEXT_MUTED)),
                     );
 
                 if role.name != "@everyone" {
@@ -1661,12 +2257,16 @@ impl ServerSettingsModal {
                             .text_color(rgb(DND_RED))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.confirm_delete_role(rid_del.clone(), rname_del.clone(), cx);
                             }))
+                            .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
                             .child("Excluir"),
                     );
                 }
@@ -1676,59 +2276,398 @@ impl ServerSettingsModal {
 
         let mut container = div().flex().flex_col().gap(px(14.0)).child(create_bar).child(list);
 
-        if self.selected_role_id.is_some() {
-            container = container.child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(10.0))
-                    .bg(rgb(BG_DARKER))
-                    .border_1()
-                    .border_color(rgba(BORDER_SUBTLE))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_1().child(render_input_box(
-                        "srv-edit-role-input",
-                        &self.edit_role_name,
-                        "Renomear cargo selecionado",
-                        self.input_focus.clone(),
-                        input_focused && self.active_input == ActiveInput::EditRoleName,
-                        cx.listener(|this, _, _, cx| {
-                            this.active_input = ActiveInput::EditRoleName;
+        if let Some(selected_role) = self
+            .roles
+            .iter()
+            .find(|r| self.selected_role_id.as_deref() == Some(r.id.as_str()))
+            .cloned()
+        {
+            let is_everyone = selected_role.name == "@everyone";
+            let is_admin = (self.edit_role_permissions & PERM_ADMINISTRATOR) != 0;
+            let selected_color = parse_hex_color(&self.edit_role_color, BRAND);
+
+            let mut edit_swatches = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for hex in ROLE_COLOR_PRESETS {
+                let color_val = parse_hex_color(hex, BRAND);
+                let selected = self.edit_role_color.eq_ignore_ascii_case(hex);
+                let hex_owned = (*hex).to_string();
+                edit_swatches = edit_swatches.child(
+                    div()
+                        .id(SharedString::from(format!("edit-role-swatch-{hex}")))
+                        .w(px(22.0))
+                        .h(px(22.0))
+                        .rounded_full()
+                        .bg(rgb(color_val))
+                        .border_2()
+                        .border_color(if selected {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.edit_role_color = hex_owned.clone();
                             cx.notify();
-                        }),
-                        cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.close(cx);
-                                return;
-                            }
-                            if handle_text_input_key(&mut this.edit_role_name, ev) {
-                                this.rename_selected_role(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }),
-                    )))
+                        })),
+                );
+            }
+
+            let mut editor = div()
+                .p(px(14.0))
+                .rounded(px(10.0))
+                .bg(rgb(BG_DARKER))
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .flex()
+                .flex_col()
+                .gap(px(14.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .rounded_full()
+                                        .bg(rgb(selected_color)),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(format!("Editar Cargo: {}", selected_role.name)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("srv-save-role-btn")
+                                .h(px(34.0))
+                                .px(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(SPEAKING_GREEN))
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !this.is_saving_role {
+                                        this.save_selected_role(cx);
+                                    }
+                                }))
+                                .child(if self.is_saving_role {
+                                    "Salvando..."
+                                } else {
+                                    "Salvar Cargo"
+                                }),
+                        ),
+                );
+
+            // Name input
+            editor = editor.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .id("srv-rename-role-btn")
-                            .h(px(38.0))
-                            .px(px(14.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(SPEAKING_GREEN))
-                            .text_color(rgb(TEXT_PRIMARY))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
+                            .child("NOME DO CARGO"),
+                    )
+                    .child(if is_everyone {
+                        div()
+                            .h(px(38.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKEST))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rename_selected_role(cx);
-                            }))
-                            .child("Salvar Nome"),
+                            .text_sm()
+                            .text_color(rgb(TEXT_MUTED))
+                            .child("@everyone (cargo padrão não pode ser renomeado)")
+                    } else {
+                        render_input_box(
+                            "srv-edit-role-input",
+                            &self.edit_role_name,
+                            "Nome do cargo",
+                            self.input_focus.clone(),
+                            input_focused && self.active_input == ActiveInput::EditRoleName,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::EditRoleName;
+                                cx.notify();
+                            }),
+                            cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                if ev.keystroke.key == "escape" {
+                                    this.close(cx);
+                                    return;
+                                }
+                                if handle_input_with_clipboard(&mut this.edit_role_name, ev, cx) {
+                                    this.save_selected_role(cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }),
+                        )
+                    }),
+            );
+
+            // Color swatches
+            editor = editor.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("COR DO CARGO"),
+                    )
+                    .child(edit_swatches),
+            );
+
+            // Hoist & Mentionable toggles
+            editor = editor.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKEST))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Exibir separadamente"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_xs()
+                                            .child("Exibir membros deste cargo em categoria própria na lista lateral."),
+                                    ),
+                            )
+                            .child(
+                                render_toggle_pill(
+                                    "srv-role-hoist-toggle",
+                                    self.edit_role_hoist,
+                                    is_everyone,
+                                )
+                                .when(!is_everyone, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.edit_role_hoist = !this.edit_role_hoist;
+                                        cx.notify();
+                                    }))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKEST))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Permitir menção"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_xs()
+                                            .child("Permite que membros usem @cargo no chat para notificar todos."),
+                                    ),
+                            )
+                            .child(
+                                render_toggle_pill(
+                                    "srv-role-mentionable-toggle",
+                                    self.edit_role_mentionable,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.edit_role_mentionable = !this.edit_role_mentionable;
+                                    cx.notify();
+                                })),
+                            ),
                     ),
             );
+
+            // Permissions list
+            let mut perms_section = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("PERMISSÕES"),
+                        )
+                        .when(self.edit_role_permissions != 0 && !is_everyone, |d| {
+                            d.child(
+                                div()
+                                    .id("srv-clear-role-perms")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(BG_DARKEST))
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.edit_role_permissions = 0;
+                                        cx.notify();
+                                    }))
+                                    .child("Limpar Permissões"),
+                            )
+                        }),
+                );
+
+            for (category, perms) in PERMISSION_GROUPS {
+                let mut cat_box = div().flex().flex_col().gap(px(6.0)).child(
+                    div()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .pt(px(4.0))
+                        .child(*category),
+                );
+                for (flag, perm_name, perm_desc) in *perms {
+                    let flag_val = *flag;
+                    let checked = is_admin || (self.edit_role_permissions & flag_val) != 0;
+                    let locked_by_admin = is_admin && flag_val != PERM_ADMINISTRATOR;
+                    cat_box = cat_box.child(
+                        div()
+                            .id(SharedString::from(format!("srv-perm-row-{flag_val}")))
+                            .p(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(BG_DARKEST))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .when(!locked_by_admin, |d| {
+                                d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                                    this.edit_role_permissions ^= flag_val;
+                                    cx.notify();
+                                }))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(*perm_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_xs()
+                                            .child(*perm_desc),
+                                    ),
+                            )
+                            .child(render_toggle_pill(
+                                format!("srv-perm-toggle-{flag_val}"),
+                                checked,
+                                locked_by_admin,
+                            )),
+                    );
+                }
+                perms_section = perms_section.child(cat_box);
+            }
+
+            editor = editor.child(perms_section).child(
+                div().flex().justify_end().child(
+                    div()
+                        .id("srv-save-role-btn-bottom")
+                        .h(px(36.0))
+                        .px(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(SPEAKING_GREEN))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.is_saving_role {
+                                this.save_selected_role(cx);
+                            }
+                        }))
+                        .child(if self.is_saving_role {
+                            "Salvando..."
+                        } else {
+                            "Salvar Cargo"
+                        }),
+                ),
+            );
+
+            container = container.child(editor);
         }
 
         container
@@ -1743,10 +2682,27 @@ impl ServerSettingsModal {
     ) -> Div {
         let input_focused = self.input_focus.is_focused(window);
         let q = self.member_search.trim().to_lowercase();
+        let everyone_id = guild
+            .roles
+            .iter()
+            .find(|r| r.name == "@everyone")
+            .map(|r| r.id.as_str());
         let filtered: Vec<&User> = guild
             .members
             .iter()
             .filter(|m| {
+                if let Some(ref role_id) = self.member_role_filter {
+                    let is_everyone_filter = everyone_id == Some(role_id.as_str());
+                    if !is_everyone_filter {
+                        let has_role = m
+                            .roles
+                            .as_ref()
+                            .is_some_and(|rs| rs.iter().any(|r| r.id == *role_id));
+                        if !has_role {
+                            return false;
+                        }
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
@@ -1755,8 +2711,71 @@ impl ServerSettingsModal {
             })
             .collect();
 
+        let mut role_filter_bar = div().flex().flex_wrap().items_center().gap(px(6.0)).child(
+            div()
+                .id("srv-member-role-filter-all")
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded_full()
+                .bg(if self.member_role_filter.is_none() {
+                    rgb(BRAND)
+                } else {
+                    rgb(BG_DARKER)
+                })
+                .border_1()
+                .border_color(rgba(BORDER_SUBTLE))
+                .text_color(if self.member_role_filter.is_none() {
+                    rgb(TEXT_PRIMARY)
+                } else {
+                    rgb(TEXT_SECONDARY)
+                })
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.member_role_filter = None;
+                    cx.notify();
+                }))
+                .child("Todos"),
+        );
+
+        let mut sorted_roles = guild.roles.clone();
+        sorted_roles.sort_by(|a, b| b.position.cmp(&a.position));
+        for role in sorted_roles {
+            let rid = role.id.clone();
+            let active = self.member_role_filter.as_deref() == Some(rid.as_str());
+            let color_hex = parse_hex_color(&role.color, TEXT_MUTED);
+            role_filter_bar = role_filter_bar.child(
+                div()
+                    .id(SharedString::from(format!("srv-member-role-filter-{}", role.id)))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(if active { rgb(BRAND) } else { rgb(BG_DARKER) })
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .text_color(if active {
+                        rgb(TEXT_PRIMARY)
+                    } else {
+                        rgb(TEXT_SECONDARY)
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.member_role_filter = if active { None } else { Some(rid.clone()) };
+                        cx.notify();
+                    }))
+                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(rgb(color_hex)))
+                    .child(role.name),
+            );
+        }
+
         let mut list = div().flex().flex_col().gap(px(8.0));
-        for member in filtered {
+        for member in &filtered {
             let display = member
                 .display_name
                 .as_deref()
@@ -1768,7 +2787,21 @@ impl ServerSettingsModal {
 
             let mut badges = div().flex().items_center().gap(px(6.0));
             if is_owner {
-                badges = badges.child(pill_badge("👑 Dono", BRAND, TEXT_PRIMARY));
+                badges = badges.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(rgb(BRAND))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(svg_icon("icons/crown.svg", 11.0, rgb(TEXT_PRIMARY)))
+                        .child("Dono"),
+                );
             }
             if let Some(ref roles) = member.roles {
                 for r in roles.iter().take(3) {
@@ -1779,9 +2812,9 @@ impl ServerSettingsModal {
 
             let mut actions = div().flex().items_center().gap(px(6.0));
             if !is_owner && !is_self {
-                let m_mute = member.clone();
-                let m_kick = member.clone();
-                let m_ban = member.clone();
+                let m_mute = (*member).clone();
+                let m_kick = (*member).clone();
+                let m_ban = (*member).clone();
 
                 actions = actions
                     .child(
@@ -1796,7 +2829,9 @@ impl ServerSettingsModal {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_member_moderation(m_mute.clone(), "mute", cx);
+                                this.mute_target = Some(m_mute.clone());
+                                this.mute_duration_secs = 900;
+                                cx.notify();
                             }))
                             .child("Silenciar"),
                     )
@@ -1893,6 +2928,18 @@ impl ServerSettingsModal {
             );
         }
 
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BG_DARKER))
+                    .text_color(rgb(TEXT_MUTED))
+                    .text_sm()
+                    .child("Nenhum membro encontrado com os filtros atuais."),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1918,20 +2965,26 @@ impl ServerSettingsModal {
                                 this.close(cx);
                                 return;
                             }
-                            handle_text_input_key(&mut this.member_search, ev);
+                            handle_input_with_clipboard(&mut this.member_search, ev, cx);
                             cx.notify();
                         }),
                     )))
                     .child(pill_badge(
-                        format!("{} membros", guild.members.len()),
+                        format!("{}/{} membros", filtered.len(), guild.members.len()),
                         BG_DARKER,
                         TEXT_SECONDARY,
                     )),
             )
+            .child(role_filter_bar)
             .child(list)
     }
 
-    fn render_convites_tab(&self, base_url: &str, cx: &mut Context<Self>) -> Div {
+    fn render_convites_tab(
+        &self,
+        base_url: &str,
+        streamer_mode: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut container = div()
             .flex()
             .flex_col()
@@ -1960,12 +3013,14 @@ impl ServerSettingsModal {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BRAND_HOVER)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.create_invite_now(cx);
                             }))
-                            .child("+ Gerar Novo Convite"),
+                            .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
+                            .child("Gerar Novo Convite"),
                     ),
             );
 
@@ -1993,7 +3048,12 @@ impl ServerSettingsModal {
         let mut list = div().flex().flex_col().gap(px(8.0));
         for inv in &self.invites {
             let full_url = format_invite_url(base_url, &inv.code);
-            let url_copy = full_url.clone();
+            let display_url = if streamer_mode {
+                format_invite_url(base_url, "••••••••••")
+            } else {
+                full_url.clone()
+            };
+            let url_copy = full_url;
             let code_copy = inv.code.clone();
             let code_del = inv.code.clone();
             let copied = self.copied_invite_code.as_deref() == Some(inv.code.as_str());
@@ -2028,7 +3088,7 @@ impl ServerSettingsModal {
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .text_sm()
                                     .font_weight(FontWeight::BOLD)
-                                    .child(full_url),
+                                    .child(display_url),
                             )
                             .child(
                                 div()
@@ -2056,6 +3116,9 @@ impl ServerSettingsModal {
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
@@ -2064,6 +3127,11 @@ impl ServerSettingsModal {
                                         this.copied_invite_code = Some(code_copy.clone());
                                         cx.notify();
                                     }))
+                                    .child(svg_icon(
+                                        if copied { "icons/check.svg" } else { "icons/copy.svg" },
+                                        12.0,
+                                        rgb(TEXT_PRIMARY),
+                                    ))
                                     .child(if copied { "Copiado!" } else { "Copiar" }),
                             )
                             .child(
@@ -2075,11 +3143,15 @@ impl ServerSettingsModal {
                                     .bg(rgba(0xda373c22))
                                     .text_color(rgb(DND_RED))
                                     .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.revoke_invite(code_del.clone(), cx);
                                     }))
+                                    .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
                                     .child("Revogar"),
                             ),
                     ),
@@ -2093,6 +3165,22 @@ impl ServerSettingsModal {
     fn render_emojis_tab(&self, base_url: &str, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let input_focused = self.input_focus.is_focused(window);
 
+        let header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .text_xs()
+                    .child("Adicione até 50 emojis exclusivos para usar no chat com :nome:."),
+            )
+            .child(pill_badge(
+                format!("{}/50", self.emojis.len()),
+                BG_DARKER,
+                TEXT_SECONDARY,
+            ));
+
         let add_bar = div()
             .p(px(12.0))
             .rounded(px(10.0))
@@ -2102,7 +3190,7 @@ impl ServerSettingsModal {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(div().w(px(160.0)).child(render_input_box(
+            .child(div().w(px(140.0)).child(render_input_box(
                 "srv-emoji-name",
                 &self.new_emoji_name,
                 "nome_emoji",
@@ -2117,7 +3205,7 @@ impl ServerSettingsModal {
                         this.close(cx);
                         return;
                     }
-                    if handle_text_input_key(&mut this.new_emoji_name, ev) {
+                    if handle_input_with_clipboard(&mut this.new_emoji_name, ev, cx) {
                         this.create_emoji(cx);
                     } else {
                         cx.notify();
@@ -2139,13 +3227,39 @@ impl ServerSettingsModal {
                         this.close(cx);
                         return;
                     }
-                    if handle_text_input_key(&mut this.new_emoji_url, ev) {
+                    if handle_input_with_clipboard(&mut this.new_emoji_url, ev, cx) {
                         this.create_emoji(cx);
                     } else {
                         cx.notify();
                     }
                 }),
             )))
+            .child(
+                div()
+                    .id("srv-pick-emoji-btn")
+                    .h(px(38.0))
+                    .px(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BG_ELEVATED))
+                    .text_color(rgb(TEXT_PRIMARY))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.is_uploading_emoji {
+                            this.pick_and_upload_image(UploadTarget::Emoji, cx);
+                        }
+                    }))
+                    .child(if self.is_uploading_emoji {
+                        "Enviando..."
+                    } else {
+                        "Arquivo"
+                    }),
+            )
             .child(
                 div()
                     .id("srv-add-emoji-btn")
@@ -2159,11 +3273,13 @@ impl ServerSettingsModal {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(5.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(BRAND_HOVER)))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.create_emoji(cx);
                     }))
+                    .child(svg_icon("icons/plus.svg", 13.0, rgb(TEXT_PRIMARY)))
                     .child("Adicionar"),
             );
 
@@ -2228,18 +3344,28 @@ impl ServerSettingsModal {
                                 .bg(rgba(0xda373c22))
                                 .text_color(rgb(DND_RED))
                                 .text_xs()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(DND_RED)).text_color(rgb(TEXT_PRIMARY)))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.delete_emoji(eid.clone(), cx);
                                 }))
+                                .child(svg_icon("icons/trash-2.svg", 12.0, rgb(DND_RED)))
                                 .child("Remover"),
                         ),
                 );
             }
         }
 
-        div().flex().flex_col().gap(px(12.0)).child(add_bar).child(list)
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(header_row)
+            .child(add_bar)
+            .child(list)
     }
 
     fn render_auditoria_tab(&self, cx: &mut Context<Self>) -> Div {
@@ -2289,12 +3415,16 @@ impl ServerSettingsModal {
                             .bg(rgb(BG_DARKER))
                             .text_color(rgb(TEXT_SECONDARY))
                             .text_xs()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_audit_logs(cx);
                             }))
-                            .child("↻ Atualizar"),
+                            .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                            .child("Atualizar"),
                     ),
             );
 
@@ -2376,7 +3506,7 @@ impl ServerSettingsModal {
 
 impl Render for ServerSettingsModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (base_url, my_id) = {
+        let (base_url, my_id, streamer_mode) = {
             let b = self.bridge.read(cx);
             (
                 b.base_url.clone(),
@@ -2385,6 +3515,7 @@ impl Render for ServerSettingsModal {
                     .as_ref()
                     .map(|u| u.id.clone())
                     .unwrap_or_default(),
+                b.is_streamer_mode(),
             )
         };
         let guild = self.current_guild(cx);
@@ -2419,7 +3550,9 @@ impl Render for ServerSettingsModal {
             (ServerSettingsTab::Membros, Some(g)) => {
                 self.render_membros_tab(g, &my_id, window, cx)
             }
-            (ServerSettingsTab::Convites, Some(_)) => self.render_convites_tab(&base_url, cx),
+            (ServerSettingsTab::Convites, Some(_)) => {
+                self.render_convites_tab(&base_url, streamer_mode, cx)
+            }
             (ServerSettingsTab::Emojis, Some(_)) => self.render_emojis_tab(&base_url, window, cx),
             (ServerSettingsTab::Auditoria, Some(_)) => self.render_auditoria_tab(cx),
         };
@@ -2462,7 +3595,7 @@ impl Render for ServerSettingsModal {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close(cx);
                             }))
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
                     ),
             );
 
@@ -2497,9 +3630,10 @@ impl Render for ServerSettingsModal {
                 .child(content_body),
         );
 
-        let card = div()
+        let mut card = div()
             .id("srv-settings-card")
             .track_focus(&self.modal_focus)
+            .relative()
             .w(px(900.0))
             .max_w(px(960.0))
             .h(px(620.0))
@@ -2512,36 +3646,203 @@ impl Render for ServerSettingsModal {
             .flex_row()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.confirm_dialog.is_none() {
-                    this.close(cx);
-                } else if let Some(buf) = this.active_input_buf_mut() {
-                    handle_text_input_key(buf, ev);
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if this.mute_target.is_some() {
+                        this.mute_target = None;
+                        cx.notify();
+                    } else if this.confirm_dialog.is_none() {
+                        this.close(cx);
+                    }
+                } else if this.confirm_dialog.is_none() && this.mute_target.is_none() {
+                    if let Some(buf) = this.active_input_buf_mut() {
+                        handle_input_with_clipboard(buf, ev, cx);
+                        cx.notify();
+                    }
                 }
             }))
             .child(self.render_sidebar_nav(&guild_name, cx))
             .child(right_pane);
 
-        let mut overlay = div()
-            .id("srv-settings-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x0000009e))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.confirm_dialog.is_none() {
-                    this.close(cx);
-                }
-            }))
-            .child(card);
+        if let Some(ref target) = self.mute_target {
+            let member = target.clone();
+            let username = member.username.clone();
+            let selected_secs = self.mute_duration_secs;
 
-        if let Some(ref dialog) = self.confirm_dialog {
-            overlay = overlay.child(dialog.clone());
+            let mut duration_grid = div().flex().flex_wrap().gap(px(8.0));
+            for (label, secs) in MUTE_DURATIONS {
+                let secs_val = *secs;
+                let selected = selected_secs == secs_val;
+                let is_perm = secs_val < 0;
+                duration_grid = duration_grid.child(
+                    div()
+                        .id(SharedString::from(format!("srv-mute-dur-{secs_val}")))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if selected {
+                            if is_perm {
+                                rgb(DND_RED)
+                            } else {
+                                rgb(BRAND)
+                            }
+                        } else {
+                            rgb(BG_DARKER)
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            rgb(TEXT_PRIMARY)
+                        } else {
+                            rgba(BORDER_SUBTLE)
+                        })
+                        .text_color(if is_perm && !selected {
+                            rgb(DND_RED)
+                        } else {
+                            rgb(TEXT_PRIMARY)
+                        })
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.mute_duration_secs = secs_val;
+                            cx.notify();
+                        }))
+                        .child(*label),
+                );
+            }
+
+            let mute_overlay = div()
+                .id("srv-mute-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x0000009e))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.mute_target = None;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("srv-mute-card")
+                        .w(px(400.0))
+                        .p(px(20.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(BG_DARK))
+                        .border_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_base()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(format!("Silenciar @{username}")),
+                                )
+                                .child(
+                                    div()
+                                        .id("srv-mute-close")
+                                        .w(px(28.0))
+                                        .h(px(28.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(BG_HOVER)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mute_target = None;
+                                            cx.notify();
+                                        }))
+                                        .child(svg_icon("icons/x.svg", 14.0, rgb(TEXT_MUTED))),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_MUTED))
+                                .text_xs()
+                                .child("Escolha a duração do silenciamento:"),
+                        )
+                        .child(duration_grid)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("srv-mute-cancel")
+                                        .h(px(36.0))
+                                        .px(px(14.0))
+                                        .rounded(px(8.0))
+                                        .bg(rgb(BG_DARKER))
+                                        .text_color(rgb(TEXT_SECONDARY))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.mute_target = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancelar"),
+                                )
+                                .child(
+                                    div()
+                                        .id("srv-mute-confirm")
+                                        .h(px(36.0))
+                                        .px(px(16.0))
+                                        .rounded(px(8.0))
+                                        .bg(if selected_secs == 0 {
+                                            rgb(SPEAKING_GREEN)
+                                        } else {
+                                            rgb(DND_RED)
+                                        })
+                                        .text_color(rgb(TEXT_PRIMARY))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let m = member.clone();
+                                            let dur = this.mute_duration_secs;
+                                            this.mute_target = None;
+                                            this.execute_mute_member(&m, dur, cx);
+                                        }))
+                                        .child(if selected_secs == 0 {
+                                            "Remover Mute"
+                                        } else {
+                                            "Confirmar"
+                                        }),
+                                ),
+                        ),
+                );
+            card = card.child(mute_overlay);
         }
 
-        overlay
+        if let Some(ref dialog) = self.confirm_dialog {
+            card = card.child(dialog.clone());
+        }
+
+        card
     }
 }
 
@@ -2549,9 +3850,19 @@ impl Render for ServerSettingsModal {
 // CreateServerModal
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreateServerTab {
+    Create,
+    Join,
+}
+
 pub struct CreateServerModal {
     bridge: Entity<AppBridge>,
+    mode: CreateServerTab,
     name_input: String,
+    invite_input: String,
+    is_joining: bool,
+    local_error: Option<String>,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -2567,15 +3878,77 @@ impl CreateServerModal {
         let _sub = cx.observe(&bridge, |_, _, cx| cx.notify());
         Self {
             bridge,
+            mode: CreateServerTab::Create,
             name_input: String::new(),
+            invite_input: String::new(),
+            is_joining: false,
+            local_error: None,
             focus: cx.focus_handle(),
             _sub,
         }
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    fn submit_create(&mut self, cx: &mut Context<Self>) {
+        self.local_error = None;
         let name = self.name_input.clone();
         self.bridge.update(cx, |b, cx| b.create_guild(name, cx));
+    }
+
+    fn submit_join(&mut self, cx: &mut Context<Self>) {
+        if self.is_joining {
+            return;
+        }
+        let code = extract_invite_code(&self.invite_input);
+        if code.is_empty() {
+            self.local_error = Some("Informe o código ou link do convite.".to_string());
+            cx.notify();
+            return;
+        }
+        self.local_error = None;
+        self.is_joining = true;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+
+        let task = rt.spawn(async move {
+            let guild_id = core
+                .api()
+                .join_invite(&code)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<String, String>(guild_id)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_joining = false;
+                match res {
+                    Ok(Ok(guild_id)) => {
+                        modal.bridge.update(cx, |b, cx| {
+                            b.modal_error = None;
+                            b.refresh_snapshot(cx);
+                            if !guild_id.is_empty() {
+                                b.select_guild(guild_id, cx);
+                            }
+                            b.close_modal(cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        modal.local_error = Some(err);
+                    }
+                    Err(err) => {
+                        modal.local_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close(&self, cx: &mut Context<Self>) {
@@ -2585,12 +3958,14 @@ impl CreateServerModal {
 
 impl Render for CreateServerModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let modal_err = self.bridge.read(cx).modal_error.clone();
+        let modal_err = self.local_error.clone().or_else(|| self.bridge.read(cx).modal_error.clone());
         let focused = self.focus.is_focused(window);
+        let is_create = self.mode == CreateServerTab::Create;
 
         let mut card = div()
             .id("create-server-card")
-            .w(px(420.0))
+            .track_focus(&self.focus)
+            .w(px(440.0))
             .p(px(20.0))
             .rounded(px(12.0))
             .bg(rgb(BG_DARK))
@@ -2600,6 +3975,11 @@ impl Render for CreateServerModal {
             .flex_col()
             .gap(px(14.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.close(cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -2610,7 +3990,11 @@ impl Render for CreateServerModal {
                             .text_color(rgb(TEXT_PRIMARY))
                             .text_base()
                             .font_weight(FontWeight::BOLD)
-                            .child("Criar Servidor"),
+                            .child(if is_create {
+                                "Criar Servidor"
+                            } else {
+                                "Entrar com Convite"
+                            }),
                     )
                     .child(
                         div()
@@ -2625,51 +4009,158 @@ impl Render for CreateServerModal {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
                     ),
             )
             .child(
                 div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .text_xs()
-                    .child("Dê um nome ao seu novo servidor ZeroVC."),
-            )
-            .child(render_input_box(
-                "create-server-input",
-                &self.name_input,
-                "Nome do servidor",
-                self.focus.clone(),
-                focused,
-                |_, _, _| {},
-                cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                    if ev.keystroke.key == "escape" {
-                        this.close(cx);
-                        return;
-                    }
-                    if handle_text_input_key(&mut this.name_input, ev) {
-                        this.submit(cx);
-                    } else {
-                        cx.notify();
-                    }
-                }),
-            ))
-            .child(
-                div()
-                    .id("create-server-submit")
-                    .h(px(38.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(BRAND))
-                    .text_color(rgb(TEXT_PRIMARY))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
-                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-                    .child("Criar Servidor"),
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("create-server-tab-create")
+                            .flex_1()
+                            .h(px(34.0))
+                            .rounded(px(8.0))
+                            .bg(if is_create { rgb(BRAND) } else { rgb(BG_DARKER) })
+                            .text_color(if is_create {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mode = CreateServerTab::Create;
+                                this.local_error = None;
+                                cx.notify();
+                            }))
+                            .child("Criar Servidor"),
+                    )
+                    .child(
+                        div()
+                            .id("create-server-tab-join")
+                            .flex_1()
+                            .h(px(34.0))
+                            .rounded(px(8.0))
+                            .bg(if !is_create { rgb(BRAND) } else { rgb(BG_DARKER) })
+                            .text_color(if !is_create {
+                                rgb(TEXT_PRIMARY)
+                            } else {
+                                rgb(TEXT_SECONDARY)
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mode = CreateServerTab::Join;
+                                this.local_error = None;
+                                cx.notify();
+                            }))
+                            .child("Entrar com Convite"),
+                    ),
             );
+
+        if is_create {
+            card = card
+                .child(
+                    div()
+                        .text_color(rgb(TEXT_MUTED))
+                        .text_xs()
+                        .child("Dê um nome ao seu novo servidor ZeroVC."),
+                )
+                .child(render_input_box(
+                    "create-server-input",
+                    &self.name_input,
+                    "Nome do servidor",
+                    self.focus.clone(),
+                    focused,
+                    |_, _, _| {},
+                    cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.close(cx);
+                            return;
+                        }
+                        if handle_input_with_clipboard(&mut this.name_input, ev, cx) {
+                            this.submit_create(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("create-server-submit")
+                        .h(px(38.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(BRAND))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx)))
+                        .child("Criar Servidor"),
+                );
+        } else {
+            card = card
+                .child(
+                    div()
+                        .text_color(rgb(TEXT_MUTED))
+                        .text_xs()
+                        .child("Cole um código ou link de convite (ex: https://.../invite/abc123)."),
+                )
+                .child(render_input_box(
+                    "join-server-input",
+                    &self.invite_input,
+                    "Código ou URL do convite",
+                    self.focus.clone(),
+                    focused,
+                    |_, _, _| {},
+                    cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.close(cx);
+                            return;
+                        }
+                        if handle_input_with_clipboard(&mut this.invite_input, ev, cx) {
+                            this.submit_join(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .child(
+                    div()
+                        .id("join-server-submit")
+                        .h(px(38.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(SPEAKING_GREEN))
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|this, _, _, cx| this.submit_join(cx)))
+                        .child(if self.is_joining {
+                            "Entrando..."
+                        } else {
+                            "Entrar no Servidor"
+                        }),
+                );
+        }
 
         if let Some(err) = modal_err {
             card = card.child(
@@ -2683,16 +4174,7 @@ impl Render for CreateServerModal {
             );
         }
 
-        div()
-            .id("create-server-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000099))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(card)
+        card
     }
 }
 
@@ -2705,6 +4187,9 @@ pub struct CreateChannelModal {
     guild_id: String,
     channel_type: ChannelType,
     name_input: String,
+    is_private: bool,
+    is_submitting: bool,
+    local_error: Option<String>,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -2723,6 +4208,9 @@ impl CreateChannelModal {
             guild_id,
             channel_type: ChannelType::Text,
             name_input: String::new(),
+            is_private: false,
+            is_submitting: false,
+            local_error: None,
             focus: cx.focus_handle(),
             _sub,
         }
@@ -2734,6 +4222,9 @@ impl CreateChannelModal {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_submitting {
+            return;
+        }
         let gid = if self.guild_id.is_empty() {
             self.bridge
                 .read(cx)
@@ -2745,8 +4236,74 @@ impl CreateChannelModal {
         };
         let name = self.name_input.clone();
         let ctype = self.channel_type;
-        self.bridge
-            .update(cx, |b, cx| b.create_channel(gid, name, ctype, cx));
+
+        if !self.is_private {
+            self.local_error = None;
+            self.bridge
+                .update(cx, |b, cx| b.create_channel(gid, name, ctype, cx));
+            return;
+        }
+
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.local_error = Some("Informe o nome do canal.".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.local_error = None;
+        self.is_submitting = true;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+
+        let task = rt.spawn(async move {
+            let ch = core
+                .api()
+                .create_channel(&gid, &trimmed, ctype, None, None)
+                .await
+                .map_err(|e| e.to_string())?;
+            let updated = core
+                .api()
+                .update_channel(&ch.id, &json!({ "is_private": true }))
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<_, String>((gid, updated))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_submitting = false;
+                match res {
+                    Ok(Ok((guild_id, ch))) => {
+                        modal.bridge.update(cx, |b, cx| {
+                            b.active_modal = None;
+                            b.modal_error = None;
+                            if ch.channel_type == ChannelType::Text {
+                                b.active_view = ActiveView::GuildChannel {
+                                    guild_id,
+                                    channel_id: ch.id,
+                                };
+                            }
+                            b.refresh_snapshot(cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        modal.local_error = Some(err);
+                    }
+                    Err(err) => {
+                        modal.local_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close(&self, cx: &mut Context<Self>) {
@@ -2756,12 +4313,13 @@ impl CreateChannelModal {
 
 impl Render for CreateChannelModal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let modal_err = self.bridge.read(cx).modal_error.clone();
+        let modal_err = self.local_error.clone().or_else(|| self.bridge.read(cx).modal_error.clone());
         let focused = self.focus.is_focused(window);
         let is_voice = self.channel_type == ChannelType::Voice;
 
         let mut card = div()
             .id("create-channel-card")
+            .track_focus(&self.focus)
             .w(px(420.0))
             .p(px(20.0))
             .rounded(px(12.0))
@@ -2772,6 +4330,11 @@ impl Render for CreateChannelModal {
             .flex_col()
             .gap(px(14.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.close(cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -2797,7 +4360,7 @@ impl Render for CreateChannelModal {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
                     ),
             )
             .child(
@@ -2821,12 +4384,14 @@ impl Render for CreateChannelModal {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.channel_type = ChannelType::Text;
                                 cx.notify();
                             }))
-                            .child("# Texto"),
+                            .child(svg_icon("icons/hash.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child("Texto"),
                     )
                     .child(
                         div()
@@ -2845,12 +4410,14 @@ impl Render for CreateChannelModal {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.channel_type = ChannelType::Voice;
                                 cx.notify();
                             }))
-                            .child("🔊 Voz"),
+                            .child(svg_icon("icons/volume.svg", 14.0, rgb(TEXT_PRIMARY)))
+                            .child("Voz"),
                     ),
             )
             .child(render_input_box(
@@ -2865,13 +4432,63 @@ impl Render for CreateChannelModal {
                         this.close(cx);
                         return;
                     }
-                    if handle_text_input_key(&mut this.name_input, ev) {
+                    if handle_input_with_clipboard(&mut this.name_input, ev, cx) {
                         this.submit(cx);
                     } else {
                         cx.notify();
                     }
                 }),
             ))
+            .child(
+                div()
+                    .id("create-ch-private-row")
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(BG_DARKER))
+                    .border_1()
+                    .border_color(rgba(BORDER_SUBTLE))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.is_private = !this.is_private;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(svg_icon("icons/lock.svg", 15.0, rgb(TEXT_SECONDARY)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Canal Privado"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(TEXT_MUTED))
+                                            .text_xs()
+                                            .child("Apenas cargos autorizados poderão acessar."),
+                                    ),
+                            ),
+                    )
+                    .child(render_toggle_pill(
+                        "create-ch-private-toggle",
+                        self.is_private,
+                        false,
+                    )),
+            )
             .child(
                 div()
                     .id("create-channel-submit")
@@ -2887,7 +4504,11 @@ impl Render for CreateChannelModal {
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(BRAND_HOVER)))
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
-                    .child("Criar Canal"),
+                    .child(if self.is_submitting {
+                        "Criando..."
+                    } else {
+                        "Criar Canal"
+                    }),
             );
 
         if let Some(err) = modal_err {
@@ -2902,16 +4523,7 @@ impl Render for CreateChannelModal {
             );
         }
 
-        div()
-            .id("create-channel-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000099))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(card)
+        card
     }
 }
 
@@ -2922,7 +4534,8 @@ impl Render for CreateChannelModal {
 pub struct InviteModal {
     bridge: Entity<AppBridge>,
     guild_id: String,
-    copied: bool,
+    copied_url: bool,
+    copied_code: bool,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -2945,7 +4558,8 @@ impl InviteModal {
         Self {
             bridge,
             guild_id,
-            copied: false,
+            copied_url: false,
+            copied_code: false,
             focus: cx.focus_handle(),
             _sub,
         }
@@ -2954,7 +4568,8 @@ impl InviteModal {
     #[allow(dead_code)]
     pub fn set_guild_id(&mut self, guild_id: String, cx: &mut Context<Self>) {
         self.guild_id = guild_id.clone();
-        self.copied = false;
+        self.copied_url = false;
+        self.copied_code = false;
         self.bridge.update(cx, |b, cx| {
             if b.invite_code_preview.is_none() && !guild_id.is_empty() {
                 b.generate_invite(guild_id, cx);
@@ -2967,7 +4582,8 @@ impl InviteModal {
     }
 
     fn generate_new(&mut self, cx: &mut Context<Self>) {
-        self.copied = false;
+        self.copied_url = false;
+        self.copied_code = false;
         let gid = if self.guild_id.is_empty() {
             self.bridge
                 .read(cx)
@@ -2983,7 +4599,7 @@ impl InviteModal {
 
 impl Render for InviteModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (base_url, invite_code, modal_err, guild_name) = {
+        let (base_url, invite_code, modal_err, guild_name, streamer_mode) = {
             let b = self.bridge.read(cx);
             (
                 b.base_url.clone(),
@@ -2992,13 +4608,14 @@ impl Render for InviteModal {
                 b.active_guild()
                     .map(|g| g.name.clone())
                     .unwrap_or_else(|| "Servidor".to_string()),
+                b.is_streamer_mode(),
             )
         };
 
         let mut card = div()
             .id("invite-modal-card")
             .track_focus(&self.focus)
-            .w(px(440.0))
+            .w(px(460.0))
             .p(px(20.0))
             .rounded(px(12.0))
             .bg(rgb(BG_DARK))
@@ -3038,71 +4655,166 @@ impl Render for InviteModal {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                            .child("✕"),
+                            .child(svg_icon("icons/x.svg", 15.0, rgb(TEXT_MUTED))),
                     ),
             )
             .child(
                 div()
                     .text_color(rgb(TEXT_MUTED))
                     .text_xs()
-                    .child("Envie este link de convite para convidar amigos ao servidor."),
+                    .child("Envie o código ou link de convite para convidar amigos ao servidor."),
             );
 
         if let Some(code) = invite_code {
             let invite_url = format_invite_url(&base_url, &code);
-            let url_for_copy = invite_url.clone();
-            let copied = self.copied;
+            let display_code = if streamer_mode {
+                "••••••••••".to_string()
+            } else {
+                code.clone()
+            };
+            let display_url = if streamer_mode {
+                format_invite_url(&base_url, "••••••••••")
+            } else {
+                invite_url.clone()
+            };
+            let code_for_copy = code;
+            let url_for_copy = invite_url;
+            let copied_code = self.copied_code;
+            let copied_url = self.copied_url;
 
-            card = card.child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(BG_DARKEST))
-                    .border_1()
-                    .border_color(if copied {
-                        rgb(SPEAKING_GREEN)
-                    } else {
-                        rgba(BORDER_SUBTLE)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .overflow_hidden()
-                            .child(invite_url),
-                    )
-                    .child(
-                        div()
-                            .id("invite-copy-btn")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(6.0))
-                            .bg(if copied {
-                                rgb(SPEAKING_GREEN)
-                            } else {
-                                rgb(BRAND)
-                            })
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    url_for_copy.clone(),
-                                ));
-                                this.copied = true;
-                                cx.notify();
-                            }))
-                            .child(if copied { "Copiado!" } else { "Copiar" }),
-                    ),
-            );
+            card = card
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(BG_DARKEST))
+                        .border_1()
+                        .border_color(if copied_code {
+                            rgb(SPEAKING_GREEN)
+                        } else {
+                            rgba(BORDER_SUBTLE)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_color(rgb(TEXT_MUTED))
+                                        .text_xs()
+                                        .child("Código:"),
+                                )
+                                .child(pill_badge(display_code, BG_DARKER, TEXT_PRIMARY)),
+                        )
+                        .child(
+                            div()
+                                .id("invite-copy-code-btn")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(if copied_code {
+                                    rgb(SPEAKING_GREEN)
+                                } else {
+                                    rgb(BG_ELEVATED)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        code_for_copy.clone(),
+                                    ));
+                                    this.copied_code = true;
+                                    cx.notify();
+                                }))
+                                .child(svg_icon(
+                                    if copied_code {
+                                        "icons/check.svg"
+                                    } else {
+                                        "icons/copy.svg"
+                                    },
+                                    12.0,
+                                    rgb(TEXT_PRIMARY),
+                                ))
+                                .child(if copied_code {
+                                    "Código Copiado"
+                                } else {
+                                    "Copiar Código"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(BG_DARKEST))
+                        .border_1()
+                        .border_color(if copied_url {
+                            rgb(SPEAKING_GREEN)
+                        } else {
+                            rgba(BORDER_SUBTLE)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .overflow_hidden()
+                                .child(display_url),
+                        )
+                        .child(
+                            div()
+                                .id("invite-copy-btn")
+                                .px(px(12.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(if copied_url {
+                                    rgb(SPEAKING_GREEN)
+                                } else {
+                                    rgb(BRAND)
+                                })
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        url_for_copy.clone(),
+                                    ));
+                                    this.copied_url = true;
+                                    cx.notify();
+                                }))
+                                .child(svg_icon(
+                                    if copied_url {
+                                        "icons/check.svg"
+                                    } else {
+                                        "icons/copy.svg"
+                                    },
+                                    12.0,
+                                    rgb(TEXT_PRIMARY),
+                                ))
+                                .child(if copied_url { "Copiado!" } else { "Copiar" }),
+                        ),
+                );
         } else {
             card = card.child(
                 div()
@@ -3147,16 +4859,7 @@ impl Render for InviteModal {
             );
         }
 
-        div()
-            .id("invite-modal-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x00000099))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
-            .child(card)
+        card
     }
 }
 
@@ -3164,7 +4867,6 @@ impl Render for InviteModal {
 // ImageLightboxModal
 // ============================================================================
 
-#[allow(dead_code)]
 pub struct ImageLightboxModal {
     bridge: Entity<AppBridge>,
     image_url: String,
@@ -3179,7 +4881,6 @@ impl Focusable for ImageLightboxModal {
     }
 }
 
-#[allow(dead_code)]
 impl ImageLightboxModal {
     pub fn new(
         bridge: Entity<AppBridge>,
@@ -3213,17 +4914,20 @@ impl Render for ImageLightboxModal {
             .unwrap_or_else(|| "Visualização de Imagem".to_string());
 
         div()
-            .id("image-lightbox-backdrop")
+            .id("image-lightbox-card")
             .track_focus(&self.focus)
-            .absolute()
-            .inset_0()
-            .bg(rgba(0x000000dc))
-            .p(px(28.0))
+            .max_w(px(1140.0))
+            .max_h(px(820.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .bg(rgb(BG_DARK))
+            .border_1()
+            .border_color(rgba(BORDER_SUBTLE))
             .flex()
             .flex_col()
             .items_center()
-            .justify_between()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
+            .gap(px(14.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     this.close(cx);
@@ -3235,7 +4939,7 @@ impl Render for ImageLightboxModal {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .gap(px(16.0))
                     .child(
                         div()
                             .text_color(rgb(TEXT_PRIMARY))
@@ -3257,10 +4961,13 @@ impl Render for ImageLightboxModal {
                                     .bg(if self.copied {
                                         rgb(SPEAKING_GREEN)
                                     } else {
-                                        rgb(BG_DARK)
+                                        rgb(BG_DARKER)
                                     })
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(BG_HOVER)))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3270,7 +4977,20 @@ impl Render for ImageLightboxModal {
                                         this.copied = true;
                                         cx.notify();
                                     }))
-                                    .child(if self.copied { "Link Copiado!" } else { "Copiar URL" }),
+                                    .child(svg_icon(
+                                        if self.copied {
+                                            "icons/check.svg"
+                                        } else {
+                                            "icons/copy.svg"
+                                        },
+                                        13.0,
+                                        rgb(TEXT_PRIMARY),
+                                    ))
+                                    .child(if self.copied {
+                                        "Link Copiado!"
+                                    } else {
+                                        "Copiar URL"
+                                    }),
                             )
                             .child(
                                 div()
@@ -3278,39 +4998,79 @@ impl Render for ImageLightboxModal {
                                     .px(px(12.0))
                                     .py(px(6.0))
                                     .rounded(px(6.0))
-                                    .bg(rgb(BG_DARK))
+                                    .bg(rgb(BG_DARKER))
                                     .text_color(rgb(TEXT_PRIMARY))
                                     .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(rgb(DND_RED)))
                                     .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
-                                    .child("✕ Fechar"),
+                                    .child(svg_icon("icons/x.svg", 13.0, rgb(TEXT_PRIMARY)))
+                                    .child("Fechar"),
                             ),
                     ),
             )
             .child(
                 div()
-                    .flex_1()
-                    .w_full()
-                    .py(px(16.0))
+                    .max_w_full()
+                    .max_h(px(720.0))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .overflow_hidden()
                     .child(
-                        div()
-                            .max_w_full()
-                            .max_h_full()
-                            .rounded(px(10.0))
-                            .overflow_hidden()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                img(resolved)
-                                    .max_w(px(1100.0))
-                                    .max_h(px(720.0))
-                                    .object_fit(ObjectFit::Contain),
-                            ),
+                        img(resolved)
+                            .max_w(px(1100.0))
+                            .max_h(px(700.0))
+                            .object_fit(ObjectFit::Contain),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_invite_code_strips_url_and_query() {
+        assert_eq!(extract_invite_code("AbCdEf1234"), "AbCdEf1234");
+        assert_eq!(
+            extract_invite_code("https://zerovc.app/invite/AbCdEf1234"),
+            "AbCdEf1234"
+        );
+        assert_eq!(
+            extract_invite_code("http://localhost:8080/invite/AbCdEf1234/?src=1#frag"),
+            "AbCdEf1234"
+        );
+        assert_eq!(extract_invite_code("  /invite/xyz987  "), "xyz987");
+    }
+
+    #[test]
+    fn guess_image_mime_accepts_supported_extensions() {
+        assert_eq!(guess_image_mime(Path::new("icon.PNG")), Some("image/png"));
+        assert_eq!(guess_image_mime(Path::new("banner.jpg")), Some("image/jpeg"));
+        assert_eq!(guess_image_mime(Path::new("anim.gif")), Some("image/gif"));
+        assert_eq!(guess_image_mime(Path::new("pic.webp")), Some("image/webp"));
+        assert_eq!(guess_image_mime(Path::new("script.sh")), None);
+    }
+
+    #[test]
+    fn permission_groups_have_unique_power_of_two_flags() {
+        let mut seen = 0_i64;
+        let mut count = 0usize;
+        for (_, perms) in PERMISSION_GROUPS {
+            for (flag, _, _) in *perms {
+                assert_eq!(flag.count_ones(), 1);
+                assert_eq!(seen & *flag, 0);
+                seen |= *flag;
+                count += 1;
+            }
+        }
+        assert_eq!(count, 20);
+        assert_eq!(ROLE_COLOR_PRESETS.len(), 12);
     }
 }

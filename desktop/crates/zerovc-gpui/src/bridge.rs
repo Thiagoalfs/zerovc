@@ -1,13 +1,18 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use gpui::Context;
+use gpui::{ClipboardItem, Context};
 use tokio::sync::mpsc;
-use zerovc_core::api::{FriendsListResponse, DEFAULT_SERVER_URL};
+use zerovc_core::api::{FriendsListResponse, KeyRequestPayload, DEFAULT_SERVER_URL};
 use zerovc_core::events::CoreEvent;
 use zerovc_core::state::{CoreEngine, CoreSnapshot};
-use zerovc_core::types::{ChannelType, User};
+use zerovc_core::types::{ChannelType, FavoriteGif, LinkPreview, Message, User};
 use zerovc_core::updater::{self, AvailableUpdate, UpdateProgress};
 use zerovc_media::{AudioInputConfig, DetectedActivity, MediaBridge, MediaEvent};
+use zeroize::Zeroizing;
+
+use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry, ContextMenuState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveView {
@@ -31,10 +36,21 @@ pub enum ActiveModal {
     Settings,
     ServerSettings,
     UserProfile(User),
+    UserProfileFocus(User),
     RecoveryKey,
     CreateServer,
     CreateChannel,
     Invite,
+    ImageLightbox(String),
+    ChannelSettings(String),
+    CreateDMGroup,
+    GlobalConfirm {
+        title: String,
+        message: String,
+        confirm_label: String,
+        destructive: bool,
+        action: ContextMenuAction,
+    },
 }
 
 enum BridgeSignal {
@@ -57,6 +73,7 @@ pub struct AppBridge {
     pub speaking_user_ids: Vec<String>,
     pub active_view: ActiveView,
     pub active_modal: Option<ActiveModal>,
+    pub modal_anchor: Option<(f32, f32)>,
     pub update_available: Option<AvailableUpdate>,
     pub is_updating: bool,
     pub update_progress: Option<UpdateProgress>,
@@ -66,6 +83,7 @@ pub struct AppBridge {
     pub voice_error: Option<String>,
     pub selected_guild_id: Option<String>,
     pub streamer_apps: Vec<String>,
+    pub streamer_dismissed: bool,
     pub detected_activity: Option<DetectedActivity>,
     pub blocked_users: Vec<User>,
     pub friend_action_error: Option<String>,
@@ -73,7 +91,16 @@ pub struct AppBridge {
     pub modal_error: Option<String>,
     pub invite_code_preview: Option<String>,
     pub voice_camera_on: bool,
+    pub context_menu: Option<ContextMenuState>,
+    pub show_member_list: bool,
+    pub link_previews: HashMap<String, Option<LinkPreview>>,
+    link_preview_inflight: HashSet<String>,
+    pub key_request_feedback: HashMap<String, String>,
+    pub favorite_gifs: Vec<FavoriteGif>,
+    pub pending_reply_message_id: Option<String>,
+    pub pending_edit_message_id: Option<String>,
     friends_override: Option<FriendsListResponse>,
+    voice_join_seq: Arc<AtomicU64>,
 }
 
 impl AppBridge {
@@ -222,6 +249,7 @@ impl AppBridge {
             speaking_user_ids: Vec::new(),
             active_view: ActiveView::Home,
             active_modal: None,
+            modal_anchor: None,
             update_available: None,
             is_updating: false,
             update_progress: None,
@@ -231,6 +259,7 @@ impl AppBridge {
             voice_error: None,
             selected_guild_id: None,
             streamer_apps: Vec::new(),
+            streamer_dismissed: false,
             detected_activity: None,
             blocked_users: Vec::new(),
             friend_action_error: None,
@@ -238,7 +267,16 @@ impl AppBridge {
             modal_error: None,
             invite_code_preview: None,
             voice_camera_on: false,
+            context_menu: None,
+            show_member_list: true,
+            link_previews: HashMap::new(),
+            link_preview_inflight: HashSet::new(),
+            key_request_feedback: HashMap::new(),
+            favorite_gifs: Vec::new(),
+            pending_reply_message_id: None,
+            pending_edit_message_id: None,
             friends_override: None,
+            voice_join_seq: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -249,6 +287,7 @@ impl AppBridge {
             self.speaking_user_ids.clear();
             self.blocked_users.clear();
             self.voice_error = None;
+            self.context_menu = None;
             self.friends_override = None;
         } else if let Some(ref f) = self.friends_override {
             snap.friends = f.friends.clone();
@@ -361,6 +400,9 @@ impl AppBridge {
                 self.detected_activity = activity;
             }
             MediaEvent::StreamerAppsChanged(apps) => {
+                if apps.is_empty() {
+                    self.streamer_dismissed = false;
+                }
                 self.streamer_apps = apps;
             }
             MediaEvent::Disconnected { .. } => {
@@ -372,7 +414,12 @@ impl AppBridge {
     }
 
     pub fn is_streamer_mode(&self) -> bool {
-        !self.streamer_apps.is_empty()
+        !self.streamer_apps.is_empty() && !self.streamer_dismissed
+    }
+
+    pub fn dismiss_streamer_mode(&mut self, cx: &mut Context<Self>) {
+        self.streamer_dismissed = true;
+        cx.notify();
     }
 
     pub fn is_user_speaking(&self, user_id: &str) -> bool {
@@ -411,31 +458,355 @@ impl AppBridge {
             text_channels.sort_by_key(|c| c.position);
             if let Some(first) = text_channels.first() {
                 self.active_view = ActiveView::GuildChannel {
-                    guild_id,
+                    guild_id: guild_id.clone(),
                     channel_id: first.id.clone(),
                 };
             } else {
                 self.active_view = ActiveView::GuildChannel {
-                    guild_id,
+                    guild_id: guild_id.clone(),
                     channel_id: String::new(),
                 };
             }
         }
         cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let gid = guild_id;
+        let task = self
+            .rt
+            .spawn(async move { core.fetch_guild_details(&gid).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(_)) = task.await {
+                let _ = this.update(cx, |b, cx| {
+                    b.refresh_snapshot(cx);
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn open_modal(&mut self, modal: ActiveModal, cx: &mut Context<Self>) {
         self.modal_error = None;
         self.invite_code_preview = None;
+        self.modal_anchor = None;
         self.active_modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn open_user_profile(
+        &mut self,
+        user: User,
+        anchor: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal_error = None;
+        self.invite_code_preview = None;
+        self.modal_anchor = anchor;
+        self.active_modal = Some(ActiveModal::UserProfile(user));
+        cx.notify();
+    }
+
+    pub fn open_user_profile_focus(&mut self, user: User, cx: &mut Context<Self>) {
+        self.modal_error = None;
+        self.invite_code_preview = None;
+        self.modal_anchor = None;
+        self.active_modal = Some(ActiveModal::UserProfileFocus(user));
         cx.notify();
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.modal_error = None;
         self.invite_code_preview = None;
+        self.modal_anchor = None;
         self.active_modal = None;
         cx.notify();
+    }
+
+    pub fn open_context_menu(
+        &mut self,
+        position: (f32, f32),
+        entries: Vec<ContextMenuEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = Some(ContextMenuState { position, entries });
+        cx.notify();
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_member_list(&mut self, cx: &mut Context<Self>) {
+        self.show_member_list = !self.show_member_list;
+        cx.notify();
+    }
+
+    pub fn open_global_confirm(
+        &mut self,
+        title: impl Into<String>,
+        message: impl Into<String>,
+        confirm_label: impl Into<String>,
+        destructive: bool,
+        action: ContextMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_modal(
+            ActiveModal::GlobalConfirm {
+                title: title.into(),
+                message: message.into(),
+                confirm_label: confirm_label.into(),
+                destructive,
+                action,
+            },
+            cx,
+        );
+    }
+
+    pub fn execute_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ContextMenuAction::CopyText(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            ContextMenuAction::OpenUserProfile(user) => {
+                self.open_user_profile(user, None, cx);
+            }
+            ContextMenuAction::OpenDmWithUser(user_id) => {
+                self.open_dm_with_user(user_id, cx);
+            }
+            ContextMenuAction::LeaveGuild(guild_id) => {
+                if self.selected_guild_id.as_deref() == Some(guild_id.as_str()) {
+                    self.selected_guild_id = None;
+                    if matches!(self.active_view, ActiveView::GuildChannel { .. }) {
+                        self.active_view = ActiveView::Home;
+                    }
+                    cx.notify();
+                }
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .leave_guild(&guild_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = core.hydrate().await;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| {
+                    match task.await {
+                        Ok(Ok(())) => {
+                            let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                        }
+                        Ok(Err(err)) => tracing::warn!("leave_guild failed: {err}"),
+                        Err(err) => tracing::warn!("leave_guild join failed: {err}"),
+                    }
+                })
+                .detach();
+            }
+            ContextMenuAction::OpenChannelSettings(channel_id) => {
+                self.open_modal(ActiveModal::ChannelSettings(channel_id), cx);
+            }
+            ContextMenuAction::DeleteChannel {
+                guild_id,
+                channel_id,
+            } => {
+                let core = Arc::clone(&self.core);
+                let gid = guild_id.clone();
+                let cid = channel_id.clone();
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .delete_channel(&channel_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = core.fetch_guild_details(&guild_id).await;
+                    Ok::<_, String>(core.snapshot().await)
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(snap)) => {
+                        let _ = this.update(cx, |b, cx| {
+                            b.apply_snapshot(snap);
+                            if matches!(
+                                &b.active_view,
+                                ActiveView::GuildChannel { channel_id, .. } if channel_id == &cid
+                            ) {
+                                b.select_guild(gid, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        });
+                    }
+                    Ok(Err(err)) => tracing::warn!("delete_channel failed: {err}"),
+                    Err(err) => tracing::warn!("delete_channel join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::OpenCreateChannel(guild_id) => {
+                self.selected_guild_id = Some(guild_id);
+                self.open_modal(ActiveModal::CreateChannel, cx);
+            }
+            ContextMenuAction::OpenServerSettings(guild_id) => {
+                self.selected_guild_id = Some(guild_id);
+                self.open_modal(ActiveModal::ServerSettings, cx);
+            }
+            ContextMenuAction::OpenInvite(guild_id) => {
+                self.selected_guild_id = Some(guild_id);
+                self.open_modal(ActiveModal::Invite, cx);
+            }
+            ContextMenuAction::KickMember { guild_id, user_id } => {
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .kick_member(&guild_id, &user_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = core.fetch_guild_details(&guild_id).await;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("kick_member failed: {err}"),
+                    Err(err) => tracing::warn!("kick_member join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::MuteMember {
+                guild_id,
+                user_id,
+                duration_secs,
+            } => {
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .mute_member(&guild_id, &user_id, duration_secs)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = core.fetch_guild_details(&guild_id).await;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("mute_member failed: {err}"),
+                    Err(err) => tracing::warn!("mute_member join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::BanMember { guild_id, user_id } => {
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .ban_member(&guild_id, &user_id, None)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let _ = core.fetch_guild_details(&guild_id).await;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("ban_member failed: {err}"),
+                    Err(err) => tracing::warn!("ban_member join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::PinMessage {
+                channel_id,
+                message_id,
+                currently_pinned: _,
+            } => {
+                let core = Arc::clone(&self.core);
+                let is_dm =
+                    matches!(&self.active_view, ActiveView::Dm { room_id } if room_id == &channel_id);
+                let is_group = matches!(
+                    &self.active_view,
+                    ActiveView::DmGroup { group_id } if group_id == &channel_id
+                );
+                let task = self.rt.spawn(async move {
+                    if is_dm {
+                        core.api()
+                            .toggle_dm_pin(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    } else if is_group {
+                        core.api()
+                            .toggle_dm_group_pin(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        core.api()
+                            .toggle_channel_pin(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = core.load_channel_messages(&channel_id, 50, None).await;
+                    }
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("toggle_pin failed: {err}"),
+                    Err(err) => tracing::warn!("toggle_pin join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::ReplyMessage(message_id) => {
+                self.pending_reply_message_id = Some(message_id);
+                cx.notify();
+            }
+            ContextMenuAction::EditMessage(message_id) => {
+                self.pending_edit_message_id = Some(message_id);
+                cx.notify();
+            }
+            ContextMenuAction::DeleteMessage {
+                channel_id,
+                message_id,
+            } => {
+                let core = Arc::clone(&self.core);
+                let is_dm =
+                    matches!(&self.active_view, ActiveView::Dm { room_id } if room_id == &channel_id);
+                let is_group = matches!(
+                    &self.active_view,
+                    ActiveView::DmGroup { group_id } if group_id == &channel_id
+                );
+                let task = self.rt.spawn(async move {
+                    if is_dm {
+                        core.api()
+                            .delete_dm_message(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    } else if is_group {
+                        core.api()
+                            .delete_dm_group_message(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        core.api()
+                            .delete_channel_message(&channel_id, &message_id)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let _ = core.load_channel_messages(&channel_id, 50, None).await;
+                    }
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("delete_message failed: {err}"),
+                    Err(err) => tracing::warn!("delete_message join failed: {err}"),
+                })
+                .detach();
+            }
+        }
     }
 
     pub fn login_with_browser(&mut self, mode: Option<&'static str>, cx: &mut Context<Self>) {
@@ -493,8 +864,17 @@ impl AppBridge {
     }
 
     pub fn join_voice_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
+        if self.snapshot.active_voice_channel_id.as_deref() == Some(channel_id.as_str()) {
+            self.active_view = ActiveView::VoiceStage;
+            cx.notify();
+            return;
+        }
         self.voice_error = None;
+        self.active_view = ActiveView::VoiceStage;
         cx.notify();
+
+        let seq = self.voice_join_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let voice_join_seq = Arc::clone(&self.voice_join_seq);
 
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
@@ -507,6 +887,11 @@ impl AppBridge {
                 .join_voice(&channel_id, is_muted, is_deafened)
                 .await
                 .map_err(|e| e.to_string())?;
+
+            if voice_join_seq.load(Ordering::SeqCst) != seq {
+                core.rollback_voice_join(&channel_id).await;
+                return Ok::<bool, String>(false);
+            }
 
             let audio_cfg = AudioInputConfig {
                 mode: settings.audio_processing_mode.clone(),
@@ -545,19 +930,34 @@ impl AppBridge {
                 core.rollback_voice_join(&channel_id).await;
                 return Err(err);
             }
+
+            if voice_join_seq.load(Ordering::SeqCst) != seq {
+                let active_after = core.snapshot().await.active_voice_channel_id;
+                if active_after.is_none() || active_after.as_deref() == Some(channel_id.as_str()) {
+                    media.disconnect().await;
+                }
+                core.rollback_voice_join(&channel_id).await;
+                return Ok::<bool, String>(false);
+            }
+
             if is_deafened {
                 let _ = media.set_deafened(true).await;
             }
-            Ok::<(), String>(())
+            Ok::<bool, String>(true)
         });
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |bridge, cx| {
+                if bridge.voice_join_seq.load(Ordering::SeqCst) != seq {
+                    bridge.refresh_snapshot(cx);
+                    return;
+                }
                 match res {
-                    Ok(Ok(())) => {
+                    Ok(Ok(true)) => {
                         bridge.voice_error = None;
                     }
+                    Ok(Ok(false)) => {}
                     Ok(Err(err)) => {
                         bridge.voice_error = Some(err);
                     }
@@ -574,7 +974,16 @@ impl AppBridge {
     }
 
     pub fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        self.voice_join_seq.fetch_add(1, Ordering::SeqCst);
         self.voice_error = None;
+        if matches!(self.active_view, ActiveView::VoiceStage) {
+            if let Some(gid) = self.selected_guild_id.clone() {
+                self.select_guild(gid, cx);
+            } else {
+                self.active_view = ActiveView::Home;
+            }
+        }
+        cx.notify();
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
         let task = self.rt.spawn(async move {
@@ -998,6 +1407,242 @@ impl AppBridge {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    pub fn should_censor_usernames(&self) -> bool {
+        if !self.is_streamer_mode() {
+            return false;
+        }
+        self.core
+            .store()
+            .get_setting("streamerMode")
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("censorUsernames").and_then(|b| b.as_bool()))
+            .unwrap_or(self.snapshot.settings.censor_usernames)
+    }
+
+    pub fn fetch_link_preview(&mut self, url: String, cx: &mut Context<Self>) {
+        let trimmed = url.trim().to_string();
+        if trimmed.is_empty()
+            || self.link_previews.contains_key(&trimmed)
+            || self.link_preview_inflight.contains(&trimmed)
+        {
+            return;
+        }
+        self.link_preview_inflight.insert(trimmed.clone());
+
+        let core = Arc::clone(&self.core);
+        let target = trimmed.clone();
+        let task = self
+            .rt
+            .spawn(async move { core.get_link_preview(&target).await.ok() });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await.ok().flatten();
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.link_preview_inflight.remove(&trimmed);
+                bridge.link_previews.insert(trimmed, res);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_e2ee_key(&mut self, message: Message, cx: &mut Context<Self>) {
+        let message_id = message.id.clone();
+        let session_id = message
+            .e2ee_meta
+            .as_ref()
+            .and_then(|m| m.get("session_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let Some(session_id) = session_id else {
+            self.key_request_feedback.insert(
+                message_id,
+                "Chave indisponível para esta mensagem".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        let epoch = message
+            .e2ee_meta
+            .as_ref()
+            .and_then(|m| m.get("epoch"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+
+        let (conversation_id, conversation_type) = if let Some(dm_id) = message.dm_room_id.as_deref() {
+            (dm_id.to_string(), "dm".to_string())
+        } else if let Some(group_id) = message.group_id.as_deref() {
+            (group_id.to_string(), "dm_group".to_string())
+        } else if let Some(ch_id) = message.channel_id.as_deref() {
+            (ch_id.to_string(), "channel".to_string())
+        } else {
+            self.key_request_feedback.insert(
+                message_id,
+                "Conversa indisponível para solicitação".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+
+        self.key_request_feedback
+            .insert(message_id.clone(), "Solicitando...".to_string());
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            // 1. Try syncing conversation room keys and all user room keys first.
+            let mut found_in_sync = false;
+            if let Ok(keys) = core
+                .api()
+                .e2ee_get_conversation_room_keys(&conversation_id)
+                .await
+            {
+                for item in &keys {
+                    if item.session_id == session_id {
+                        found_in_sync = true;
+                    }
+                    if let Ok(bytes) = serde_json::to_vec(item).map(Zeroizing::new) {
+                        let _ = core
+                            .store()
+                            .e2ee_set("megolm_inbound", &item.session_id, &bytes);
+                    }
+                }
+            }
+            if !found_in_sync {
+                if let Ok(keys) = core.api().e2ee_get_my_room_keys().await {
+                    for item in &keys {
+                        if item.session_id == session_id {
+                            found_in_sync = true;
+                        }
+                        if let Ok(bytes) = serde_json::to_vec(item).map(Zeroizing::new) {
+                            let _ = core
+                                .store()
+                                .e2ee_set("megolm_inbound", &item.session_id, &bytes);
+                        }
+                    }
+                }
+            }
+            if found_in_sync {
+                return Ok::<_, String>("Chave recuperada!".to_string());
+            }
+
+            // 2. Dispatch key request to other active devices in the conversation.
+            let requester_device_id = core
+                .store()
+                .get_setting("zerovc_device_id")
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Dispositivo E2EE não registrado".to_string())?;
+
+            let payload = KeyRequestPayload {
+                conversation_id,
+                conversation_type,
+                session_id,
+                epoch,
+                requester_device_id,
+            };
+            core.api()
+                .e2ee_request_key(&payload)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok("Chave solicitada".to_string())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                let msg = match res {
+                    Ok(Ok(status)) => status,
+                    Ok(Err(_)) | Err(_) => "Não foi possível solicitar a chave agora".to_string(),
+                };
+                bridge.key_request_feedback.insert(message_id, msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn is_favorite_gif(&self, gif_url: &str) -> bool {
+        self.favorite_gifs.iter().any(|g| g.gif_url == gif_url)
+    }
+
+    pub fn refresh_favorite_gifs(&mut self, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        let task = self
+            .rt
+            .spawn(async move { core.api().get_favorite_gifs().await.ok() });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(favs)) = task.await {
+                let _ = this.update(cx, |bridge, cx| {
+                    bridge.favorite_gifs = favs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_favorite_gif(
+        &mut self,
+        gif_url: String,
+        preview_url: Option<String>,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_fav = self.is_favorite_gif(&gif_url);
+        if is_fav {
+            self.favorite_gifs.retain(|g| g.gif_url != gif_url);
+        } else {
+            self.favorite_gifs.insert(
+                0,
+                FavoriteGif {
+                    id: String::new(),
+                    user_id: self
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.clone())
+                        .unwrap_or_default(),
+                    gif_url: gif_url.clone(),
+                    preview_url: preview_url.clone(),
+                    title: title.clone(),
+                    created_at: String::new(),
+                },
+            );
+        }
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            if is_fav {
+                let _ = core.api().remove_favorite_gif(&gif_url).await;
+            } else {
+                let _ = core
+                    .api()
+                    .add_favorite_gif(&gif_url, preview_url.as_deref(), title.as_deref())
+                    .await;
+            }
+            core.api().get_favorite_gifs().await.ok()
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some(favs)) = task.await {
+                let _ = this.update(cx, |bridge, cx| {
+                    bridge.favorite_gifs = favs;
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }

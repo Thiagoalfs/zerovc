@@ -383,13 +383,16 @@ impl Render for DialogView {
             .id("dialog-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(rgba(0x0000009e))
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
                 this.trigger_dismiss(window, cx);
             }))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(card)
     }
 }

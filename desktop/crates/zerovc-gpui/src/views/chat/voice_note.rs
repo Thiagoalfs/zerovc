@@ -485,8 +485,14 @@ impl VoiceNotePlayerView {
             return;
         }
 
-        // Check E2EE attachment endpoint via CoreEngine ApiClient.
-        if let Some(e2ee_id) = extract_e2ee_attachment_id(&self.attachment.url) {
+        // Download E2EE or remote HTTP(S) audio attachment when not in local WAV_CACHE.
+        let e2ee_id = extract_e2ee_attachment_id(&self.attachment.url);
+        let trimmed_url = self.attachment.url.trim().to_string();
+        let is_remote_http = trimmed_url.starts_with("http://")
+            || trimmed_url.starts_with("https://")
+            || trimmed_url.starts_with('/');
+
+        if e2ee_id.is_some() || is_remote_http {
             self.is_loading = true;
             self.error = None;
             self.play_generation = self.play_generation.wrapping_add(1);
@@ -496,10 +502,19 @@ impl VoiceNotePlayerView {
             let core = Arc::clone(&self.bridge.read(cx).core);
             let url_key = self.attachment.url.clone();
             let task = self.rt.spawn(async move {
-                core.api()
-                    .e2ee_download_attachment(&e2ee_id)
-                    .await
-                    .map_err(|e| e.to_string())
+                if let Some(id) = e2ee_id {
+                    core.api()
+                        .e2ee_download_attachment(&id)
+                        .await
+                        .map_err(|e| e.to_string())
+                } else {
+                    let resp = core.api().fetch_asset_bytes(&trimmed_url).await?;
+                    if (200..300).contains(&resp.status) {
+                        Ok(resp.body)
+                    } else {
+                        Err(format!("HTTP {}", resp.status))
+                    }
+                }
             });
 
             cx.spawn(async move |this, cx| {

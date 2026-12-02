@@ -1,30 +1,40 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, App, AppContext, Context, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, px, rgb, rgba, App, AppContext, Context, ElementId, Entity, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use tokio::sync::mpsc;
 use zerovc_core::api::{SendMessageRequest, UpdateProfileRequest};
 use zerovc_core::events::CoreEvent;
-use zerovc_core::types::{Attachment, Message, User, UserStatus, VoiceJoinResponse};
+use zerovc_core::types::{
+    Attachment, Channel, ChannelType, LinkPreview, Message, MessageReplyInfo, Role, User,
+    UserStatus, VoiceJoinResponse,
+};
 use zerovc_media::AudioInputConfig;
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
+use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
 use crate::theme::{
-    avatar_circle, handle_text_input_key, icon_button, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST,
-    BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW,
-    SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    avatar_circle, handle_text_input_key, icon_circle_button, resolve_media_url, svg_icon,
+    svg_icon_button, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER,
+    BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 use super::emoji_gif_picker::{EmojiGifPickerView, PickerEvent, PickerTab};
+use super::markdown::extract_previewable_urls;
 use super::message_input::{ComposerEvent, MessageInputView};
-use super::message_item::{format_timestamp, MessageAction, MessageItemView};
+use super::message_item::{
+    format_timestamp, InlineEditProps, MentionChannelInfo, MentionRoleInfo, MentionUserInfo,
+    MessageAction, MessageItemView, MessageMentionContext,
+};
 use super::voice_note::{
     cache_voice_note_bytes, format_duration_ms, VoiceNotePlayerView, VoiceNoteRecorderState,
 };
@@ -73,6 +83,398 @@ impl ConversationTarget {
     }
 }
 
+const PERM_ADMINISTRATOR: i64 = 1 << 0;
+const PERM_KICK_MEMBERS: i64 = 1 << 4;
+const PERM_BAN_MEMBERS: i64 = 1 << 5;
+const PERM_MUTE_MEMBERS: i64 = 1 << 6;
+const PERM_MANAGE_MESSAGES: i64 = 1 << 8;
+
+fn evaluate_guild_permissions(bridge: &AppBridge, guild_id: &str) -> i64 {
+    let Some(current_user) = bridge.snapshot.current_user.as_ref() else {
+        return 0;
+    };
+    let Some(guild) = bridge.snapshot.guilds.iter().find(|g| g.id == guild_id) else {
+        return 0;
+    };
+    if !guild.owner_id.is_empty() && guild.owner_id.eq_ignore_ascii_case(&current_user.id) {
+        return i64::MAX;
+    }
+    let member = guild
+        .members
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&current_user.id));
+    let raw_roles = member
+        .and_then(|m| m.roles.as_ref())
+        .filter(|r| !r.is_empty())
+        .or(current_user.roles.as_ref());
+
+    let everyone_role = guild.roles.iter().find(|r| r.name == "@everyone");
+    let mut user_perms: i64 = everyone_role.map(|r| r.permissions).unwrap_or(0);
+    let mut seen_role_ids: HashSet<String> = HashSet::new();
+    if let Some(roles) = raw_roles {
+        for r in roles {
+            if r.id.is_empty() || !seen_role_ids.insert(r.id.clone()) {
+                continue;
+            }
+            let live_perms = guild
+                .roles
+                .iter()
+                .find(|gr| gr.id == r.id)
+                .map(|gr| gr.permissions)
+                .unwrap_or(r.permissions);
+            user_perms |= live_perms;
+        }
+    }
+    user_perms
+}
+
+fn evaluate_can_manage_messages(bridge: &AppBridge, target: &ConversationTarget) -> bool {
+    let ConversationTarget::Channel {
+        guild_id,
+        channel_id,
+    } = target
+    else {
+        return false;
+    };
+
+    let Some(current_user) = bridge.snapshot.current_user.as_ref() else {
+        return false;
+    };
+    let Some(guild) = bridge.snapshot.guilds.iter().find(|g| &g.id == guild_id) else {
+        return false;
+    };
+
+    if !guild.owner_id.is_empty() && guild.owner_id.eq_ignore_ascii_case(&current_user.id) {
+        return true;
+    }
+
+    let member = guild
+        .members
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&current_user.id));
+    let raw_roles = member
+        .and_then(|m| m.roles.as_ref())
+        .filter(|r| !r.is_empty())
+        .or(current_user.roles.as_ref());
+
+    let everyone_role = guild.roles.iter().find(|r| r.name == "@everyone");
+    let everyone_role_id = everyone_role.map(|r| r.id.as_str());
+    let mut user_perms: i64 = everyone_role.map(|r| r.permissions).unwrap_or(0);
+
+    let mut user_role_ids: Vec<String> = Vec::new();
+    let mut seen_role_ids: HashSet<String> = HashSet::new();
+    if let Some(roles) = raw_roles {
+        for r in roles {
+            if r.id.is_empty() || !seen_role_ids.insert(r.id.clone()) {
+                continue;
+            }
+            let live_perms = guild
+                .roles
+                .iter()
+                .find(|gr| gr.id == r.id)
+                .map(|gr| gr.permissions)
+                .unwrap_or(r.permissions);
+            user_perms |= live_perms;
+            user_role_ids.push(r.id.clone());
+        }
+    }
+
+    if (user_perms & PERM_ADMINISTRATOR) != 0 {
+        return true;
+    }
+
+    let mut has_perm = (user_perms & PERM_MANAGE_MESSAGES) != 0;
+
+    let Some(channel) = guild.channels.iter().find(|c| &c.id == channel_id) else {
+        return has_perm;
+    };
+
+    let apply_overwrites = |target_ch: &Channel, mut current: bool| -> bool {
+        let Some(overwrites) = target_ch.permission_overwrites.as_deref() else {
+            return current;
+        };
+        if overwrites.is_empty() {
+            return current;
+        }
+
+        if let Some(ev_id) = everyone_role_id {
+            if let Some(ow) = overwrites.iter().find(|o| o.role_id == ev_id) {
+                if (ow.deny & PERM_MANAGE_MESSAGES) != 0 {
+                    current = false;
+                }
+                if (ow.allow & PERM_MANAGE_MESSAGES) != 0 {
+                    current = true;
+                }
+            }
+        }
+
+        let mut role_deny = false;
+        let mut role_allow = false;
+        for rid in &user_role_ids {
+            if everyone_role_id.is_some_and(|ev| ev == rid) {
+                continue;
+            }
+            if let Some(ow) = overwrites.iter().find(|o| &o.role_id == rid) {
+                if (ow.deny & PERM_MANAGE_MESSAGES) != 0 {
+                    role_deny = true;
+                }
+                if (ow.allow & PERM_MANAGE_MESSAGES) != 0 {
+                    role_allow = true;
+                }
+            }
+        }
+        if role_deny {
+            current = false;
+        }
+        if role_allow {
+            current = true;
+        }
+
+        // Member-specific overwrite (if present as user id in role_id)
+        if let Some(ow) = overwrites
+            .iter()
+            .find(|o| o.role_id.eq_ignore_ascii_case(&current_user.id))
+        {
+            if (ow.deny & PERM_MANAGE_MESSAGES) != 0 {
+                current = false;
+            }
+            if (ow.allow & PERM_MANAGE_MESSAGES) != 0 {
+                current = true;
+            }
+        }
+
+        current
+    };
+
+    if let Some(cat_id) = channel.category_id.as_deref() {
+        if let Some(category_ch) = guild.channels.iter().find(|c| c.id == cat_id) {
+            has_perm = apply_overwrites(category_ch, has_perm);
+        }
+    }
+
+    has_perm = apply_overwrites(channel, has_perm);
+    has_perm
+}
+
+fn build_custom_emoji_map(
+    bridge: &AppBridge,
+    target: &ConversationTarget,
+) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let ConversationTarget::Channel { guild_id, .. } = target {
+        if let Some(guild) = bridge.snapshot.guilds.iter().find(|g| &g.id == guild_id) {
+            for emoji in &guild.emojis {
+                if !emoji.name.is_empty() && !emoji.image_url.is_empty() {
+                    map.insert(
+                        emoji.name.to_ascii_lowercase(),
+                        resolve_media_url(&bridge.base_url, &emoji.image_url),
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+
+fn parse_role_hex_color(raw: &str) -> Option<u32> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    if val == 0 || val == 0x99aab5 {
+        return None;
+    }
+    Some(val)
+}
+
+fn resolve_member_role_color(member: &User, role_map: &HashMap<&str, &Role>) -> Option<u32> {
+    let mut roles: Vec<Role> = member
+        .roles
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|r| {
+            role_map
+                .get(r.id.as_str())
+                .copied()
+                .cloned()
+                .unwrap_or_else(|| r.clone())
+        })
+        .filter(|r| r.name != "@everyone")
+        .collect();
+    roles.sort_by(|a, b| b.position.cmp(&a.position));
+    roles
+        .into_iter()
+        .find_map(|r| parse_role_hex_color(&r.color))
+}
+
+fn insert_mention_user(
+    ctx: &mut MessageMentionContext,
+    user: &User,
+    role_color: Option<u32>,
+) {
+    let display_name = user
+        .display_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&user.username)
+        .to_string();
+    let info = MentionUserInfo {
+        user: user.clone(),
+        display_name: display_name.clone(),
+        role_color,
+    };
+    if !user.id.is_empty() {
+        ctx.users_by_key
+            .insert(user.id.to_ascii_lowercase(), info.clone());
+    }
+    if !user.username.is_empty() {
+        ctx.users_by_key
+            .insert(user.username.to_ascii_lowercase(), info.clone());
+    }
+    if !display_name.is_empty() {
+        ctx.users_by_key
+            .entry(display_name.to_ascii_lowercase())
+            .or_insert(info);
+    }
+}
+
+fn build_mention_context(bridge: &AppBridge, target: &ConversationTarget) -> MessageMentionContext {
+    let mut ctx = MessageMentionContext::default();
+    if let Some(me) = bridge.snapshot.current_user.as_ref() {
+        ctx.current_user_id = me.id.clone();
+        ctx.current_username_lower = me.username.to_ascii_lowercase();
+        ctx.current_display_name_lower = me
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+    }
+
+    match target {
+        ConversationTarget::Channel { guild_id, .. } => {
+            if let Some(guild) = bridge.snapshot.guilds.iter().find(|g| &g.id == guild_id) {
+                let role_map: HashMap<&str, &Role> =
+                    guild.roles.iter().map(|r| (r.id.as_str(), r)).collect();
+
+                for role in &guild.roles {
+                    if role.name == "@everyone" {
+                        continue;
+                    }
+                    let info = MentionRoleInfo {
+                        name: role.name.clone(),
+                        color: parse_role_hex_color(&role.color),
+                    };
+                    if !role.id.is_empty() {
+                        ctx.roles_by_key
+                            .insert(role.id.to_ascii_lowercase(), info.clone());
+                    }
+                    if !role.name.is_empty() {
+                        ctx.roles_by_key
+                            .insert(role.name.to_ascii_lowercase(), info);
+                    }
+                }
+
+                for ch in &guild.channels {
+                    if ch.channel_type == ChannelType::Category {
+                        continue;
+                    }
+                    let info = MentionChannelInfo {
+                        id: ch.id.clone(),
+                        name: ch.name.clone(),
+                        is_voice: ch.channel_type == ChannelType::Voice,
+                    };
+                    if !ch.id.is_empty() {
+                        ctx.channels_by_key
+                            .insert(ch.id.to_ascii_lowercase(), info.clone());
+                    }
+                    if !ch.name.is_empty() {
+                        ctx.channels_by_key
+                            .insert(ch.name.to_ascii_lowercase(), info);
+                    }
+                }
+
+                for member in &guild.members {
+                    let color = resolve_member_role_color(member, &role_map);
+                    insert_mention_user(&mut ctx, member, color);
+                    if !ctx.current_user_id.is_empty() && member.id == ctx.current_user_id {
+                        if let Some(ref roles) = member.roles {
+                            for r in roles {
+                                if r.name == "@everyone" {
+                                    continue;
+                                }
+                                if !r.id.is_empty() {
+                                    ctx.current_user_role_keys
+                                        .insert(r.id.to_ascii_lowercase());
+                                }
+                                if !r.name.is_empty() {
+                                    ctx.current_user_role_keys
+                                        .insert(r.name.to_ascii_lowercase());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ConversationTarget::Dm { room_id } => {
+            if let Some(me) = bridge.snapshot.current_user.as_ref() {
+                insert_mention_user(&mut ctx, me, None);
+            }
+            if let Some(room) = bridge.snapshot.dm_rooms.iter().find(|r| &r.id == room_id) {
+                insert_mention_user(&mut ctx, &room.recipient, None);
+            }
+        }
+        ConversationTarget::DmGroup { group_id } => {
+            if let Some(me) = bridge.snapshot.current_user.as_ref() {
+                insert_mention_user(&mut ctx, me, None);
+            }
+            if let Some(grp) = bridge.snapshot.dm_groups.iter().find(|g| &g.id == group_id) {
+                for m in &grp.members {
+                    insert_mention_user(&mut ctx, m, None);
+                }
+            }
+        }
+    }
+
+    ctx
+}
+
+#[derive(Debug, Clone)]
+enum PendingSendStatus {
+    Sending,
+    Uploading { progress_pct: Option<u8> },
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+enum PendingSendPayload {
+    Text {
+        content: String,
+        is_tts: bool,
+    },
+    Attachment {
+        path: PathBuf,
+    },
+    VoiceNote {
+        wav_bytes: Vec<u8>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingLocalMessage {
+    local_id: String,
+    channel_id: String,
+    content: String,
+    attachment_names: Vec<String>,
+    reply_to: Option<MessageReplyInfo>,
+    created_at: String,
+    status: PendingSendStatus,
+    payload: PendingSendPayload,
+}
+
 pub struct ConversationView {
     bridge: Entity<AppBridge>,
     composer: Entity<MessageInputView>,
@@ -85,6 +487,11 @@ pub struct ConversationView {
     voice_players: HashMap<String, Entity<VoiceNotePlayerView>>,
     typing_by_channel: HashMap<String, HashMap<String, Instant>>,
     _typing_prune_task: Option<Task<()>>,
+    revealed_spoilers: HashSet<(String, usize)>,
+    highlighted_message_id: Option<String>,
+    _highlight_clear_task: Option<Task<()>>,
+    requested_preview_urls: HashSet<String>,
+    favorite_gifs_requested: bool,
     loading_history: bool,
     loading_more: bool,
     show_pinned: bool,
@@ -97,8 +504,17 @@ pub struct ConversationView {
     search_focus: gpui::FocusHandle,
     picker_open: bool,
     pending_reaction_message_id: Option<String>,
+    quick_react_message_id: Option<String>,
+    editing_message: Option<(String, String)>,
+    inline_edit_focus: gpui::FocusHandle,
+    pending_focus_inline_edit: bool,
+    pending_focus_composer: bool,
+    pending_messages: Vec<PendingLocalMessage>,
+    next_local_msg_seq: u64,
     status_notice: Option<String>,
     last_message_count: usize,
+    last_typing_sent: Option<Instant>,
+    active_dm_call_key: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -182,6 +598,11 @@ impl ConversationView {
             voice_players: HashMap::new(),
             typing_by_channel: HashMap::new(),
             _typing_prune_task: None,
+            revealed_spoilers: HashSet::new(),
+            highlighted_message_id: None,
+            _highlight_clear_task: None,
+            requested_preview_urls: HashSet::new(),
+            favorite_gifs_requested: false,
             loading_history: false,
             loading_more: false,
             show_pinned: false,
@@ -194,8 +615,17 @@ impl ConversationView {
             search_focus: cx.focus_handle(),
             picker_open: false,
             pending_reaction_message_id: None,
+            quick_react_message_id: None,
+            editing_message: None,
+            inline_edit_focus: cx.focus_handle(),
+            pending_focus_inline_edit: false,
+            pending_focus_composer: false,
+            pending_messages: Vec::new(),
+            next_local_msg_seq: 0,
             status_notice: None,
             last_message_count: 0,
+            last_typing_sent: None,
+            active_dm_call_key: None,
             _subs: subs,
         };
         view.on_bridge_updated(cx);
@@ -231,8 +661,15 @@ impl ConversationView {
         self.is_searching = false;
         self.picker_open = false;
         self.pending_reaction_message_id = None;
+        self.quick_react_message_id = None;
+        self.editing_message = None;
+        self.pending_focus_inline_edit = false;
+        self.pending_focus_composer = false;
+        self.pending_messages.clear();
         self.status_notice = None;
         self.last_message_count = 0;
+        self.last_typing_sent = None;
+        self.active_dm_call_key = None;
         self.composer.update(cx, |c, cx| {
             c.clear_modes(cx);
             c.set_picker_open(false, cx);
@@ -281,6 +718,13 @@ impl ConversationView {
         self._typing_prune_task = Some(task);
     }
 
+    fn is_near_bottom(&self) -> bool {
+        let max_y = f32::from(self.scroll_handle.max_offset().height);
+        let cur_y = f32::from(self.scroll_handle.offset().y);
+        // `offset().y` is 0 at top and `-max_offset().height` at bottom.
+        (max_y + cur_y).max(0.0) <= 120.0
+    }
+
     fn on_bridge_updated(&mut self, cx: &mut Context<Self>) {
         let current_user_id = self
             .bridge
@@ -303,6 +747,13 @@ impl ConversationView {
             self.last_user_id = current_user_id;
         }
 
+        let (pending_reply_id, pending_edit_id) = self.bridge.update(cx, |b, _| {
+            (
+                b.pending_reply_message_id.take(),
+                b.pending_edit_message_id.take(),
+            )
+        });
+
         let target = self.current_target(cx);
         let next_key = target.as_ref().map(ConversationTarget::key);
 
@@ -320,6 +771,9 @@ impl ConversationView {
             self.is_searching = false;
             self.picker_open = false;
             self.pending_reaction_message_id = None;
+            self.quick_react_message_id = None;
+            self.editing_message = None;
+            self.pending_focus_inline_edit = false;
             self.status_notice = None;
             self.last_message_count = 0;
 
@@ -341,8 +795,28 @@ impl ConversationView {
             self.sync_voice_players(&msgs, cx);
             let count = msgs.len();
             if count > self.last_message_count {
+                let should_scroll = self.is_near_bottom();
                 self.last_message_count = count;
-                self.scroll_handle.scroll_to_bottom();
+                if should_scroll {
+                    self.scroll_handle.scroll_to_bottom();
+                }
+            }
+        }
+        if let Some(ref tgt) = self.current_target(cx) {
+            if let Some(reply_id) = pending_reply_id {
+                let msgs = self.collect_messages(tgt, cx);
+                if let Some(msg) = msgs.into_iter().find(|m| m.id == reply_id) {
+                    self.composer
+                        .update(cx, |c, cx| c.set_replying_to(Some(msg), None, cx));
+                    self.pending_focus_composer = true;
+                }
+            }
+            if let Some(edit_id) = pending_edit_id {
+                let msgs = self.collect_messages(tgt, cx);
+                if let Some(msg) = msgs.into_iter().find(|m| m.id == edit_id) {
+                    self.editing_message = Some((msg.id, msg.content));
+                    self.pending_focus_inline_edit = true;
+                }
             }
         }
         cx.notify();
@@ -654,8 +1128,58 @@ impl ConversationView {
                 duration_ms,
                 reply_to_id,
             } => self.upload_and_send_voice_note(wav_bytes, duration_ms, reply_to_id, cx),
+            ComposerEvent::SendAttachment { path, reply_to_id } => {
+                self.upload_and_send_attachment(path, reply_to_id, cx);
+            }
+            ComposerEvent::EditLastMessage => {
+                if let Some(target) = self.current_target(cx) {
+                    let current_user_id = self
+                        .bridge
+                        .read(cx)
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.clone())
+                        .unwrap_or_default();
+                    if !current_user_id.is_empty() {
+                        let msgs = self.collect_messages(&target, cx);
+                        if let Some(last_own) =
+                            msgs.into_iter().rev().find(|m| m.author_id == current_user_id)
+                        {
+                            self.editing_message = Some((last_own.id, last_own.content));
+                            self.pending_focus_inline_edit = true;
+                            cx.notify();
+                        }
+                    }
+                }
+            }
             ComposerEvent::Typing => {
-                // Gateway typing emission handled server-side / CoreEngine when available.
+                let should_send = self
+                    .last_typing_sent
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+                if should_send {
+                    if let Some(target) = self.current_target(cx) {
+                        self.last_typing_sent = Some(Instant::now());
+                        let (core, rt) = {
+                            let b = self.bridge.read(cx);
+                            (Arc::clone(&b.core), b.rt.clone())
+                        };
+                        let (channel_id, guild_id) = match target {
+                            ConversationTarget::Channel {
+                                guild_id,
+                                channel_id,
+                            } => (channel_id, Some(guild_id)),
+                            ConversationTarget::Dm { room_id } => (room_id, None),
+                            ConversationTarget::DmGroup { group_id } => (group_id, None),
+                        };
+                        rt.spawn(async move {
+                            let _ = core
+                                .gateway()
+                                .send_typing_start(&channel_id, guild_id.as_deref())
+                                .await;
+                        });
+                    }
+                }
             }
         }
     }
@@ -687,6 +1211,237 @@ impl ConversationView {
         }
     }
 
+    fn resolve_reply_info(
+        &self,
+        target: &ConversationTarget,
+        reply_to_id: Option<&str>,
+        cx: &gpui::App,
+    ) -> Option<MessageReplyInfo> {
+        let rid = reply_to_id?;
+        self.collect_messages(target, cx)
+            .into_iter()
+            .find(|m| m.id == rid)
+            .map(|m| MessageReplyInfo {
+                id: m.id,
+                author: m.author,
+                content: m.content,
+            })
+    }
+
+    fn next_local_message_id(&mut self) -> String {
+        self.next_local_msg_seq += 1;
+        format!("local-{}", self.next_local_msg_seq)
+    }
+
+    fn spawn_pending_send(
+        &mut self,
+        local_id: String,
+        target: ConversationTarget,
+        payload: PendingSendPayload,
+        reply_to_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let key = target.key();
+
+        let task = rt.spawn(async move {
+            match payload {
+                PendingSendPayload::Text { content, is_tts } => {
+                    if is_tts {
+                        if let ConversationTarget::Channel { channel_id, .. } = &target {
+                            let req = SendMessageRequest {
+                                content,
+                                reply_to_id,
+                                is_tts: Some(true),
+                                ..Default::default()
+                            };
+                            return core
+                                .api()
+                                .send_channel_message(channel_id, &req)
+                                .await
+                                .map_err(|e| e.to_string());
+                        }
+                    }
+                    match target {
+                        ConversationTarget::Channel { channel_id, .. } => core
+                            .send_channel_message(&channel_id, &content, reply_to_id)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        ConversationTarget::Dm { room_id } => core
+                            .send_dm_message(&room_id, &content, reply_to_id)
+                            .await
+                            .map_err(|e| e.to_string()),
+                        ConversationTarget::DmGroup { group_id } => core
+                            .send_group_message(&group_id, &content, reply_to_id)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    }
+                }
+                PendingSendPayload::VoiceNote { wav_bytes } => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    let filename = format!("voice-note-{ts}.wav");
+                    let upload = core
+                        .api()
+                        .upload_attachment(wav_bytes.clone(), &filename, "audio/wav", false)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    cache_voice_note_bytes(&upload.url, wav_bytes);
+                    let att = Attachment {
+                        url: upload.url,
+                        filename: if upload.filename.is_empty() {
+                            filename
+                        } else {
+                            upload.filename
+                        },
+                        size: upload.size,
+                        content_type: "audio/wav".to_string(),
+                    };
+                    let req = SendMessageRequest {
+                        content: String::new(),
+                        attachments: Some(vec![serde_json::to_value(&att).map_err(|e| e.to_string())?]),
+                        reply_to_id,
+                        ..Default::default()
+                    };
+                    match target {
+                        ConversationTarget::Channel { channel_id, .. } => {
+                            core.api().send_channel_message(&channel_id, &req).await
+                        }
+                        ConversationTarget::Dm { room_id } => {
+                            core.api().send_dm_message(&room_id, &req).await
+                        }
+                        ConversationTarget::DmGroup { group_id } => {
+                            core.api().send_dm_group_message(&group_id, &req).await
+                        }
+                    }
+                    .map_err(|e| e.to_string())
+                }
+                PendingSendPayload::Attachment { path } => {
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("anexo")
+                        .to_string();
+                    let mime = guess_mime_type(&path);
+                    let bytes = tokio::fs::read(&path)
+                        .await
+                        .map_err(|e| format!("Falha ao ler arquivo: {e}"))?;
+                    if bytes.is_empty() {
+                        return Err("Arquivo vazio descartado.".to_string());
+                    }
+                    let upload = core
+                        .api()
+                        .upload_attachment(bytes, &filename, mime, false)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let att = Attachment {
+                        url: upload.url,
+                        filename: if upload.filename.is_empty() {
+                            filename
+                        } else {
+                            upload.filename
+                        },
+                        size: upload.size,
+                        content_type: mime.to_string(),
+                    };
+                    let req = SendMessageRequest {
+                        content: String::new(),
+                        attachments: Some(vec![serde_json::to_value(&att).map_err(|e| e.to_string())?]),
+                        reply_to_id,
+                        ..Default::default()
+                    };
+                    match target {
+                        ConversationTarget::Channel { channel_id, .. } => {
+                            core.api().send_channel_message(&channel_id, &req).await
+                        }
+                        ConversationTarget::Dm { room_id } => {
+                            core.api().send_dm_message(&room_id, &req).await
+                        }
+                        ConversationTarget::DmGroup { group_id } => {
+                            core.api().send_dm_group_message(&group_id, &req).await
+                        }
+                    }
+                    .map_err(|e| e.to_string())
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(Ok(msg)) => {
+                        view.pending_messages.retain(|p| p.local_id != local_id);
+                        view.sync_voice_players(std::slice::from_ref(&msg), cx);
+                        if let Some(list) = view.fetched_history.get_mut(&key) {
+                            upsert_msg(list, msg);
+                        }
+                        view.status_notice = None;
+                        view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
+                        view.scroll_handle.scroll_to_bottom();
+                    }
+                    Ok(Err(err)) => {
+                        if let Some(pending) = view
+                            .pending_messages
+                            .iter_mut()
+                            .find(|p| p.local_id == local_id)
+                        {
+                            pending.status = PendingSendStatus::Failed(err);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(pending) = view
+                            .pending_messages
+                            .iter_mut()
+                            .find(|p| p.local_id == local_id)
+                        {
+                            pending.status = PendingSendStatus::Failed(format!("Erro interno: {err}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_pending_message(&mut self, local_id: String, cx: &mut Context<Self>) {
+        let Some(target) = self.current_target(cx) else {
+            return;
+        };
+        let Some(pending) = self
+            .pending_messages
+            .iter_mut()
+            .find(|p| p.local_id == local_id)
+        else {
+            return;
+        };
+        if pending.channel_id != target.raw_id() {
+            return;
+        }
+        pending.status = match &pending.payload {
+            PendingSendPayload::Text { .. } => PendingSendStatus::Sending,
+            PendingSendPayload::Attachment { .. } | PendingSendPayload::VoiceNote { .. } => {
+                PendingSendStatus::Uploading { progress_pct: None }
+            }
+        };
+        let payload = pending.payload.clone();
+        let reply_to_id = pending.reply_to.as_ref().map(|r| r.id.clone());
+        self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
+        cx.notify();
+    }
+
+    fn discard_pending_message(&mut self, local_id: &str, cx: &mut Context<Self>) {
+        self.pending_messages.retain(|p| p.local_id != local_id);
+        cx.notify();
+    }
+
     fn send_text_message(
         &mut self,
         content: String,
@@ -697,67 +1452,25 @@ impl ConversationView {
         let Some(target) = self.current_target(cx) else {
             return;
         };
-        let (core, rt) = {
-            let b = self.bridge.read(cx);
-            (Arc::clone(&b.core), b.rt.clone())
+        let local_id = self.next_local_message_id();
+        let reply_to = self.resolve_reply_info(&target, reply_to_id.as_deref(), cx);
+        let payload = PendingSendPayload::Text {
+            content: content.clone(),
+            is_tts,
         };
-        let key = target.key();
-
-        let task = rt.spawn(async move {
-            if is_tts {
-                if let ConversationTarget::Channel { channel_id, .. } = &target {
-                    let req = SendMessageRequest {
-                        content,
-                        reply_to_id,
-                        is_tts: Some(true),
-                        ..Default::default()
-                    };
-                    return core
-                        .api()
-                        .send_channel_message(channel_id, &req)
-                        .await
-                        .map_err(|e| e.to_string());
-                }
-            }
-            match target {
-                ConversationTarget::Channel { channel_id, .. } => core
-                    .send_channel_message(&channel_id, &content, reply_to_id)
-                    .await
-                    .map_err(|e| e.to_string()),
-                ConversationTarget::Dm { room_id } => core
-                    .send_dm_message(&room_id, &content, reply_to_id)
-                    .await
-                    .map_err(|e| e.to_string()),
-                ConversationTarget::DmGroup { group_id } => core
-                    .send_group_message(&group_id, &content, reply_to_id)
-                    .await
-                    .map_err(|e| e.to_string()),
-            }
+        self.pending_messages.push(PendingLocalMessage {
+            local_id: local_id.clone(),
+            channel_id: target.raw_id().to_string(),
+            content,
+            attachment_names: Vec::new(),
+            reply_to,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            status: PendingSendStatus::Sending,
+            payload: payload.clone(),
         });
-
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(Ok(msg)) => {
-                        if let Some(list) = view.fetched_history.get_mut(&key) {
-                            upsert_msg(list, msg);
-                        }
-                        view.status_notice = None;
-                        view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
-                        view.scroll_handle.scroll_to_bottom();
-                    }
-                    Ok(Err(err)) => {
-                        view.status_notice = Some(format!("Falha ao enviar: {err}"));
-                    }
-                    Err(err) => {
-                        view.status_notice = Some(format!("Erro interno: {err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+        self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
     }
 
     fn upload_and_send_voice_note(
@@ -775,88 +1488,55 @@ impl ConversationView {
         let Some(target) = self.current_target(cx) else {
             return;
         };
-        let (core, rt) = {
-            let b = self.bridge.read(cx);
-            (Arc::clone(&b.core), b.rt.clone())
-        };
-        let key = target.key();
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let filename = format!("voice-note-{ts}.wav");
-
-        self.status_notice = Some(format!(
-            "Enviando nota de voz ({})...",
-            format_duration_ms(duration_ms)
-        ));
-        cx.notify();
-
-        let task = rt.spawn(async move {
-            let upload = core
-                .api()
-                .upload_attachment(wav_bytes.clone(), &filename, "audio/wav", false)
-                .await
-                .map_err(|e| e.to_string())?;
-
-            cache_voice_note_bytes(&upload.url, wav_bytes);
-
-            let att = Attachment {
-                url: upload.url,
-                filename: if upload.filename.is_empty() {
-                    filename
-                } else {
-                    upload.filename
-                },
-                size: upload.size,
-                content_type: "audio/wav".to_string(),
-            };
-            let req = SendMessageRequest {
-                content: String::new(),
-                attachments: Some(vec![serde_json::to_value(&att).map_err(|e| e.to_string())?]),
-                reply_to_id,
-                ..Default::default()
-            };
-
-            let msg = match target {
-                ConversationTarget::Channel { channel_id, .. } => {
-                    core.api().send_channel_message(&channel_id, &req).await
-                }
-                ConversationTarget::Dm { room_id } => {
-                    core.api().send_dm_message(&room_id, &req).await
-                }
-                ConversationTarget::DmGroup { group_id } => {
-                    core.api().send_dm_group_message(&group_id, &req).await
-                }
-            }
-            .map_err(|e| e.to_string())?;
-            Ok::<Message, String>(msg)
+        let local_id = self.next_local_message_id();
+        let reply_to = self.resolve_reply_info(&target, reply_to_id.as_deref(), cx);
+        let payload = PendingSendPayload::VoiceNote { wav_bytes };
+        self.pending_messages.push(PendingLocalMessage {
+            local_id: local_id.clone(),
+            channel_id: target.raw_id().to_string(),
+            content: String::new(),
+            attachment_names: vec![format!("Nota de voz ({})", format_duration_ms(duration_ms))],
+            reply_to,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            status: PendingSendStatus::Uploading { progress_pct: None },
+            payload: payload.clone(),
         });
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+        self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
+    }
 
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(Ok(msg)) => {
-                        view.sync_voice_players(std::slice::from_ref(&msg), cx);
-                        if let Some(list) = view.fetched_history.get_mut(&key) {
-                            upsert_msg(list, msg);
-                        }
-                        view.status_notice = None;
-                        view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
-                        view.scroll_handle.scroll_to_bottom();
-                    }
-                    Ok(Err(err)) => {
-                        view.status_notice = Some(format!("Erro ao enviar áudio: {err}"));
-                    }
-                    Err(err) => {
-                        view.status_notice = Some(format!("Erro interno: {err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    fn upload_and_send_attachment(
+        &mut self,
+        path: PathBuf,
+        reply_to_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.current_target(cx) else {
+            return;
+        };
+        let filename = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("anexo")
+            .to_string();
+        let local_id = self.next_local_message_id();
+        let reply_to = self.resolve_reply_info(&target, reply_to_id.as_deref(), cx);
+        let payload = PendingSendPayload::Attachment { path };
+        self.pending_messages.push(PendingLocalMessage {
+            local_id: local_id.clone(),
+            channel_id: target.raw_id().to_string(),
+            content: String::new(),
+            attachment_names: vec![filename],
+            reply_to,
+            created_at: chrono::Utc::now().to_rfc3339(),
+            status: PendingSendStatus::Uploading { progress_pct: None },
+            payload: payload.clone(),
+        });
+        self.scroll_handle.scroll_to_bottom();
+        cx.notify();
+        self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
     }
 
     fn save_message_edit(
@@ -907,61 +1587,6 @@ impl ConversationView {
                     }
                     Ok(Err(err)) => {
                         view.status_notice = Some(format!("Erro ao editar: {err}"));
-                    }
-                    Err(err) => {
-                        view.status_notice = Some(format!("Erro interno: {err}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn delete_message(&mut self, message_id: String, cx: &mut Context<Self>) {
-        let Some(target) = self.current_target(cx) else {
-            return;
-        };
-        let (core, rt) = {
-            let b = self.bridge.read(cx);
-            (Arc::clone(&b.core), b.rt.clone())
-        };
-        let key = target.key();
-        let mid_clone = message_id.clone();
-        let target_clone = target.clone();
-
-        let task = rt.spawn(async move {
-            match target_clone {
-                ConversationTarget::Channel { channel_id, .. } => core
-                    .api()
-                    .delete_channel_message(&channel_id, &mid_clone)
-                    .await
-                    .map_err(|e| e.to_string()),
-                ConversationTarget::Dm { room_id } => core
-                    .api()
-                    .delete_dm_message(&room_id, &mid_clone)
-                    .await
-                    .map_err(|e| e.to_string()),
-                ConversationTarget::DmGroup { group_id } => core
-                    .api()
-                    .delete_dm_group_message(&group_id, &mid_clone)
-                    .await
-                    .map_err(|e| e.to_string()),
-            }
-        });
-
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(Ok(())) => {
-                        if let Some(list) = view.fetched_history.get_mut(&key) {
-                            list.retain(|m| m.id != message_id);
-                        }
-                        view.load_messages_for_target(target, None, cx);
-                    }
-                    Ok(Err(err)) => {
-                        view.status_notice = Some(format!("Erro ao excluir: {err}"));
                     }
                     Err(err) => {
                         view.status_notice = Some(format!("Erro interno: {err}"));
@@ -1331,6 +1956,7 @@ impl ConversationView {
         let Some(target) = self.current_target(cx) else {
             return;
         };
+        let call_key = target.key();
         let (core, media, rt, settings) = {
             let b = self.bridge.read(cx);
             (
@@ -1412,7 +2038,8 @@ impl ConversationView {
             let _ = this.update(cx, |view, cx| {
                 match res {
                     Ok(Ok(_room)) => {
-                        view.status_notice = Some("Conectado à chamada de voz.".to_string());
+                        view.active_dm_call_key = Some(call_key);
+                        view.status_notice = None;
                     }
                     Ok(Err(err)) => {
                         view.status_notice = Some(format!("Erro na chamada: {err}"));
@@ -1435,10 +2062,20 @@ impl ConversationView {
     ) {
         match action {
             MessageAction::Reply(msg) => {
+                self.quick_react_message_id = None;
                 self.composer
                     .update(cx, |c, cx| c.set_replying_to(Some(msg), Some(window), cx));
             }
+            MessageAction::ToggleQuickReact(msg_id) => {
+                if self.quick_react_message_id.as_deref() == Some(msg_id.as_str()) {
+                    self.quick_react_message_id = None;
+                } else {
+                    self.quick_react_message_id = Some(msg_id);
+                }
+                cx.notify();
+            }
             MessageAction::OpenReactionPicker(msg_id) => {
+                self.quick_react_message_id = None;
                 self.pending_reaction_message_id = Some(msg_id);
                 self.picker_open = true;
                 self.picker
@@ -1447,21 +2084,321 @@ impl ConversationView {
                 cx.notify();
             }
             MessageAction::ToggleReaction { message_id, emoji } => {
+                self.quick_react_message_id = None;
                 self.toggle_reaction(message_id, emoji, cx);
             }
             MessageAction::TogglePin(msg_id) => {
                 self.toggle_pin(msg_id, cx);
             }
             MessageAction::StartEdit(msg) => {
-                self.composer
-                    .update(cx, |c, cx| c.set_editing(Some(msg), Some(window), cx));
+                self.quick_react_message_id = None;
+                self.editing_message = Some((msg.id, msg.content));
+                window.focus(&self.inline_edit_focus);
+                cx.notify();
+            }
+            MessageAction::UpdateInlineEditDraft(draft) => {
+                if let Some((_, ref mut current)) = self.editing_message {
+                    *current = draft;
+                    cx.notify();
+                }
+            }
+            MessageAction::SaveInlineEdit {
+                message_id,
+                content,
+            } => {
+                let trimmed = content.trim().to_string();
+                if !trimmed.is_empty() {
+                    self.save_message_edit(message_id, trimmed, cx);
+                }
+                self.editing_message = None;
+                let composer_fh = self.composer.read(cx).focus_handle(cx);
+                window.focus(&composer_fh);
+                cx.notify();
+            }
+            MessageAction::CancelInlineEdit => {
+                self.editing_message = None;
+                let composer_fh = self.composer.read(cx).focus_handle(cx);
+                window.focus(&composer_fh);
+                cx.notify();
             }
             MessageAction::Delete(msg_id) => {
-                self.delete_message(msg_id, cx);
+                if let Some(target) = self.current_target(cx) {
+                    let channel_id = target.raw_id().to_string();
+                    self.bridge.update(cx, |b, cx| {
+                        b.open_global_confirm(
+                            "Excluir Mensagem",
+                            "Tem certeza que deseja excluir esta mensagem?",
+                            "Excluir",
+                            true,
+                            ContextMenuAction::DeleteMessage {
+                                channel_id,
+                                message_id: msg_id,
+                            },
+                            cx,
+                        );
+                    });
+                }
             }
             MessageAction::OpenProfile(user) => {
-                self.bridge
-                    .update(cx, |b, cx| b.open_modal(ActiveModal::UserProfile(user), cx));
+                let pos = window.mouse_position();
+                self.bridge.update(cx, |b, cx| {
+                    b.open_user_profile(user, Some((f32::from(pos.x), f32::from(pos.y))), cx)
+                });
+            }
+            MessageAction::OpenLightbox(url) => {
+                self.bridge.update(cx, |b, cx| {
+                    b.open_modal(ActiveModal::ImageLightbox(url), cx);
+                });
+            }
+            MessageAction::OpenUrl(url) => {
+                cx.open_url(&url);
+            }
+            MessageAction::CopyText(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.status_notice = Some("Copiado para a área de transferência".to_string());
+                cx.notify();
+            }
+            MessageAction::ToggleSpoiler {
+                message_id,
+                spoiler_id,
+            } => {
+                let key = (message_id, spoiler_id);
+                if !self.revealed_spoilers.insert(key.clone()) {
+                    self.revealed_spoilers.remove(&key);
+                }
+                cx.notify();
+            }
+            MessageAction::NavigateChannel(channel_id) => {
+                let found = {
+                    let b = self.bridge.read(cx);
+                    b.snapshot.guilds.iter().find_map(|g| {
+                        g.channels
+                            .iter()
+                            .find(|c| c.id == channel_id)
+                            .map(|c| (g.id.clone(), c.channel_type == ChannelType::Voice))
+                    })
+                };
+                if let Some((guild_id, is_voice)) = found {
+                    self.bridge.update(cx, |b, cx| {
+                        if is_voice {
+                            b.join_voice_channel(channel_id, cx);
+                        } else {
+                            b.set_active_view(
+                                ActiveView::GuildChannel {
+                                    guild_id,
+                                    channel_id,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                }
+            }
+            MessageAction::JumpToMessage(target_id) => {
+                if let Some(target) = self.current_target(cx) {
+                    let messages = self.collect_messages(&target, cx);
+                    if let Some(idx) = messages.iter().position(|m| m.id == target_id) {
+                        // Child 0 is the "load-more" button when `oldest_msg_id.is_some()`.
+                        let scroll_idx = idx + 1;
+                        self.scroll_handle.scroll_to_item(scroll_idx);
+                        self.highlighted_message_id = Some(target_id.clone());
+                        let target_for_clear = target_id;
+                        self._highlight_clear_task = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(2)).await;
+                            let _ = this.update(cx, |view, cx| {
+                                if view.highlighted_message_id.as_deref()
+                                    == Some(target_for_clear.as_str())
+                                {
+                                    view.highlighted_message_id = None;
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                        cx.notify();
+                    }
+                }
+            }
+            MessageAction::ToggleFavoriteGif {
+                gif_url,
+                preview_url,
+                title,
+            } => {
+                self.bridge.update(cx, |b, cx| {
+                    b.toggle_favorite_gif(gif_url, preview_url, title, cx);
+                });
+            }
+            MessageAction::RequestE2eeKey(msg) => {
+                self.bridge.update(cx, |b, cx| {
+                    b.request_e2ee_key(msg, cx);
+                });
+            }
+            MessageAction::OpenAuthorContextMenu { user, position } => {
+                let target = self.current_target(cx);
+                let (is_self, guild_perms, guild_id_opt) = {
+                    let b = self.bridge.read(cx);
+                    let is_self = b
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .is_some_and(|u| u.id == user.id);
+                    let (perms, gid) = match &target {
+                        Some(ConversationTarget::Channel { guild_id, .. }) => {
+                            (evaluate_guild_permissions(b, guild_id), Some(guild_id.clone()))
+                        }
+                        _ => (0, None),
+                    };
+                    (is_self, perms, gid)
+                };
+
+                let mut entries = vec![ContextMenuEntry::Item {
+                    label: "Ver Perfil".to_string(),
+                    icon: Some("icons/users.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::OpenUserProfile(user.clone()),
+                }];
+                if !is_self {
+                    entries.push(ContextMenuEntry::Item {
+                        label: "Enviar Mensagem".to_string(),
+                        icon: Some("icons/message-square.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::OpenDmWithUser(user.id.clone()),
+                    });
+                }
+
+                if let Some(gid) = guild_id_opt {
+                    if !is_self {
+                        let can_mute = (guild_perms & (PERM_ADMINISTRATOR | PERM_MUTE_MEMBERS)) != 0;
+                        let can_kick = (guild_perms & (PERM_ADMINISTRATOR | PERM_KICK_MEMBERS)) != 0;
+                        let can_ban = (guild_perms & (PERM_ADMINISTRATOR | PERM_BAN_MEMBERS)) != 0;
+                        if can_mute || can_kick || can_ban {
+                            entries.push(ContextMenuEntry::Separator);
+                        }
+                        if can_mute {
+                            entries.push(ContextMenuEntry::Item {
+                                label: "Silenciar (5 min)".to_string(),
+                                icon: Some("icons/volume-x.svg"),
+                                destructive: false,
+                                action: ContextMenuAction::MuteMember {
+                                    guild_id: gid.clone(),
+                                    user_id: user.id.clone(),
+                                    duration_secs: 300,
+                                },
+                            });
+                        }
+                        if can_kick {
+                            entries.push(ContextMenuEntry::Item {
+                                label: "Expulsar".to_string(),
+                                icon: Some("icons/x.svg"),
+                                destructive: true,
+                                action: ContextMenuAction::KickMember {
+                                    guild_id: gid.clone(),
+                                    user_id: user.id.clone(),
+                                },
+                            });
+                        }
+                        if can_ban {
+                            entries.push(ContextMenuEntry::Item {
+                                label: "Banir".to_string(),
+                                icon: Some("icons/trash-2.svg"),
+                                destructive: true,
+                                action: ContextMenuAction::BanMember {
+                                    guild_id: gid,
+                                    user_id: user.id.clone(),
+                                },
+                            });
+                        }
+                    }
+                }
+
+                entries.push(ContextMenuEntry::Separator);
+                entries.push(ContextMenuEntry::Item {
+                    label: "Copiar ID".to_string(),
+                    icon: Some("icons/copy.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::CopyText(user.id),
+                });
+
+                self.bridge.update(cx, |b, cx| {
+                    b.open_context_menu(position, entries, cx);
+                });
+            }
+            MessageAction::OpenContextMenu { message, position } => {
+                let Some(target) = self.current_target(cx) else {
+                    return;
+                };
+                let channel_id = target.raw_id().to_string();
+                let (is_own, can_manage_messages) = {
+                    let b = self.bridge.read(cx);
+                    let own = b
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .is_some_and(|u| u.id == message.author_id);
+                    let manage = evaluate_can_manage_messages(b, &target);
+                    (own, manage)
+                };
+                let can_pin =
+                    !matches!(target, ConversationTarget::Channel { .. }) || can_manage_messages;
+                let can_delete = is_own || can_manage_messages;
+
+                let mut entries = vec![ContextMenuEntry::Item {
+                    label: "Responder".to_string(),
+                    icon: Some("icons/reply.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::ReplyMessage(message.id.clone()),
+                }];
+                if is_own {
+                    entries.push(ContextMenuEntry::Item {
+                        label: "Editar Mensagem".to_string(),
+                        icon: Some("icons/pencil.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::EditMessage(message.id.clone()),
+                    });
+                }
+                entries.push(ContextMenuEntry::Item {
+                    label: "Copiar Texto".to_string(),
+                    icon: Some("icons/copy.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::CopyText(message.content.clone()),
+                });
+                if can_pin {
+                    entries.push(ContextMenuEntry::Item {
+                        label: if message.is_pinned {
+                            "Desafixar".to_string()
+                        } else {
+                            "Fixar".to_string()
+                        },
+                        icon: Some("icons/pin.svg"),
+                        destructive: false,
+                        action: ContextMenuAction::PinMessage {
+                            channel_id: channel_id.clone(),
+                            message_id: message.id.clone(),
+                            currently_pinned: message.is_pinned,
+                        },
+                    });
+                }
+                if can_delete {
+                    entries.push(ContextMenuEntry::Item {
+                        label: "Excluir Mensagem".to_string(),
+                        icon: Some("icons/trash-2.svg"),
+                        destructive: true,
+                        action: ContextMenuAction::DeleteMessage {
+                            channel_id,
+                            message_id: message.id.clone(),
+                        },
+                    });
+                }
+                entries.push(ContextMenuEntry::Separator);
+                entries.push(ContextMenuEntry::Item {
+                    label: "Copiar ID da Mensagem".to_string(),
+                    icon: Some("icons/copy.svg"),
+                    destructive: false,
+                    action: ContextMenuAction::CopyText(message.id),
+                });
+
+                self.bridge.update(cx, |b, cx| {
+                    b.open_context_menu(position, entries, cx);
+                });
             }
         }
     }
@@ -1604,18 +2541,209 @@ impl Render for ConversationView {
             self.resolve_header_info(cx);
         let typing_names = self.resolve_typing_names(&target, cx);
 
-        let (current_user_id, speaking_ids) = {
+        if self.pending_focus_inline_edit {
+            self.pending_focus_inline_edit = false;
+            window.focus(&self.inline_edit_focus);
+        }
+        if self.pending_focus_composer {
+            self.pending_focus_composer = false;
+            let composer_fh = self.composer.read(cx).focus_handle(cx);
+            window.focus(&composer_fh);
+        }
+
+        let (
+            current_user_id,
+            current_user_opt,
+            compact_density,
+            speaking_ids,
+            show_member_list,
+            voice_muted,
+            voice_deafened,
+            voice_screensharing,
+            active_dm_call_participants,
+            base_url,
+            custom_emojis,
+            key_request_feedback,
+            can_manage_messages,
+            mention_ctx,
+            censor_usernames,
+            favorite_gif_urls,
+            link_previews_snapshot,
+        ) = {
             let b = self.bridge.read(cx);
+            let active_vc = b.snapshot.active_voice_channel_id.as_deref();
+            let call_matches_target = match &target {
+                ConversationTarget::Dm { room_id } => active_vc.is_some_and(|cid| {
+                    cid == room_id
+                        || cid == format!("dm:{room_id}")
+                        || cid == format!("dm-{room_id}")
+                        || cid.contains(room_id.as_str())
+                }) || self.active_dm_call_key.as_deref() == Some(key.as_str()),
+                ConversationTarget::DmGroup { group_id } => active_vc.is_some_and(|cid| {
+                    cid == group_id
+                        || cid == format!("group:{group_id}")
+                        || cid == format!("dm_group:{group_id}")
+                        || cid.contains(group_id.as_str())
+                }) || self.active_dm_call_key.as_deref() == Some(key.as_str()),
+                ConversationTarget::Channel { .. } => false,
+            };
+
+            let call_participants: Option<Vec<(String, Option<String>, bool)>> =
+                if call_matches_target {
+                    let mut list: Vec<(String, Option<String>, bool)> = active_vc
+                        .and_then(|cid| b.snapshot.voice_states_by_channel.get(cid))
+                        .map(|sessions| {
+                            sessions
+                                .iter()
+                                .map(|vs| {
+                                    let uname = vs
+                                        .user
+                                        .display_name
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&vs.user.username)
+                                        .to_string();
+                                    let speaking =
+                                        b.speaking_user_ids.iter().any(|id| id == &vs.user_id);
+                                    (uname, vs.user.avatar_url.clone(), speaking)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if list.is_empty() {
+                        if let Some(me) = b.snapshot.current_user.as_ref() {
+                            let me_name = me
+                                .display_name
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&me.username)
+                                .to_string();
+                            let speaking = b.speaking_user_ids.iter().any(|id| id == &me.id);
+                            list.push((me_name, me.avatar_url.clone(), speaking));
+                        }
+                        match &target {
+                            ConversationTarget::Dm { room_id } => {
+                                if let Some(room) =
+                                    b.snapshot.dm_rooms.iter().find(|r| &r.id == room_id)
+                                {
+                                    let rec_name = room
+                                        .recipient
+                                        .display_name
+                                        .as_deref()
+                                        .filter(|s| !s.trim().is_empty())
+                                        .unwrap_or(&room.recipient.username)
+                                        .to_string();
+                                    let speaking = b
+                                        .speaking_user_ids
+                                        .iter()
+                                        .any(|id| id == &room.recipient.id);
+                                    list.push((rec_name, room.recipient.avatar_url.clone(), speaking));
+                                }
+                            }
+                            ConversationTarget::DmGroup { group_id } => {
+                                if let Some(grp) =
+                                    b.snapshot.dm_groups.iter().find(|g| &g.id == group_id)
+                                {
+                                    for m in &grp.members {
+                                        if b.snapshot
+                                            .current_user
+                                            .as_ref()
+                                            .is_some_and(|me| me.id == m.id)
+                                        {
+                                            continue;
+                                        }
+                                        let m_name = m
+                                            .display_name
+                                            .as_deref()
+                                            .filter(|s| !s.trim().is_empty())
+                                            .unwrap_or(&m.username)
+                                            .to_string();
+                                        let speaking =
+                                            b.speaking_user_ids.iter().any(|id| id == &m.id);
+                                        list.push((m_name, m.avatar_url.clone(), speaking));
+                                    }
+                                }
+                            }
+                            ConversationTarget::Channel { .. } => {}
+                        }
+                    }
+                    Some(list)
+                } else {
+                    None
+                };
+
+            let mention_ctx = Rc::new(build_mention_context(b, &target));
+            let censor_usernames = b.should_censor_usernames();
+            let favorite_gif_urls: Rc<HashSet<String>> = Rc::new(
+                b.favorite_gifs
+                    .iter()
+                    .map(|g| g.gif_url.clone())
+                    .collect(),
+            );
+            let link_previews_snapshot = b.link_previews.clone();
+
             (
                 b.snapshot
                     .current_user
                     .as_ref()
                     .map(|u| u.id.clone())
                     .unwrap_or_default(),
+                b.snapshot.current_user.clone(),
+                b.snapshot
+                    .settings
+                    .chat_density
+                    .eq_ignore_ascii_case("compact"),
                 b.speaking_user_ids.clone(),
+                b.show_member_list,
+                b.snapshot.voice_muted,
+                b.snapshot.voice_deafened,
+                b.snapshot.voice_screensharing,
+                call_participants,
+                b.base_url.clone(),
+                Rc::new(build_custom_emoji_map(b, &target)),
+                b.key_request_feedback.clone(),
+                evaluate_can_manage_messages(b, &target),
+                mention_ctx,
+                censor_usernames,
+                favorite_gif_urls,
+                link_previews_snapshot,
             )
         };
+        let need_refresh_favs = !self.favorite_gifs_requested;
+        if need_refresh_favs {
+            self.favorite_gifs_requested = true;
+        }
+        let mut urls_to_fetch: Vec<String> = Vec::new();
+        let mut message_preview_urls: Vec<Vec<String>> = Vec::with_capacity(messages.len());
+        for msg in &messages {
+            let urls = if !msg.content.trim().is_empty() {
+                extract_previewable_urls(&msg.content, 3)
+            } else {
+                Vec::new()
+            };
+            for u in &urls {
+                if !link_previews_snapshot.contains_key(u)
+                    && self.requested_preview_urls.insert(u.clone())
+                {
+                    urls_to_fetch.push(u.clone());
+                }
+            }
+            message_preview_urls.push(urls);
+        }
+        if need_refresh_favs || !urls_to_fetch.is_empty() {
+            self.bridge.update(cx, |b, cx| {
+                if need_refresh_favs && b.favorite_gifs.is_empty() {
+                    b.refresh_favorite_gifs(cx);
+                }
+                for u in urls_to_fetch {
+                    b.fetch_link_preview(u, cx);
+                }
+            });
+        }
+        let show_members_btn = !matches!(target, ConversationTarget::Dm { .. });
         let reactions_enabled = !matches!(target, ConversationTarget::DmGroup { .. });
+        let can_pin = !matches!(target, ConversationTarget::Channel { .. }) || can_manage_messages;
         let view_entity = cx.entity().clone();
         let search_focused = self.search_focus.is_focused(window);
 
@@ -1630,11 +2758,19 @@ impl Render for ConversationView {
 
         // Build message list elements
         let mut msg_elements = Vec::with_capacity(messages.len());
-        let mut prev_author: Option<String> = None;
-        for msg in &messages {
-            let grouped = prev_author.as_deref() == Some(msg.author_id.as_str())
-                && msg.reply_to.is_none();
-            prev_author = Some(msg.author_id.clone());
+        let mut prev_msg: Option<&Message> = None;
+        for (msg, preview_urls) in messages.iter().zip(message_preview_urls.into_iter()) {
+            let grouped = prev_msg.is_some_and(|prev| {
+                !prev.author_id.is_empty()
+                    && prev.author_id == msg.author_id
+                    && msg.reply_to.is_none()
+                    && super::time::is_within_grouping_window(
+                        &prev.created_at,
+                        &msg.created_at,
+                        300,
+                    )
+            });
+            prev_msg = Some(msg);
 
             let voice_players: Vec<(String, Entity<VoiceNotePlayerView>)> = msg
                 .attachments
@@ -1647,17 +2783,273 @@ impl Render for ConversationView {
                 .collect();
 
             let is_speaking = speaking_ids.iter().any(|id| id == &msg.author_id);
+            let is_own = !current_user_id.is_empty() && msg.author_id == current_user_id;
+            let can_delete = is_own || can_manage_messages;
+            let author_role_color = mention_ctx
+                .users_by_key
+                .get(&msg.author_id.to_ascii_lowercase())
+                .and_then(|u| u.role_color);
+            let reply_author_role_color = msg.reply_to.as_ref().and_then(|r| {
+                mention_ctx
+                    .users_by_key
+                    .get(&r.author.id.to_ascii_lowercase())
+                    .and_then(|u| u.role_color)
+            });
+            let is_highlighted = self.highlighted_message_id.as_deref() == Some(msg.id.as_str());
+            let revealed_spoilers: HashSet<usize> = self
+                .revealed_spoilers
+                .iter()
+                .filter(|(mid, _)| mid == &msg.id)
+                .map(|(_, sid)| *sid)
+                .collect();
+            let link_previews: Vec<LinkPreview> = preview_urls
+                .into_iter()
+                .filter_map(|u| link_previews_snapshot.get(&u).and_then(|opt| opt.clone()))
+                .collect();
+
+            let inline_edit = self
+                .editing_message
+                .as_ref()
+                .filter(|(eid, _)| eid == &msg.id)
+                .map(|(_, draft)| InlineEditProps {
+                    draft: draft.clone(),
+                    focus_handle: self.inline_edit_focus.clone(),
+                    is_focused: self.inline_edit_focus.is_focused(window),
+                });
+            let show_quick_react =
+                self.quick_react_message_id.as_deref() == Some(msg.id.as_str());
 
             msg_elements.push(MessageItemView {
                 message: msg.clone(),
                 current_user_id: current_user_id.clone(),
+                base_url: base_url.clone(),
+                custom_emojis: Rc::clone(&custom_emojis),
+                mention_ctx: Rc::clone(&mention_ctx),
+                author_role_color,
+                reply_author_role_color,
+                censor_usernames,
+                is_highlighted,
+                revealed_spoilers,
+                link_previews,
+                favorite_gif_urls: Rc::clone(&favorite_gif_urls),
+                key_request_feedback: key_request_feedback.get(&msg.id).cloned(),
+                can_pin,
+                can_delete,
                 is_speaking,
                 grouped_with_prev: grouped,
+                compact_density,
                 reactions_enabled,
+                show_quick_react,
+                inline_edit,
                 voice_players,
                 on_action: Rc::clone(&on_action),
             });
         }
+
+        let current_channel_id = target.raw_id();
+        let pending_author_name = current_user_opt
+            .as_ref()
+            .and_then(|u| u.display_name.as_deref().filter(|s| !s.trim().is_empty()).or(Some(&u.username)))
+            .unwrap_or("Você")
+            .to_string();
+        let pending_author_avatar = current_user_opt
+            .as_ref()
+            .and_then(|u| u.avatar_url.as_deref())
+            .map(|u| resolve_media_url(&base_url, u));
+        let pending_elements: Vec<gpui::AnyElement> = self
+            .pending_messages
+            .iter()
+            .filter(|p| p.channel_id == current_channel_id)
+            .map(|p| {
+                let is_failed = matches!(p.status, PendingSendStatus::Failed(_));
+                let local_id_retry = p.local_id.clone();
+                let local_id_discard = p.local_id.clone();
+                let ts = format_timestamp(&p.created_at);
+
+                let mut body = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+                if !compact_density {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(pending_author_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(ts.clone()),
+                            ),
+                    );
+                }
+
+                if !p.content.trim().is_empty() {
+                    body = body.child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .child(p.content.clone()),
+                    );
+                }
+
+                if !p.attachment_names.is_empty() {
+                    let status_label = match &p.status {
+                        PendingSendStatus::Uploading {
+                            progress_pct: Some(pct),
+                        } => format!("Enviando ({pct}%)..."),
+                        PendingSendStatus::Uploading { progress_pct: None } => {
+                            "Enviando anexo...".to_string()
+                        }
+                        PendingSendStatus::Sending => "Enviando...".to_string(),
+                        PendingSendStatus::Failed(_) => "Falha no envio".to_string(),
+                    };
+                    body = body.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgb(BG_ELEVATED))
+                            .border_1()
+                            .border_color(rgba(BORDER_SUBTLE))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .child(svg_icon("icons/paperclip.svg", 13.0, rgb(TEXT_MUTED)))
+                            .child(
+                                div()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(p.attachment_names.join(", ")),
+                            )
+                            .child(div().text_color(rgb(TEXT_MUTED)).child(status_label)),
+                    );
+                }
+
+                if let PendingSendStatus::Failed(ref err) = p.status {
+                    body = body.child(
+                        div()
+                            .mt(px(2.0))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0xda373c1a))
+                            .border_1()
+                            .border_color(rgba(0xda373c44))
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .text_xs()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(rgb(DND_RED))
+                                    .child(format!("Falha ao enviar: {err}")),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "pending-retry-{}",
+                                        p.local_id
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb(BRAND))
+                                    .hover(|s| s.bg(rgb(BRAND_HOVER)))
+                                    .text_color(rgb(0xffffff))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_pending_message(local_id_retry.clone(), cx);
+                                    }))
+                                    .child("Tentar novamente"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "pending-discard-{}",
+                                        p.local_id
+                                    )))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgba(0xda373c2e))
+                                    .hover(|s| s.bg(rgba(0xda373c4d)))
+                                    .text_color(rgb(DND_RED))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.discard_pending_message(&local_id_discard, cx);
+                                    }))
+                                    .child("Excluir"),
+                            ),
+                    );
+                }
+
+                let mut row = div()
+                    .id(SharedString::from(format!("pending-msg-{}", p.local_id)))
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(if compact_density { 2.0 } else { 6.0 }))
+                    .when(!is_failed, |el| el.opacity(0.65))
+                    .when(is_failed, |el| {
+                        el.border_l_2()
+                            .border_color(rgb(DND_RED))
+                            .bg(rgba(0xda373c14))
+                    });
+
+                if compact_density {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family("monospace")
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(TEXT_MUTED))
+                                    .child(format!("[{ts}]")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(format!("{pending_author_name}:")),
+                            )
+                            .child(body),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(12.0))
+                            .child(div().w(px(40.0)).flex_shrink_0().child(avatar_circle(
+                                &pending_author_name,
+                                pending_author_avatar.as_deref(),
+                                38.0,
+                                false,
+                                None,
+                            )))
+                            .child(body),
+                    );
+                }
+
+                gpui::IntoElement::into_any_element(row)
+            })
+            .collect();
 
         let oldest_msg_id = messages.first().map(|m| m.id.clone());
 
@@ -1668,6 +3060,11 @@ impl Render for ConversationView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.quick_react_message_id.take().is_some() {
+                    cx.notify();
+                }
+            }))
             // 1. ChatHeader
             .child(
                 div()
@@ -1723,38 +3120,193 @@ impl Render for ConversationView {
                             .flex_shrink_0()
                             .when(show_call_btn, |el| {
                                 el.child(
-                                    icon_button("chat-dm-call-btn", "📞", false, false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_dm_or_group_call(cx);
-                                        })),
+                                    svg_icon_button(
+                                        "chat-dm-call-btn",
+                                        "icons/phone.svg",
+                                        false,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_dm_or_group_call(cx);
+                                    })),
                                 )
                             })
                             .child(
-                                icon_button("chat-pins-toggle", "📌", self.show_pinned, false)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_pinned = !this.show_pinned;
-                                        if this.show_pinned {
-                                            this.load_pins(cx);
-                                        }
-                                        cx.notify();
-                                    })),
+                                svg_icon_button(
+                                    "chat-pins-toggle",
+                                    "icons/pin.svg",
+                                    self.show_pinned,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_pinned = !this.show_pinned;
+                                    if this.show_pinned {
+                                        this.load_pins(cx);
+                                    }
+                                    cx.notify();
+                                })),
                             )
-                            .child(
-                                icon_button("chat-search-toggle", "🔍", self.show_search, false)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_search = !this.show_search;
-                                        if this.show_search {
-                                            window.focus(&this.search_focus);
-                                        } else {
-                                            this.search_query.clear();
-                                            this.search_results.clear();
-                                            this.has_searched = false;
-                                        }
-                                        cx.notify();
+                            .when(show_members_btn, |el| {
+                                el.child(
+                                    svg_icon_button(
+                                        "chat-members-toggle",
+                                        "icons/users.svg",
+                                        show_member_list,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| b.toggle_member_list(cx));
                                     })),
+                                )
+                            })
+                            .child(
+                                svg_icon_button(
+                                    "chat-search-toggle",
+                                    "icons/search.svg",
+                                    self.show_search,
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_search = !this.show_search;
+                                    if this.show_search {
+                                        window.focus(&this.search_focus);
+                                    } else {
+                                        this.search_query.clear();
+                                        this.search_results.clear();
+                                        this.has_searched = false;
+                                    }
+                                    cx.notify();
+                                })),
                             ),
                     ),
             )
+            // Compact DM / Group active call banner
+            .when_some(active_dm_call_participants, |el, participants| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .bg(rgb(BG_DARKEST))
+                        .border_b_1()
+                        .border_color(rgba(BORDER_SUBTLE))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w(px(8.0))
+                                        .h(px(8.0))
+                                        .rounded_full()
+                                        .bg(rgb(SPEAKING_GREEN)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(SPEAKING_GREEN))
+                                        .child("Chamada de voz ativa"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .children(participants.into_iter().take(6).map(
+                                            |(name, av_url, speaking)| {
+                                                avatar_circle(
+                                                    &name,
+                                                    av_url.as_deref(),
+                                                    28.0,
+                                                    speaking,
+                                                    None,
+                                                )
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    icon_circle_button(
+                                        "dm-call-mute",
+                                        if voice_muted {
+                                            "icons/mic-off.svg"
+                                        } else {
+                                            "icons/mic.svg"
+                                        },
+                                        false,
+                                        voice_muted,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| b.toggle_mute(cx));
+                                    })),
+                                )
+                                .child(
+                                    icon_circle_button(
+                                        "dm-call-deafen",
+                                        if voice_deafened {
+                                            "icons/headphone-off.svg"
+                                        } else {
+                                            "icons/headphones.svg"
+                                        },
+                                        false,
+                                        voice_deafened,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| b.toggle_deafen(cx));
+                                    })),
+                                )
+                                .child(
+                                    icon_circle_button(
+                                        "dm-call-screen",
+                                        "icons/monitor.svg",
+                                        voice_screensharing,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.open_modal(ActiveModal::ScreenShare, cx);
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    icon_circle_button(
+                                        "dm-call-stage",
+                                        "icons/maximize-2.svg",
+                                        false,
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.bridge.update(cx, |b, cx| {
+                                            b.set_active_view(ActiveView::VoiceStage, cx);
+                                        });
+                                    })),
+                                )
+                                .child(
+                                    icon_circle_button(
+                                        "dm-call-disconnect",
+                                        "icons/phone-off.svg",
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.active_dm_call_key = None;
+                                        this.bridge.update(cx, |b, cx| b.leave_voice(cx));
+                                    })),
+                                ),
+                        ),
+                )
+            })
             // 2. Collapsible PinnedMessagesBanner
             .when(self.show_pinned, |el| {
                 let count = pinned_messages.len();
@@ -1777,9 +3329,13 @@ impl Render for ConversationView {
                                 .text_xs()
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(rgb(TEXT_PRIMARY))
-                                        .child(format!("📌 {count} mensagens fixadas")),
+                                        .child(svg_icon("icons/pin.svg", 13.0, rgb(IDLE_YELLOW)))
+                                        .child(format!("{count} mensagens fixadas")),
                                 )
                                 .child(
                                     div()
@@ -2077,16 +3633,11 @@ impl Render for ConversationView {
                         .text_xs()
                         .child(div().text_color(rgb(TEXT_SECONDARY)).child(notice))
                         .child(
-                            div()
-                                .id("notice-dismiss")
-                                .text_color(rgb(TEXT_MUTED))
-                                .hover(|s| s.text_color(rgb(TEXT_PRIMARY)))
-                                .cursor_pointer()
+                            svg_icon_button("notice-dismiss", "icons/x.svg", false, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.status_notice = None;
                                     cx.notify();
-                                }))
-                                .child("✕"),
+                                })),
                         ),
                 )
             })
@@ -2102,6 +3653,14 @@ impl Render for ConversationView {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.quick_react_message_id.take().is_some() {
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .when_some(oldest_msg_id, |el, before_id| {
                         let target_for_more = target.clone();
                         el.child(
@@ -2138,7 +3697,11 @@ impl Render for ConversationView {
                                 ),
                         )
                     })
-                    .when(self.loading_history && msg_elements.is_empty(), |el| {
+                    .when(
+                        self.loading_history
+                            && msg_elements.is_empty()
+                            && pending_elements.is_empty(),
+                        |el| {
                         el.child(
                             div()
                                 .py(px(32.0))
@@ -2150,7 +3713,11 @@ impl Render for ConversationView {
                                 .child("Carregando mensagens..."),
                         )
                     })
-                    .when(!self.loading_history && msg_elements.is_empty(), |el| {
+                    .when(
+                        !self.loading_history
+                            && msg_elements.is_empty()
+                            && pending_elements.is_empty(),
+                        |el| {
                         el.child(
                             div()
                                 .px(px(24.0))
@@ -2173,17 +3740,52 @@ impl Render for ConversationView {
                                 ),
                         )
                     })
-                    .children(msg_elements),
+                    .children(msg_elements)
+                    .children(pending_elements),
             )
             // 5. TypingIndicator
             .child(render_typing_indicator(&typing_names))
-            // 6. Floating EmojiGifPickerView popover
+            // 6. Floating EmojiGifPickerView popover + click-outside backdrop
             .when(self.picker_open, |el| {
                 el.child(
                     div()
+                        .id("picker-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .bg(rgba(0x00000000))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.picker_open = false;
+                                this.pending_reaction_message_id = None;
+                                this.composer
+                                    .update(cx, |c, cx| c.set_picker_open(false, cx));
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.picker_open = false;
+                                this.pending_reaction_message_id = None;
+                                this.composer
+                                    .update(cx, |c, cx| c.set_picker_open(false, cx));
+                                cx.notify();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("picker-popover")
                         .absolute()
                         .bottom(px(74.0))
                         .right(px(20.0))
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                         .child(self.picker.clone()),
                 )
             })
@@ -2237,6 +3839,31 @@ fn upsert_msg(list: &mut Vec<Message>, msg: Message) {
         *existing = msg;
     } else {
         list.push(msg);
+    }
+}
+
+fn guess_mime_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg") => "audio/ogg",
+        Some("m4a") => "audio/mp4",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("pdf") => "application/pdf",
+        Some("txt") | Some("md") | Some("log") => "text/plain",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
     }
 }
 

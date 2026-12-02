@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
@@ -19,9 +20,9 @@ use zerovc_core::crypto::recovery::{
 
 use crate::bridge::AppBridge;
 use crate::theme::{
-    handle_text_input_key, pill_badge, BG_ACTIVE, BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED,
-    BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER, DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    handle_text_input_key_with_clipboard, pill_badge, svg_icon, svg_icon_button, BG_ACTIVE,
+    BG_DARK, BG_DARKER, BG_DARKEST, BG_ELEVATED, BG_HOVER, BORDER_SUBTLE, BRAND, BRAND_HOVER,
+    DND_RED, IDLE_YELLOW, SPEAKING_GREEN, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,7 @@ struct CloudBackupStatus {
 
 pub struct RecoveryKeyModal {
     bridge: Entity<AppBridge>,
+    modal_focus: FocusHandle,
     mode: RecoveryMode,
     generated_key: Option<RecoveryKeyData>,
     confirmed_safekeeping: bool,
@@ -53,6 +55,7 @@ pub struct RecoveryKeyModal {
     status_abort: Option<AbortHandle>,
     action_task: Option<Task<()>>,
     action_abort: Option<AbortHandle>,
+    save_task: Option<Task<()>>,
     _sub: Subscription,
 }
 
@@ -65,7 +68,7 @@ impl Drop for RecoveryKeyModal {
 
 impl Focusable for RecoveryKeyModal {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.restore_focus.clone()
+        self.modal_focus.clone()
     }
 }
 
@@ -109,6 +112,7 @@ impl RecoveryKeyModal {
 
         Self {
             bridge,
+            modal_focus: cx.focus_handle(),
             mode: RecoveryMode::Generate,
             generated_key,
             confirmed_safekeeping: false,
@@ -123,6 +127,7 @@ impl RecoveryKeyModal {
             status_abort: Some(status_abort),
             action_task: None,
             action_abort: None,
+            save_task: None,
             _sub: sub,
         }
     }
@@ -145,6 +150,7 @@ impl RecoveryKeyModal {
         }
         self.status_task = None;
         self.action_task = None;
+        self.save_task = None;
     }
 
     fn extract_backup_envelope(val: &Value) -> Option<(String, String, String, usize)> {
@@ -195,6 +201,81 @@ impl RecoveryKeyModal {
         self.copied = true;
         self.error_message = None;
         cx.notify();
+    }
+
+    fn save_generated_key_txt(&mut self, cx: &mut Context<Self>) {
+        let Some(ref key_data) = self.generated_key else {
+            self.error_message = Some("Gere uma chave de recuperação primeiro.".to_string());
+            cx.notify();
+            return;
+        };
+        let content = Zeroizing::new(format!(
+            "ZeroVC - Chave de Recuperação E2EE\n\n{}\n\nGuarde este arquivo em um local seguro.\n",
+            key_data.recovery_key
+        ));
+        let start_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|home| {
+                let dl = home.join("Downloads");
+                if dl.is_dir() {
+                    dl
+                } else {
+                    home
+                }
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        let rx = cx.prompt_for_new_path(&start_dir, Some("zerovc-recovery-key.txt"));
+        let rt = self.bridge.read(cx).rt.clone();
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(Ok(Some(path))) => {
+                    let write_path = path.clone();
+                    let write_res = rt
+                        .spawn(async move {
+                            tokio::task::spawn_blocking(move || {
+                                std::fs::write(&write_path, content.as_bytes())
+                                    .map_err(|e| format!("Falha ao salvar arquivo: {e}"))
+                            })
+                            .await
+                            .map_err(|e| format!("Erro interno: {e}"))?
+                        })
+                        .await;
+                    let _ = this.update(cx, |modal, cx| {
+                        modal.save_task = None;
+                        match write_res {
+                            Ok(Ok(())) => {
+                                modal.error_message = None;
+                                modal.success_message =
+                                    Some(format!("Chave salva em {}", path.display()));
+                            }
+                            Ok(Err(err)) => modal.error_message = Some(err),
+                            Err(err) => modal.error_message = Some(err.to_string()),
+                        }
+                        cx.notify();
+                    });
+                }
+                Ok(Ok(None)) => {
+                    let _ = this.update(cx, |modal, _| {
+                        modal.save_task = None;
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = this.update(cx, |modal, cx| {
+                        modal.save_task = None;
+                        modal.error_message =
+                            Some(format!("Falha ao abrir diálogo de salvamento: {err}"));
+                        cx.notify();
+                    });
+                }
+                Err(_) => {
+                    let _ = this.update(cx, |modal, _| {
+                        modal.save_task = None;
+                    });
+                }
+            }
+        }));
     }
 
     fn paste_restore_key(&mut self, cx: &mut Context<Self>) {
@@ -417,6 +498,10 @@ impl RecoveryKeyModal {
                         modal.success_message = Some(format!(
                             "Backup restaurado! {count} sessão(ões) criptografada(s) importada(s) localmente."
                         ));
+                        modal.bridge.update(cx, |b, cx| {
+                            b.refresh_snapshot(cx);
+                            b.close_modal(cx);
+                        });
                     }
                     Ok(Err(err)) => modal.error_message = Some(err),
                     Err(err) => modal.error_message = Some(err.to_string()),
@@ -554,11 +639,15 @@ impl RecoveryKeyModal {
                                     .hover(|s| s.bg(rgb(BG_HOVER)))
                                     .text_color(rgb(TEXT_SECONDARY))
                                     .text_xs()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.regenerate_key(cx);
                                     }))
-                                    .child("↻ Nova Chave"),
+                                    .child(svg_icon("icons/refresh-cw.svg", 12.0, rgb(TEXT_SECONDARY)))
+                                    .child("Nova Chave"),
                             ),
                     )
                     .child(
@@ -573,36 +662,64 @@ impl RecoveryKeyModal {
                     )
                     .child(
                         div()
-                            .id("recovery-copy-btn")
-                            .h(px(36.0))
-                            .rounded(px(8.0))
-                            .bg(if self.copied {
-                                rgb(SPEAKING_GREEN)
-                            } else {
-                                rgb(BG_ELEVATED)
-                            })
-                            .hover(|s| {
-                                if self.copied {
-                                    s.bg(rgb(SPEAKING_GREEN))
-                                } else {
-                                    s.bg(rgb(BG_HOVER))
-                                }
-                            })
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.copy_generated_key(cx);
-                            }))
-                            .child(if self.copied {
-                                "✓ Copiada para a Área de Transferência"
-                            } else {
-                                "Copiar Chave"
-                            }),
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("recovery-copy-btn")
+                                    .flex_1()
+                                    .h(px(36.0))
+                                    .rounded(px(8.0))
+                                    .bg(if self.copied {
+                                        rgb(SPEAKING_GREEN)
+                                    } else {
+                                        rgb(BG_ELEVATED)
+                                    })
+                                    .hover(|s| {
+                                        if self.copied {
+                                            s.bg(rgb(SPEAKING_GREEN))
+                                        } else {
+                                            s.bg(rgb(BG_HOVER))
+                                        }
+                                    })
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.copy_generated_key(cx);
+                                    }))
+                                    .child(if self.copied {
+                                        "Copiada para a Área de Transferência"
+                                    } else {
+                                        "Copiar Chave"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("recovery-save-txt-btn")
+                                    .px(px(14.0))
+                                    .h(px(36.0))
+                                    .rounded(px(8.0))
+                                    .bg(rgb(BG_ELEVATED))
+                                    .hover(|s| s.bg(rgb(BG_HOVER)))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_generated_key_txt(cx);
+                                    }))
+                                    .child("Salvar .txt"),
+                            ),
                     ),
             )
             .child(
@@ -621,8 +738,8 @@ impl RecoveryKeyModal {
                         this.confirmed_safekeeping = !this.confirmed_safekeeping;
                         cx.notify();
                     }))
-                    .child(
-                        div()
+                    .child({
+                        let mut box_div = div()
                             .w(px(18.0))
                             .h(px(18.0))
                             .rounded(px(4.0))
@@ -637,14 +754,14 @@ impl RecoveryKeyModal {
                             } else {
                                 rgba(BORDER_SUBTLE)
                             })
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .child(if self.confirmed_safekeeping { "✓" } else { "" }),
-                    )
+                            .justify_center();
+                        if self.confirmed_safekeeping {
+                            box_div = box_div.child(svg_icon("icons/check.svg", 12.0, rgb(TEXT_PRIMARY)));
+                        }
+                        box_div
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -726,19 +843,25 @@ impl RecoveryKeyModal {
                             } else {
                                 rgb(TEXT_PRIMARY)
                             })
-                            .on_mouse_down(MouseButton::Left, move |_, window, _| {
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                cx.stop_propagation();
                                 window.focus(&focus);
                             })
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                if ev.keystroke.modifiers.control
-                                    && ev.keystroke.key.eq_ignore_ascii_case("v")
-                                {
-                                    this.paste_restore_key(cx);
+                                if ev.keystroke.key == "escape" {
                                     return;
                                 }
-                                if handle_text_input_key(&mut *this.restore_input, ev) {
+                                let clipboard =
+                                    cx.read_from_clipboard().and_then(|item| item.text());
+                                if handle_text_input_key_with_clipboard(
+                                    &mut *this.restore_input,
+                                    ev,
+                                    128,
+                                    clipboard.as_deref(),
+                                ) {
                                     this.restore_cloud_backup(cx);
                                 } else {
+                                    this.error_message = None;
                                     cx.notify();
                                 }
                             }))
@@ -825,21 +948,11 @@ impl Render for RecoveryKeyModal {
                     .child(status_badge),
             )
             .child(
-                div()
-                    .id("recovery-modal-close")
-                    .w(px(28.0))
-                    .h(px(28.0))
-                    .rounded(px(6.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(TEXT_MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(BG_HOVER)).text_color(rgb(TEXT_PRIMARY)))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                svg_icon_button("recovery-modal-close", "icons/x.svg", false, false).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.bridge.update(cx, |b, cx| b.close_modal(cx));
-                    }))
-                    .child("✕"),
+                    }),
+                ),
             );
 
         let body = match self.mode {
@@ -849,6 +962,7 @@ impl Render for RecoveryKeyModal {
 
         let mut card = div()
             .id("recovery-key-modal-card")
+            .track_focus(&self.modal_focus)
             .w(px(480.0))
             .p(px(20.0))
             .rounded(px(12.0))
@@ -858,7 +972,19 @@ impl Render for RecoveryKeyModal {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.modal_focus);
+                }),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.bridge.update(cx, |b, cx| b.close_modal(cx));
+                }
+            }))
             .child(header)
             .child(self.render_mode_tabs(cx))
             .child(body);
