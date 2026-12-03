@@ -52,13 +52,43 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "PortugueseBR"
 !insertmacro MUI_LANGUAGE "English"
 
+Var ShouldRelaunch
+
+Function .onInit
+  StrCpy $ShouldRelaunch "0"
+  IfSilent 0 +2
+    StrCpy $ShouldRelaunch "1"
+
+  ${GetParameters} $R0
+
+  ; Support Tauri v2 updater flags (/P passive, /UPDATE, /R restart)
+  ClearErrors
+  ${GetOptions} $R0 "/P" $R1
+  IfErrors +3
+    SetSilent silent
+    StrCpy $ShouldRelaunch "1"
+
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  IfErrors +3
+    SetSilent silent
+    StrCpy $ShouldRelaunch "1"
+
+  ClearErrors
+  ${GetOptions} $R0 "/R" $R1
+  IfErrors +2
+    StrCpy $ShouldRelaunch "1"
+FunctionEnd
+
 Function CloseRunningApp
-  ; Terminate any running Tauri or GPUI ZeroVC instance so files can be replaced cleanly.
-  nsExec::ExecToLog 'taskkill /F /IM zerovc.exe /T'
+  ; Wait briefly for Tauri's exit(0) to settle, then terminate any remaining ZeroVC processes
+  ; without /T so this installer is never killed if spawned as a child of ZeroVC.exe.
+  Sleep 400
+  nsExec::ExecToLog 'taskkill /F /IM zerovc.exe'
   Pop $0
-  nsExec::ExecToLog 'taskkill /F /IM ZeroVC.exe /T'
+  nsExec::ExecToLog 'taskkill /F /IM ZeroVC.exe'
   Pop $0
-  Sleep 800
+  Sleep 600
 FunctionEnd
 
 Section "Install"
@@ -112,8 +142,8 @@ Section "Install"
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "NoRepair" 1
   WriteRegDWORD HKCU "${UNINSTALL_REG_KEY}" "EstimatedSize" "$0"
 
-  ; Auto-launch after silent auto-update (/S from Tauri or GPUI updater)
-  IfSilent 0 +2
+  ; Auto-launch after silent/passive auto-update (/S from GPUI updater or /P /UPDATE /R from Tauri)
+  StrCmp $ShouldRelaunch "1" 0 +2
     Exec '"$INSTDIR\${APP_EXE}"'
 SectionEnd
 
