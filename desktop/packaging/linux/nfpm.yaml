@@ -9,6 +9,13 @@ description: "ZeroVC Native Desktop Client (Rust/GPUI)"
 homepage: "https://zerovc.safiroko.xyz"
 license: "Proprietary"
 
+replaces:
+  - zero-vc
+conflicts:
+  - zero-vc
+provides:
+  - zero-vc
+
 contents:
   - src: desktop/target/release/zerovc
     dst: /usr/bin/zerovc
@@ -51,7 +58,7 @@ overrides:
       - fontconfig
       - libxcb
       - libX11
-      - wayland-client
+      - libwayland-client
   archlinux:
     depends:
       - alsa-lib
