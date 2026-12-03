@@ -39,10 +39,11 @@ jobs:
           cache-on-failure: true
 
       - name: Build GPUI Desktop Binary (Windows)
+        working-directory: desktop
         shell: pwsh
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo build --manifest-path desktop/Cargo.toml --release -p zerovc-gpui
+        run: cargo build --release -p zerovc-gpui
 
       - name: Build NSIS Installer (ZeroVC-Setup.exe)
         shell: pwsh
@@ -128,8 +129,13 @@ jobs:
             pkg-config \
             libclang-dev \
             clang \
+            lsb-release \
+            wget \
+            software-properties-common \
+            gnupg \
             rpm \
             curl
+          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 21
 
       - name: Install nfpm & appimagetool
         run: |
@@ -150,9 +156,12 @@ jobs:
           cache-on-failure: true
 
       - name: Build GPUI Desktop Binary (Linux)
+        working-directory: desktop
         env:
+          CC: clang-21
+          CXX: clang++-21
           CARGO_INCREMENTAL: "0"
-        run: cargo build --manifest-path desktop/Cargo.toml --release -p zerovc-gpui
+        run: cargo build --release -p zerovc-gpui
 
       - name: Package Linux Bundles (.deb, .rpm, .pacman, AppImage)
         run: |
