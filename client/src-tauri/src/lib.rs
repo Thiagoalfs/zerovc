@@ -407,6 +407,7 @@ pub fn run() {
             commands::media_set_e2ee_key,
             commands::media_ratchet_e2ee_key,
             commands::media_get_diagnostic_stats,
+            commands::export_migrated_settings,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ZeroVC Tauri application")

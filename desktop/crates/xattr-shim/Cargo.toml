@@ -1,0 +1,7 @@
+[package]
+name = "xattr"
+version = "0.2.3"
+edition = "2021"
+
+[dependencies]
+xattr_v1 = { package = "xattr", version = "1" }

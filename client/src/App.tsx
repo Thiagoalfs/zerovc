@@ -44,6 +44,7 @@ const UserProfileModalFocus = React.lazy(() => import('./components/Modals/UserP
 const ImageModal = React.lazy(() => import('./components/Modals/ImageModal').then(m => ({ default: m.ImageModal })));
 import { IncomingCallModal } from './components/DM/IncomingCallModal';
 import { GlobalConfirmModal } from './components/Modals/GlobalConfirmModal';
+import { MandatoryUpdateModal } from './components/Modals/MandatoryUpdateModal';
 import { TitleBar } from './components/Desktop/TitleBar';
 import { ErrorBoundary } from './components/Common/ErrorBoundary';
 import { NetworkStatusBanner } from './components/Common/NetworkStatusBanner';
@@ -165,6 +166,64 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  // Listen for mandatory v2+ desktop updates when running inside Tauri
+  useEffect(() => {
+    if (!isTauri()) return;
+    let disposed = false;
+    const unlisteners: Array<() => void> = [];
+
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        const unsubAvailable = await listen<{
+          version?: string;
+          releaseNotes?: string | Array<{ version: string; note: string }>;
+          mandatory?: boolean;
+        }>('update-available', (ev) => {
+          if (disposed) return;
+          if (ev.payload?.mandatory === true && ev.payload?.version) {
+            setMandatoryUpdate({
+              version: ev.payload.version,
+              releaseNotes: ev.payload.releaseNotes,
+            });
+          }
+        });
+        if (disposed) {
+          unsubAvailable();
+          return;
+        }
+        unlisteners.push(unsubAvailable);
+
+        const unsubCheckResult = await listen<{
+          status?: string;
+          version?: string;
+          mandatory?: boolean;
+        }>('update-check-result', (ev) => {
+          if (disposed) return;
+          if (
+            ev.payload?.status === 'available' &&
+            ev.payload?.mandatory === true &&
+            ev.payload?.version
+          ) {
+            const version = ev.payload.version;
+            setMandatoryUpdate((prev) => (prev ? prev : { version }));
+          }
+        });
+        if (disposed) {
+          unsubCheckResult();
+          return;
+        }
+        unlisteners.push(unsubCheckResult);
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      for (const unsub of unlisteners) {
+        unsub();
+      }
+    };
+  }, []);
+
   // Modals
   const [isCreateServerOpen, setIsCreateServerOpen] = useState(false);
   const [isCreateDMGroupOpen, setIsCreateDMGroupOpen] = useState(false);
@@ -188,6 +247,10 @@ export const App: React.FC = () => {
   const [isServerSettingsOpen, setIsServerSettingsOpen] = useState(false);
   const [channelToEdit, setChannelToEdit] = useState<Channel | null>(null);
   const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
+  const [mandatoryUpdate, setMandatoryUpdate] = useState<{
+    version: string;
+    releaseNotes?: string | Array<{ version: string; note: string }>;
+  } | null>(null);
   const [isMemberListOpen, setIsMemberListOpen] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('zerovc_server_members_open');
@@ -1847,6 +1910,15 @@ export const App: React.FC = () => {
     }
   }, [token, user?.id]);
 
+  const mandatoryUpdateModal =
+    isTauri() && mandatoryUpdate ? (
+      <MandatoryUpdateModal
+        isOpen={true}
+        version={mandatoryUpdate.version}
+        releaseNotes={mandatoryUpdate.releaseNotes}
+      />
+    ) : null;
+
   const isBootstrappingData = Boolean(token && user && bootstrappedUserId !== user.id);
 
   if (isCheckingAuth || isBootstrappingData) {
@@ -1856,6 +1928,7 @@ export const App: React.FC = () => {
         <div className="flex-1 flex items-center justify-center">
           <div className="w-8 h-8 border-2 border-brand-500 border-t-transparent rounded-full animate-spin" />
         </div>
+        {mandatoryUpdateModal}
       </div>
     );
   }
@@ -1946,6 +2019,7 @@ export const App: React.FC = () => {
           <div className="flex-1 overflow-hidden">
             <DesktopAuthScreen />
           </div>
+          {mandatoryUpdateModal}
         </div>
       );
     }
@@ -2531,6 +2605,9 @@ export const App: React.FC = () => {
 
       {/* Global Floating Confirm & Alert Modal */}
       <GlobalConfirmModal />
+
+      {/* Mandatory v2+ Desktop Update Modal (Tauri only) */}
+      {mandatoryUpdateModal}
       </div>
     </div>
   );

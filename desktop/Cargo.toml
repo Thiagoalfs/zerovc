@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zerovc-core",
+    "crates/zerovc-media",
+    "crates/zerovc-gpui",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2021"
+authors = ["ZeroVC"]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+futures-util = "0.3"
+url = "2"
+getrandom = "0.2"
+zeroize = { version = "1", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+chrono = { version = "0.4", features = ["clock"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "stream"] }
+
+[patch.crates-io]
+# Workaround: gpui 0.2.2 -> zed-async-tar 0.5.0-zed pulls xattr 0.2.3 which fails on Linux with libc 0.2.191 (missing ENOATTR).
+xattr = { path = "crates/xattr-shim" }
+
+# GPUI, Taffy, cosmic-text, blade-graphics, and image decoding run 15-30x slower at opt-level=0.
+# Optimize dependencies in dev builds while keeping workspace crates fast to recompile.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Optimize zerovc-media pixel/audio loops (BGRA->I420, I420->RGBA, RNNoise) in dev builds too.
+[profile.dev.package.zerovc-media]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
