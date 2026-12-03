@@ -420,6 +420,73 @@ fn enumerate_windows_sources(include_thumbnails: bool) -> Vec<ScreenSource> {
     sources
 }
 
+/// Fast nearest-neighbor strided BGRA -> I420 (BT.709 limited range) conversion into `dst`.
+pub fn bgra_scale_to_i420_strided(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    src_stride: usize,
+    dst: &mut I420Buffer,
+    dst_w: usize,
+    dst_h: usize,
+    sx_map: &[usize],
+) {
+    let min_stride = src_w.saturating_mul(4);
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src_stride < min_stride
+        || sx_map.len() < dst_w
+    {
+        return;
+    }
+    let (sy_stride, su_stride, sv_stride) = dst.strides();
+    let sy_stride = sy_stride as usize;
+    let su_stride = su_stride as usize;
+    let sv_stride = sv_stride as usize;
+    let (y_plane, u_plane, v_plane) = dst.data_mut();
+
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let row_src = sy.saturating_mul(src_stride);
+        let row_y = dy * sy_stride;
+        let write_uv = (dy & 1) == 0;
+        let row_u = (dy / 2) * su_stride;
+        let row_v = (dy / 2) * sv_stride;
+
+        for (dx, &sx) in sx_map.iter().enumerate().take(dst_w) {
+            if sx >= src_w {
+                continue;
+            }
+            let idx = row_src + sx * 4;
+            if idx + 2 >= src.len() {
+                continue;
+            }
+            let b = src[idx] as i32;
+            let g = src[idx + 1] as i32;
+            let r = src[idx + 2] as i32;
+
+            let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
+            if let Some(y_slot) = y_plane.get_mut(row_y + dx) {
+                *y_slot = y.clamp(0, 255) as u8;
+            }
+
+            if write_uv && (dx & 1) == 0 {
+                let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
+                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+                let uv_dx = dx / 2;
+                if let Some(u_slot) = u_plane.get_mut(row_u + uv_dx) {
+                    *u_slot = u.clamp(0, 255) as u8;
+                }
+                if let Some(v_slot) = v_plane.get_mut(row_v + uv_dx) {
+                    *v_slot = v.clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+}
+
 /// Fast nearest-neighbor BGRA -> I420 (BT.709 limited range) conversion into `dst`.
 pub fn bgra_scale_to_i420(
     src: &[u8],
@@ -430,40 +497,16 @@ pub fn bgra_scale_to_i420(
     dst_h: usize,
     sx_map: &[usize],
 ) {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || sx_map.len() < dst_w {
-        return;
-    }
-    let (y_plane, u_plane, v_plane) = dst.data_mut();
-    let uv_w = dst_w / 2;
-
-    for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
-        let row_src = sy * src_w * 4;
-        let row_y = dy * dst_w;
-        let write_uv = (dy & 1) == 0;
-        let row_uv = (dy / 2) * uv_w;
-
-        for (dx, &sx) in sx_map.iter().enumerate().take(dst_w) {
-            let idx = row_src + sx * 4;
-            if idx + 2 >= src.len() {
-                continue;
-            }
-            let b = src[idx] as i32;
-            let g = src[idx + 1] as i32;
-            let r = src[idx + 2] as i32;
-
-            let y = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            y_plane[row_y + dx] = y.clamp(0, 255) as u8;
-
-            if write_uv && (dx & 1) == 0 {
-                let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                let uv_idx = row_uv + (dx / 2);
-                u_plane[uv_idx] = u.clamp(0, 255) as u8;
-                v_plane[uv_idx] = v.clamp(0, 255) as u8;
-            }
-        }
-    }
+    bgra_scale_to_i420_strided(
+        src,
+        src_w,
+        src_h,
+        src_w.saturating_mul(4),
+        dst,
+        dst_w,
+        dst_h,
+        sx_map,
+    );
 }
 
 #[cfg(test)]
@@ -479,6 +522,75 @@ mod tests {
         assert!(y[0] >= 234 && y[0] <= 236, "expected studio white Y~235, got {}", y[0]);
         assert!((u[0] as i32 - 128).abs() <= 1);
         assert!((v[0] as i32 - 128).abs() <= 1);
+    }
+
+    #[test]
+    fn bgra_scale_to_i420_strided_handles_padded_stride_and_offset() {
+        // 2x2 image with stride=16 (8 bytes pixel data + 8 bytes padding) and 12-byte leading offset.
+        // Last row ends immediately after pixel data (no trailing padding) to test tight bounds too.
+        let offset = 12usize;
+        let src_w = 2usize;
+        let src_h = 2usize;
+        let stride = 16usize;
+        let mut backing = vec![0xAAu8; offset + stride * (src_h - 1) + src_w * 4];
+
+        // Row 0: pixel (0,0) = Red (B=0,G=0,R=255), pixel (1,0) = White (B=255,G=255,R=255)
+        backing[offset..offset + 4].copy_from_slice(&[0, 0, 255, 255]);
+        backing[offset + 4..offset + 8].copy_from_slice(&[255, 255, 255, 255]);
+        // Row 1 (starts at offset + stride): pixel (0,1) = Blue (B=255,G=0,R=0), pixel (1,1) = Green (B=0,G=255,R=0)
+        let r1 = offset + stride;
+        backing[r1..r1 + 4].copy_from_slice(&[255, 0, 0, 255]);
+        backing[r1 + 4..r1 + 8].copy_from_slice(&[0, 255, 0, 255]);
+
+        let mut dst = I420Buffer::new(2, 2);
+        bgra_scale_to_i420_strided(
+            &backing[offset..],
+            src_w,
+            src_h,
+            stride,
+            &mut dst,
+            2,
+            2,
+            &[0, 1],
+        );
+
+        let (sy, su, sv) = dst.strides();
+        let (y, u, v) = dst.data();
+        assert_eq!(y[0], 63); // Red Y
+        assert_eq!(y[1], 235); // White Y
+        assert_eq!(y[sy as usize], 32); // Blue Y
+        assert_eq!(y[sy as usize + 1], 172); // Green Y
+        assert_eq!(u[0], 102); // Red U
+        assert_eq!(v[0], 240); // Red V
+        assert_eq!(su, 1);
+        assert_eq!(sv, 1);
+
+        // Also verify scaling up to 4x4 with offset + full padded stride does not read padding or panic.
+        let mut full_padded = vec![0x55u8; offset + stride * src_h];
+        full_padded[offset..offset + 8].copy_from_slice(&backing[offset..offset + 8]);
+        full_padded[r1..r1 + 8].copy_from_slice(&backing[r1..r1 + 8]);
+        let mut dst4 = I420Buffer::new(4, 4);
+        bgra_scale_to_i420_strided(
+            &full_padded[offset..],
+            src_w,
+            src_h,
+            stride,
+            &mut dst4,
+            4,
+            4,
+            &[0, 0, 1, 1],
+        );
+        let (sy4, su4, sv4) = dst4.strides();
+        let (y4, u4, v4) = dst4.data();
+        assert_eq!(y4[0], 63);
+        assert_eq!(y4[2], 235);
+        assert_eq!(y4[2 * sy4 as usize], 32);
+        assert_eq!(y4[2 * sy4 as usize + 2], 172);
+        assert_eq!(u4[0], 102);
+        assert_eq!(v4[0], 240);
+        // Second chroma row corresponds to sy=1 (Blue at dx=0, Green at dx=2)
+        assert_eq!(u4[su4 as usize], 240);
+        assert_eq!(v4[sv4 as usize], 118);
     }
 
     #[cfg(target_os = "windows")]

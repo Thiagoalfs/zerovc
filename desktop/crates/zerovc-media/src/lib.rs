@@ -22,6 +22,7 @@ pub mod process_monitor;
 #[cfg(target_os = "linux")]
 mod pw_real_shims;
 pub mod screenshare;
+pub mod sounds;
 pub mod voice_note;
 
 pub use audio::{list_audio_sinks, set_default_audio_sink, AudioSinkInfo};
@@ -41,11 +42,16 @@ pub use screenshare::{
     bgra_scale_to_i420, get_screen_sources, NativeScreenShareOptions, NativeScreenShareResult,
     ScreenSource, ScreenSourcesOptions,
 };
+pub use sounds::{synthesize_sound, NotificationSound, SoundPlayer};
 pub use voice_note::{decode_wav, encode_wav_i16, DecodedWav, VoiceNotePlayer, VoiceNoteRecorder};
 
 /// Unified media and process-activity event broadcast over `tokio::sync::broadcast`.
 #[derive(Debug, Clone, Serialize)]
 pub enum MediaEvent {
+    Connected {
+        room_name: String,
+        local_identity: String,
+    },
     ParticipantsChanged(Vec<BridgeParticipant>),
     SpeakingChanged(Vec<String>),
     DeafenedChanged(Vec<String>),

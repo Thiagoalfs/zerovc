@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry, ContextMenuState};
 use crate::theme::ThemePalette;
+use crate::tray::{TrayController, TrayVoiceState};
 
 pub const STREAMER_SETTINGS_KEY: &str = "zerovc_streamer_mode_settings";
 
@@ -85,6 +86,13 @@ impl Default for StreamerModeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceConnectionStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveView {
     Home,
@@ -134,11 +142,14 @@ enum BridgeSignal {
     Media(MediaEvent),
     BlockedUsers(Vec<User>),
     RefreshFriendsRequested,
+    PlaySound(zerovc_media::NotificationSound),
 }
 
 pub struct AppBridge {
     pub core: Arc<CoreEngine>,
     pub media: Arc<MediaBridge>,
+    pub sound_player: zerovc_media::SoundPlayer,
+    active_screen_sharers: HashSet<String>,
     pub rt: tokio::runtime::Handle,
     pub base_url: String,
     pub snapshot: CoreSnapshot,
@@ -150,6 +161,7 @@ pub struct AppBridge {
     pub is_updating: bool,
     pub update_progress: Option<UpdateProgress>,
     pub update_error: Option<String>,
+    pub update_status: Option<String>,
     pub is_loading_auth: bool,
     pub auth_error: Option<String>,
     pub voice_error: Option<String>,
@@ -167,6 +179,7 @@ pub struct AppBridge {
     pub modal_error: Option<String>,
     pub invite_code_preview: Option<String>,
     pub voice_camera_on: bool,
+    pub has_camera: bool,
     pub voice_connecting: bool,
     pub voice_connecting_channel_id: Option<String>,
     pub voice_fullscreen: bool,
@@ -186,6 +199,8 @@ pub struct AppBridge {
     friends_override: Option<FriendsListResponse>,
     games_override: Option<Vec<RegisteredGame>>,
     voice_join_seq: Arc<AtomicU64>,
+    tray: Option<TrayController>,
+    last_tray_voice_state: Option<TrayVoiceState>,
 }
 
 impl AppBridge {
@@ -226,6 +241,7 @@ impl AppBridge {
                         let is_hydrated = matches!(ev, CoreEvent::Hydrated);
                         let is_friend_updated = matches!(ev, CoreEvent::FriendUpdated);
                         let snap = core_for_events.snapshot().await;
+                        let sound_to_play = sound_for_core_event(&ev, &snap);
                         if tx_core
                             .send(BridgeSignal::Snapshot {
                                 snap,
@@ -234,6 +250,9 @@ impl AppBridge {
                             .is_err()
                         {
                             break;
+                        }
+                        if let Some(snd) = sound_to_play {
+                            let _ = tx_core.send(BridgeSignal::PlaySound(snd));
                         }
                         // Only trigger friend refresh on FriendUpdated (never on Hydrated) to avoid loops.
                         if is_friend_updated
@@ -314,6 +333,9 @@ impl AppBridge {
                                 bridge.blocked_users = users;
                             }
                             BridgeSignal::RefreshFriendsRequested => {}
+                            BridgeSignal::PlaySound(sound) => {
+                                bridge.play_sound(sound);
+                            }
                         }
                         if should_refresh_friends {
                             bridge.refresh_friends(cx);
@@ -336,9 +358,11 @@ impl AppBridge {
             .map(|v| StreamerModeConfig::from_value(&v))
             .unwrap_or_default();
 
-        Self {
+        let bridge = Self {
             core,
             media,
+            sound_player: zerovc_media::SoundPlayer::new(),
+            active_screen_sharers: HashSet::new(),
             rt,
             base_url: DEFAULT_SERVER_URL.to_string(),
             snapshot: CoreSnapshot::default(),
@@ -350,6 +374,7 @@ impl AppBridge {
             is_updating: false,
             update_progress: None,
             update_error: None,
+            update_status: None,
             is_loading_auth: false,
             auth_error: None,
             voice_error: None,
@@ -367,6 +392,7 @@ impl AppBridge {
             modal_error: None,
             invite_code_preview: None,
             voice_camera_on: false,
+            has_camera: false,
             voice_connecting: false,
             voice_connecting_channel_id: None,
             voice_fullscreen: false,
@@ -385,7 +411,59 @@ impl AppBridge {
             friends_override: None,
             games_override: None,
             voice_join_seq: Arc::new(AtomicU64::new(0)),
+            tray: None,
+            last_tray_voice_state: None,
+        };
+        bridge.refresh_has_camera(cx);
+        bridge
+    }
+
+    pub fn set_tray(&mut self, tray: TrayController) {
+        self.tray = Some(tray);
+        self.last_tray_voice_state = None;
+        self.sync_tray_voice_state();
+    }
+
+    fn compute_tray_voice_state(&self) -> TrayVoiceState {
+        if !self.is_voice_connected() {
+            return TrayVoiceState::Idle;
         }
+        if self.snapshot.voice_deafened {
+            TrayVoiceState::Deafened
+        } else if self.snapshot.voice_muted {
+            TrayVoiceState::Muted
+        } else if self
+            .snapshot
+            .current_user
+            .as_ref()
+            .is_some_and(|u| self.speaking_user_ids.iter().any(|id| id == &u.id))
+        {
+            TrayVoiceState::Speaking
+        } else {
+            TrayVoiceState::InCall
+        }
+    }
+
+    pub fn sync_tray_voice_state(&mut self) {
+        let Some(ref tray) = self.tray else {
+            return;
+        };
+        let next = self.compute_tray_voice_state();
+        if self.last_tray_voice_state == Some(next) {
+            return;
+        }
+        self.last_tray_voice_state = Some(next);
+        tray.set_voice_state(next);
+    }
+
+    pub fn set_active_dm_call_room_id(
+        &mut self,
+        room_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_dm_call_room_id = room_id;
+        self.sync_tray_voice_state();
+        cx.notify();
     }
 
     fn apply_snapshot(&mut self, mut snap: CoreSnapshot) {
@@ -421,7 +499,44 @@ impl AppBridge {
             }
         }
         self.snapshot = snap;
+        if !self.voice_connecting
+            && self.snapshot.active_voice_channel_id.is_none()
+            && self.active_dm_call_room_id.is_none()
+        {
+            self.voice_joined_at = None;
+        }
         crate::theme::set_active_palette(self.palette());
+        self.sync_tray_voice_state();
+    }
+
+    pub fn voice_connection_status(&self) -> VoiceConnectionStatus {
+        if self.voice_connecting {
+            VoiceConnectionStatus::Connecting
+        } else if self.snapshot.active_voice_channel_id.is_some()
+            || self.active_dm_call_room_id.is_some()
+        {
+            VoiceConnectionStatus::Connected
+        } else {
+            VoiceConnectionStatus::Disconnected
+        }
+    }
+
+    pub fn is_voice_connecting(&self) -> bool {
+        self.voice_connecting
+    }
+
+    pub fn is_voice_connected(&self) -> bool {
+        self.voice_connection_status() == VoiceConnectionStatus::Connected
+    }
+
+    pub fn voice_target_channel_id(&self) -> Option<&str> {
+        if self.voice_connecting {
+            self.voice_connecting_channel_id
+                .as_deref()
+                .or(self.snapshot.active_voice_channel_id.as_deref())
+        } else {
+            self.snapshot.active_voice_channel_id.as_deref()
+        }
     }
 
     pub fn palette(&self) -> ThemePalette {
@@ -442,8 +557,66 @@ impl AppBridge {
         self.update_available = update;
         if self.update_available.is_some() {
             self.update_error = None;
+            self.update_status = None;
         }
         cx.notify();
+    }
+
+    pub fn check_for_updates_manual(&mut self, cx: &mut Context<Self>) {
+        if self.is_updating {
+            return;
+        }
+        self.update_error = None;
+        self.update_status = Some("Verificando atualizações...".to_string());
+        cx.notify();
+
+        let task = self
+            .rt
+            .spawn(async { updater::check_for_update(env!("CARGO_PKG_VERSION")).await });
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                match res {
+                    Ok(Ok(Some(update))) => {
+                        bridge.update_status = None;
+                        bridge.set_available_update(Some(update), cx);
+                    }
+                    Ok(Ok(None)) => {
+                        bridge.update_error = None;
+                        let msg = "ZeroVC já está atualizado.".to_string();
+                        bridge.update_status = Some(msg.clone());
+                        cx.notify();
+
+                        let sleep_task = rt.spawn(async {
+                            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                        });
+                        cx.spawn(async move |this_inner, cx| {
+                            let _ = sleep_task.await;
+                            let _ = this_inner.update(cx, |b, cx| {
+                                if b.update_status.as_deref() == Some(msg.as_str()) {
+                                    b.update_status = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    Ok(Err(err)) => {
+                        bridge.update_status = None;
+                        bridge.update_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                    Err(join_err) => {
+                        bridge.update_status = None;
+                        bridge.update_error = Some(format!("Falha ao verificar: {join_err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn apply_available_update(&mut self, cx: &mut Context<Self>) {
@@ -456,6 +629,7 @@ impl AppBridge {
 
         self.is_updating = true;
         self.update_error = None;
+        self.update_status = None;
         self.update_progress = Some(UpdateProgress {
             percent: 0.0,
             transferred: 0,
@@ -518,10 +692,29 @@ impl AppBridge {
         match ev {
             MediaEvent::SpeakingChanged(ids) => {
                 self.speaking_user_ids = ids;
+                self.sync_tray_voice_state();
             }
             MediaEvent::ParticipantsChanged(list) => {
                 if let Some(local) = list.iter().find(|p| p.is_local) {
                     self.voice_camera_on = local.is_camera_enabled;
+                }
+                let next_sharers: HashSet<String> = list
+                    .iter()
+                    .filter(|p| p.is_screen_share_enabled)
+                    .map(|p| p.identity.clone())
+                    .collect();
+                let started = next_sharers
+                    .iter()
+                    .any(|id| !self.active_screen_sharers.contains(id));
+                let stopped = self
+                    .active_screen_sharers
+                    .iter()
+                    .any(|id| !next_sharers.contains(id));
+                self.active_screen_sharers = next_sharers;
+                if started {
+                    self.play_sound(zerovc_media::NotificationSound::StartStream);
+                } else if stopped {
+                    self.play_sound(zerovc_media::NotificationSound::StopStream);
                 }
             }
             MediaEvent::ActivityDetected(activity) => {
@@ -535,10 +728,57 @@ impl AppBridge {
             }
             MediaEvent::Disconnected { .. } => {
                 self.speaking_user_ids.clear();
+                self.active_screen_sharers.clear();
                 self.voice_camera_on = false;
+                self.sync_tray_voice_state();
             }
             _ => {}
         }
+    }
+
+    pub fn play_sound(&self, sound: zerovc_media::NotificationSound) {
+        use zerovc_media::NotificationSound;
+        let s = &self.snapshot.settings;
+        if !s.sounds_enabled || s.sound_volume == 0 {
+            return;
+        }
+        // Suppress notification sounds while in DND or Streamer Mode (with mute sounds enabled)
+        let is_dnd = self
+            .snapshot
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.status == zerovc_core::types::UserStatus::Dnd);
+        let is_msg_sound = matches!(sound, NotificationSound::Message | NotificationSound::Mention);
+        if is_msg_sound && is_dnd {
+            return;
+        }
+        if self.is_streamer_mode() && self.streamer_cfg.disable_sounds {
+            return;
+        }
+
+        let category_enabled = match sound {
+            NotificationSound::Message | NotificationSound::Mention => s.sound_message_events,
+            NotificationSound::JoinVoice | NotificationSound::LeaveVoice => s.sound_channel_events,
+            NotificationSound::UserJoinCall | NotificationSound::UserLeaveCall => {
+                s.sound_user_join_leave
+            }
+            NotificationSound::StartStream | NotificationSound::StopStream => s.sound_stream_events,
+            NotificationSound::Mute
+            | NotificationSound::Unmute
+            | NotificationSound::Deafen
+            | NotificationSound::Undeafen => s.sound_mute_events,
+        };
+        if !category_enabled {
+            return;
+        }
+
+        let raw_dev = s.audio_output_device_id.trim();
+        let device_id = if raw_dev.is_empty() || raw_dev.eq_ignore_ascii_case("default") {
+            None
+        } else {
+            Some(raw_dev.to_string())
+        };
+        self.sound_player.play(sound, s.sound_volume, device_id);
     }
 
     pub fn ensure_game_icon_resolved(&mut self, game_name: &str, cx: &mut Context<Self>) {
@@ -1148,6 +1388,7 @@ impl AppBridge {
 
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         self.active_dm_call_room_id = None;
+        self.sync_tray_voice_state();
         let core = Arc::clone(&self.core);
         let media = Arc::clone(&self.media);
         let task = self.rt.spawn(async move {
@@ -1168,7 +1409,12 @@ impl AppBridge {
     }
 
     pub fn join_voice_channel(&mut self, channel_id: String, cx: &mut Context<Self>) {
-        if self.snapshot.active_voice_channel_id.as_deref() == Some(channel_id.as_str()) {
+        self.refresh_has_camera(cx);
+        if (!self.voice_connecting
+            && self.snapshot.active_voice_channel_id.as_deref() == Some(channel_id.as_str()))
+            || (self.voice_connecting
+                && self.voice_connecting_channel_id.as_deref() == Some(channel_id.as_str()))
+        {
             self.active_view = ActiveView::VoiceStage;
             cx.notify();
             return;
@@ -1176,8 +1422,11 @@ impl AppBridge {
         self.voice_error = None;
         self.voice_connecting = true;
         self.voice_connecting_channel_id = Some(channel_id.clone());
+        self.voice_joined_at = None;
+        self.voice_fullscreen = false;
         self.active_view = ActiveView::VoiceStage;
         let prev_dm_room_id = self.active_dm_call_room_id.take();
+        self.sync_tray_voice_state();
         cx.notify();
 
         let seq = self.voice_join_seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1269,6 +1518,7 @@ impl AppBridge {
                     Ok(Ok(true)) => {
                         bridge.voice_error = None;
                         bridge.voice_joined_at = Some(std::time::Instant::now());
+                        bridge.play_sound(zerovc_media::NotificationSound::JoinVoice);
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => {
@@ -1294,13 +1544,21 @@ impl AppBridge {
     }
 
     pub fn leave_voice(&mut self, cx: &mut Context<Self>) {
+        let was_connected = self.voice_joined_at.is_some()
+            || self.snapshot.active_voice_channel_id.is_some()
+            || self.active_dm_call_room_id.is_some();
         self.voice_join_seq.fetch_add(1, Ordering::SeqCst);
         self.voice_error = None;
         self.voice_connecting = false;
         self.voice_connecting_channel_id = None;
         self.voice_fullscreen = false;
         self.voice_joined_at = None;
+        self.active_screen_sharers.clear();
         let dm_call_room_id = self.active_dm_call_room_id.take();
+        if was_connected {
+            self.play_sound(zerovc_media::NotificationSound::LeaveVoice);
+        }
+        self.sync_tray_voice_state();
         if matches!(self.active_view, ActiveView::VoiceStage) {
             if let Some(gid) = self.selected_guild_id.clone() {
                 self.select_guild(gid, cx);
@@ -1351,6 +1609,12 @@ impl AppBridge {
 
         self.snapshot.voice_muted = next_muted;
         self.snapshot.voice_deafened = next_deaf;
+        self.play_sound(if next_muted {
+            zerovc_media::NotificationSound::Mute
+        } else {
+            zerovc_media::NotificationSound::Unmute
+        });
+        self.sync_tray_voice_state();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1384,6 +1648,12 @@ impl AppBridge {
 
         self.snapshot.voice_deafened = next_deaf;
         self.snapshot.voice_muted = next_muted;
+        self.play_sound(if next_deaf {
+            zerovc_media::NotificationSound::Deafen
+        } else {
+            zerovc_media::NotificationSound::Undeafen
+        });
+        self.sync_tray_voice_state();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1395,8 +1665,38 @@ impl AppBridge {
         .detach();
     }
 
+    pub fn refresh_has_camera(&self, cx: &mut Context<Self>) {
+        let task = self.rt.spawn_blocking(|| !zerovc_media::list_video_devices().is_empty());
+        cx.spawn(async move |this, cx| {
+            if let Ok(available) = task.await {
+                let _ = this.update(cx, |bridge, cx| {
+                    if bridge.has_camera != available {
+                        bridge.has_camera = available;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn toggle_camera(&mut self, enable: bool, cx: &mut Context<Self>) {
+        if enable && !self.has_camera {
+            self.voice_camera_on = false;
+            self.voice_error = Some("Nenhuma câmera detectada no sistema.".to_string());
+            cx.notify();
+            return;
+        }
+        let in_call = self.snapshot.active_voice_channel_id.is_some()
+            || self.active_dm_call_room_id.is_some();
+        if !in_call {
+            self.voice_camera_on = false;
+            cx.notify();
+            return;
+        }
+
         self.voice_camera_on = enable;
+        self.voice_error = None;
         cx.notify();
 
         let media = Arc::clone(&self.media);
@@ -1405,8 +1705,63 @@ impl AppBridge {
             .spawn(async move { media.set_camera_enabled(enable, None).await });
 
         cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        bridge.voice_camera_on = false;
+                        bridge.voice_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.voice_camera_on = false;
+                        bridge.voice_error = Some(format!("Erro na câmera: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn stop_screen_share(&mut self, cx: &mut Context<Self>) {
+        self.snapshot.voice_screensharing = false;
+        self.voice_error = None;
+        cx.notify();
+
+        let media = Arc::clone(&self.media);
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            media.stop_screen_share(true).await;
+            let _ = core.update_voice_state(None, None, Some(false)).await;
+        });
+
+        cx.spawn(async move |this, cx| {
             let _ = task.await;
-            let _ = this.update(cx, |_, cx| cx.notify());
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.refresh_snapshot(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_screen_share_stopped(&mut self, cx: &mut Context<Self>) {
+        if !self.snapshot.voice_screensharing {
+            return;
+        }
+        self.snapshot.voice_screensharing = false;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            let _ = core.update_voice_state(None, None, Some(false)).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            let _ = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.refresh_snapshot(cx);
+            });
         })
         .detach();
     }
@@ -2100,5 +2455,61 @@ impl AppBridge {
             }
         })
         .detach();
+    }
+}
+
+fn sound_for_core_event(
+    ev: &CoreEvent,
+    snap: &CoreSnapshot,
+) -> Option<zerovc_media::NotificationSound> {
+    use zerovc_media::NotificationSound;
+    let me = snap.current_user.as_ref()?;
+    let my_id = me.id.as_str();
+
+    match ev {
+        CoreEvent::MessageReceived { message, .. } => {
+            if message.author_id == my_id {
+                return None;
+            }
+            let lower = message.content.to_ascii_lowercase();
+            let my_mention_id = format!("<@{my_id}>");
+            let my_at_name = format!("@{}", me.username.to_ascii_lowercase());
+            let is_mention = lower.contains("@everyone")
+                || lower.contains("@here")
+                || message.content.contains(&my_mention_id)
+                || (!me.username.is_empty() && lower.contains(&my_at_name));
+            Some(if is_mention {
+                NotificationSound::Mention
+            } else {
+                NotificationSound::Message
+            })
+        }
+        CoreEvent::DmMessageReceived { message, .. }
+        | CoreEvent::GroupMessageReceived { message, .. } => {
+            if message.author_id == my_id {
+                return None;
+            }
+            Some(NotificationSound::Message)
+        }
+        CoreEvent::VoiceStateUpdated {
+            action,
+            channel_id,
+            user_id,
+            ..
+        } => {
+            if user_id == my_id {
+                return None;
+            }
+            let active_ch = snap.active_voice_channel_id.as_deref()?;
+            if active_ch != channel_id.as_str() {
+                return None;
+            }
+            match action.as_str() {
+                "join" | "joined" => Some(NotificationSound::UserJoinCall),
+                "leave" | "left" => Some(NotificationSound::UserLeaveCall),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }

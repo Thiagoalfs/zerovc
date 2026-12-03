@@ -6,12 +6,14 @@ mod dropdown;
 mod modals;
 pub mod permissions;
 mod theme;
+mod tray;
 mod video;
 mod views;
 
 use std::future::Future;
 use std::io::Cursor;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use gpui::http_client::{
@@ -19,8 +21,8 @@ use gpui::http_client::{
     StatusCode, Url,
 };
 use gpui::{
-    px, size, App, AppContext, Application, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowOptions,
+    px, size, App, AppContext, Application, Entity, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowHandle, WindowOptions,
 };
 use zerovc_core::state::CoreEngine;
 use zerovc_core::storage::{default_app_data_dir, APP_IDENTIFIER};
@@ -134,6 +136,15 @@ impl HttpClient for CoreHttpClient {
 }
 
 fn main() {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!("ZeroVC panic: {info}\n\nBacktrace:\n{bt}\n");
+        let _ = std::fs::write("/tmp/zerovc-crash.log", &report);
+        eprintln!("{report}");
+        prev_hook(info);
+    }));
+
     let rt = tokio::runtime::Runtime::new().expect("Failed to create Tokio runtime");
     let rt_handle = rt.handle().clone();
 
@@ -203,6 +214,97 @@ fn main() {
             )
         });
 
+        let tray_setup = tray::TrayController::start();
+        let tray_rx = match tray_setup {
+            Ok((controller, rx)) => {
+                bridge.update(cx, |b, _| b.set_tray(controller));
+                Some(rx)
+            }
+            Err(err) => {
+                tracing::warn!("Failed to initialize system tray: {err}");
+                None
+            }
+        };
+
+        let quit_requested = Arc::new(AtomicBool::new(false));
+        let mut main_window = open_main_window(cx, &bridge, &quit_requested);
+
+        if let Some(mut tray_rx) = tray_rx {
+            let bridge_for_tray = bridge.clone();
+            let quit_for_tray = Arc::clone(&quit_requested);
+            let rt_for_tray = rt_handle.clone();
+            cx.spawn(async move |cx| {
+                while let Some(cmd) = tray_rx.recv().await {
+                    match cmd {
+                        tray::TrayCommand::Open => {
+                            let _ = cx.update(|cx| {
+                                restore_or_open_main_window(
+                                    cx,
+                                    &mut main_window,
+                                    &bridge_for_tray,
+                                    &quit_for_tray,
+                                );
+                            });
+                        }
+                        tray::TrayCommand::CheckUpdates => {
+                            let _ = cx.update(|cx| {
+                                restore_or_open_main_window(
+                                    cx,
+                                    &mut main_window,
+                                    &bridge_for_tray,
+                                    &quit_for_tray,
+                                );
+                                bridge_for_tray.update(cx, |b, cx| {
+                                    b.check_for_updates_manual(cx);
+                                });
+                            });
+                        }
+                        tray::TrayCommand::Quit => {
+                            quit_for_tray.store(true, Ordering::SeqCst);
+                            let cleanup = bridge_for_tray
+                                .read_with(cx, |b, _| {
+                                    let has_voice = b.snapshot.active_voice_channel_id.is_some();
+                                    let dm_room_id = b.active_dm_call_room_id.clone();
+                                    (
+                                        Arc::clone(&b.core),
+                                        Arc::clone(&b.media),
+                                        has_voice,
+                                        dm_room_id,
+                                    )
+                                })
+                                .ok();
+                            if let Some((core, media, has_voice, dm_room_id)) = cleanup {
+                                if has_voice || dm_room_id.is_some() {
+                                    let _ = rt_for_tray
+                                        .spawn(async move {
+                                            let _ = tokio::time::timeout(
+                                                std::time::Duration::from_secs(2),
+                                                async {
+                                                    media.disconnect().await;
+                                                    if let Some(room_id) = dm_room_id {
+                                                        let _ = core
+                                                            .api()
+                                                            .leave_dm_call(&room_id)
+                                                            .await;
+                                                    } else {
+                                                        let _ = core.leave_voice().await;
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                        })
+                                        .await;
+                                }
+                            }
+                            let _ = cx.update(|cx| cx.quit());
+                            break;
+                        }
+                    }
+                }
+            })
+            .detach();
+        }
+
         let bridge_for_update = bridge.clone();
         cx.spawn(async move |cx| {
             match update_task.await {
@@ -222,27 +324,62 @@ fn main() {
         })
         .detach();
 
-        let bounds = WindowBounds::centered(size(px(1280.0), px(800.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            titlebar: Some(TitlebarOptions {
-                title: Some("ZeroVC".into()),
-                appears_transparent: true,
-                traffic_light_position: None,
-            }),
-            window_min_size: Some(size(px(940.0), px(560.0))),
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some(APP_IDENTIFIER.to_string()),
-            ..Default::default()
-        };
-
-        cx.open_window(options, |_, cx| {
-            cx.new(|cx| views::shell::MainShell::new(bridge.clone(), cx))
-        })
-        .expect("Failed to open ZeroVC main window");
-
         cx.activate(true);
     });
+}
+
+fn restore_or_open_main_window(
+    cx: &mut App,
+    main_window: &mut WindowHandle<views::shell::MainShell>,
+    bridge: &Entity<bridge::AppBridge>,
+    quit_requested: &Arc<AtomicBool>,
+) {
+    if cx.windows().is_empty()
+        || main_window
+            .update(cx, |_, window, _| window.activate_window())
+            .is_err()
+    {
+        *main_window = open_main_window(cx, bridge, quit_requested);
+    }
+    cx.activate(true);
+}
+
+fn open_main_window(
+    cx: &mut App,
+    bridge: &Entity<bridge::AppBridge>,
+    quit_requested: &Arc<AtomicBool>,
+) -> WindowHandle<views::shell::MainShell> {
+    let bounds = WindowBounds::centered(size(px(1280.0), px(800.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("ZeroVC".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_min_size: Some(size(px(940.0), px(560.0))),
+        window_decorations: Some(WindowDecorations::Client),
+        app_id: Some(APP_IDENTIFIER.to_string()),
+        ..Default::default()
+    };
+
+    let bridge_clone = bridge.clone();
+    let quit_clone = Arc::clone(quit_requested);
+    cx.open_window(options, move |window, cx| {
+        let bridge_for_close = bridge_clone.clone();
+        let quit_for_close = Arc::clone(&quit_clone);
+        window.on_window_should_close(cx, move |window, cx| {
+            if !quit_for_close.load(Ordering::SeqCst)
+                && bridge_for_close.read(cx).snapshot.settings.minimize_to_tray
+            {
+                window.minimize_window();
+                return false;
+            }
+            true
+        });
+        cx.new(|cx| views::shell::MainShell::new(bridge_clone, cx))
+    })
+    .expect("Failed to open ZeroVC main window")
 }
 
 fn strip_image_crop_param(uri: &str) -> (String, Option<(u32, u32)>) {

@@ -143,7 +143,6 @@ enum CachedModalEntity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizerTarget {
     Channel,
-    Member,
 }
 
 pub struct MainShell {
@@ -153,7 +152,6 @@ pub struct MainShell {
     server_list: Entity<ServerList>,
     channel_list: Entity<ChannelList>,
     dm_list: Entity<DMChannelList>,
-    member_list: Entity<MemberList>,
     user_bar: Entity<UserBar>,
     friends_view: Entity<FriendsView>,
     conversation_view: Entity<ConversationView>,
@@ -167,7 +165,6 @@ pub struct MainShell {
     pending_backdrop_focus: bool,
     resizer_drag: Option<(ResizerTarget, f32, f32)>,
     drag_channel_width: Option<f32>,
-    drag_member_width: Option<f32>,
     _sub: Subscription,
 }
 
@@ -181,7 +178,8 @@ impl MainShell {
         let member_list = cx.new(|cx| MemberList::new(bridge.clone(), cx));
         let user_bar = cx.new(|cx| UserBar::new(bridge.clone(), cx));
         let friends_view = cx.new(|cx| FriendsView::new(bridge.clone(), cx));
-        let conversation_view = cx.new(|cx| ConversationView::new(bridge.clone(), cx));
+        let conversation_view =
+            cx.new(|cx| ConversationView::new(bridge.clone(), member_list, cx));
         let voice_stage_view = cx.new(|cx| VoiceStageView::new(bridge.clone(), cx));
         let voice_floating_pip = cx.new(|cx| VoiceFloatingPiP::new(bridge.clone(), cx));
         let incoming_call_overlay = cx.new(|cx| IncomingCallOverlay::new(bridge.clone(), cx));
@@ -198,7 +196,6 @@ impl MainShell {
             server_list,
             channel_list,
             dm_list,
-            member_list,
             user_bar,
             friends_view,
             conversation_view,
@@ -212,24 +209,13 @@ impl MainShell {
             pending_backdrop_focus: false,
             resizer_drag: None,
             drag_channel_width: None,
-            drag_member_width: None,
             _sub: sub,
         }
     }
 
-    fn persist_sidebar_widths(
-        &mut self,
-        channel_w: Option<f32>,
-        member_w: Option<f32>,
-        cx: &mut Context<Self>,
-    ) {
+    fn persist_channel_width(&mut self, channel_w: f32, cx: &mut Context<Self>) {
         let mut next = self.bridge.read(cx).snapshot.settings.clone();
-        if let Some(w) = channel_w {
-            next.channel_list_width = w.clamp(200.0, 340.0).round() as u32;
-        }
-        if let Some(w) = member_w {
-            next.member_list_width = w.clamp(200.0, 320.0).round() as u32;
-        }
+        next.channel_list_width = channel_w.clamp(200.0, 340.0).round() as u32;
         self.bridge.update(cx, |b, cx| {
             b.update_settings(next, cx);
         });
@@ -504,7 +490,7 @@ impl MainShell {
 
         let action = {
             let b = self.bridge.read(cx);
-            if b.snapshot.active_voice_channel_id.is_none() {
+            if !b.is_voice_connected() {
                 return;
             }
             let mute_kb = normalize_combo(&read_keybind(
@@ -728,8 +714,6 @@ impl Render for MainShell {
             voice_fullscreen,
             streamer_active,
             channel_width,
-            member_width,
-            show_member_list,
             context_menu,
             voice_error,
             modal_error,
@@ -747,10 +731,6 @@ impl Render for MainShell {
                 self.drag_channel_width
                     .unwrap_or(b.snapshot.settings.channel_list_width as f32)
                     .clamp(200.0, 340.0),
-                self.drag_member_width
-                    .unwrap_or(b.snapshot.settings.member_list_width as f32)
-                    .clamp(200.0, 320.0),
-                b.show_member_list,
                 b.context_menu.clone(),
                 b.voice_error.clone(),
                 if b.active_modal.is_none() {
@@ -784,12 +764,17 @@ impl Render for MainShell {
                 .bg(rgb(palette.bg_dark))
                 .overflow_hidden()
                 .child(self.friends_view.clone()),
-            ActiveView::VoiceStage => div()
-                .flex_1()
-                .h_full()
-                .bg(rgb(palette.bg_dark))
-                .overflow_hidden()
-                .child(self.voice_stage_view.clone()),
+            ActiveView::VoiceStage => {
+                let mut d = div()
+                    .flex_1()
+                    .h_full()
+                    .bg(rgb(palette.bg_dark))
+                    .overflow_hidden();
+                if !voice_fullscreen {
+                    d = d.child(self.voice_stage_view.clone());
+                }
+                d
+            }
             ActiveView::GuildChannel { .. }
             | ActiveView::Dm { .. }
             | ActiveView::DmGroup { .. } => div()
@@ -864,7 +849,7 @@ impl Render for MainShell {
                     if ev.click_count == 2 {
                         this.resizer_drag = None;
                         this.drag_channel_width = None;
-                        this.persist_sidebar_widths(Some(240.0), None, cx);
+                        this.persist_channel_width(240.0, cx);
                     } else {
                         this.resizer_drag =
                             Some((ResizerTarget::Channel, f32::from(ev.position.x), channel_width));
@@ -879,7 +864,7 @@ impl Render for MainShell {
             .child(left_column)
             .child(channel_resizer);
 
-        let mut workspace_row = div()
+        let workspace_row = div()
             .flex_1()
             .w_full()
             .flex()
@@ -887,67 +872,6 @@ impl Render for MainShell {
             .overflow_hidden()
             .child(left_column_wrap)
             .child(center_pane);
-
-        if (is_guild_view || matches!(active_view, ActiveView::DmGroup { .. })) && show_member_list
-        {
-            let is_dragging_member =
-                matches!(self.resizer_drag, Some((ResizerTarget::Member, _, _)));
-            let member_resizer = div()
-                .id("member-sidebar-resizer")
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(px(-2.0))
-                .w(px(5.0))
-                .cursor_col_resize()
-                .flex()
-                .justify_center()
-                .group("mem-resizer")
-                .child(
-                    div()
-                        .w(px(2.0))
-                        .h_full()
-                        .bg(if is_dragging_member {
-                            rgba((palette.brand << 8) | 0xcc)
-                        } else {
-                            rgba(0x00000000)
-                        })
-                        .group_hover("mem-resizer", move |s| {
-                            s.bg(rgba((palette.brand << 8) | 0x88))
-                        }),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if ev.click_count == 2 {
-                            this.resizer_drag = None;
-                            this.drag_member_width = None;
-                            this.persist_sidebar_widths(None, Some(240.0), cx);
-                        } else {
-                            this.resizer_drag = Some((
-                                ResizerTarget::Member,
-                                f32::from(ev.position.x),
-                                member_width,
-                            ));
-                        }
-                    }),
-                );
-            workspace_row = workspace_row.child(
-                div()
-                    .relative()
-                    .w(px(member_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .size_full()
-                            .overflow_hidden()
-                            .child(self.member_list.clone()),
-                    )
-                    .child(member_resizer),
-            );
-        }
 
         if window.focused(cx).is_none() && self.cached_modal.is_none() {
             window.focus(&self.shell_focus);
@@ -974,9 +898,6 @@ impl Render for MainShell {
                     ResizerTarget::Channel => {
                         this.drag_channel_width = Some((start_w + dx).clamp(200.0, 340.0));
                     }
-                    ResizerTarget::Member => {
-                        this.drag_member_width = Some((start_w - dx).clamp(200.0, 320.0));
-                    }
                 }
                 cx.notify();
             }))
@@ -984,9 +905,9 @@ impl Render for MainShell {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.resizer_drag.take().is_some() {
-                        let cw = this.drag_channel_width.take();
-                        let mw = this.drag_member_width.take();
-                        this.persist_sidebar_widths(cw, mw, cx);
+                        if let Some(cw) = this.drag_channel_width.take() {
+                            this.persist_channel_width(cw, cx);
+                        }
                     }
                 }),
             )

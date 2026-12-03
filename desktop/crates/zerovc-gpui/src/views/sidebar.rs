@@ -17,7 +17,7 @@ use zerovc_core::types::{
 };
 use zerovc_media::{AudioDeviceInfo, MediaBridge};
 
-use crate::bridge::{ActiveModal, ActiveView, AppBridge};
+use crate::bridge::{ActiveModal, ActiveView, AppBridge, VoiceConnectionStatus};
 use crate::dropdown::{DropdownOption, DropdownPlacement, SelectDropdown};
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
 use crate::permissions::{
@@ -1407,10 +1407,36 @@ impl ChannelList {
         bridge: &AppBridge,
         channel: &Channel,
     ) -> Vec<VoiceSession> {
-        if let Some(list) = bridge.snapshot.voice_states_by_channel.get(&channel.id) {
-            return list.clone();
+        let mut sessions = if let Some(list) = bridge.snapshot.voice_states_by_channel.get(&channel.id)
+        {
+            list.clone()
+        } else {
+            channel.voice_sessions.clone().unwrap_or_default()
+        };
+
+        if bridge.voice_connecting {
+            if let Some(connecting_cid) = bridge.voice_connecting_channel_id.as_deref() {
+                if let Some(me) = bridge.snapshot.current_user.as_ref() {
+                    if connecting_cid == channel.id {
+                        if !sessions.iter().any(|vs| vs.user_id == me.id) {
+                            sessions.push(VoiceSession {
+                                id: format!("connecting-{}", me.id),
+                                channel_id: channel.id.clone(),
+                                user_id: me.id.clone(),
+                                user: me.clone(),
+                                is_muted: bridge.snapshot.voice_muted,
+                                is_deafened: bridge.snapshot.voice_deafened,
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        sessions.retain(|vs| vs.user_id != me.id);
+                    }
+                }
+            }
         }
-        channel.voice_sessions.clone().unwrap_or_default()
+
+        sessions
     }
 }
 
@@ -1422,6 +1448,8 @@ impl Render for ChannelList {
             self_id,
             active_view,
             active_voice_id,
+            voice_connecting,
+            connecting_voice_id,
             voice_joined_at,
             read_states,
             speaking_ids,
@@ -1438,6 +1466,8 @@ impl Render for ChannelList {
                     .unwrap_or_default(),
                 b.active_view.clone(),
                 b.snapshot.active_voice_channel_id.clone(),
+                b.is_voice_connecting(),
+                b.voice_connecting_channel_id.clone(),
                 b.voice_joined_at,
                 b.snapshot.read_states.clone(),
                 b.speaking_user_ids.clone(),
@@ -1792,6 +1822,8 @@ impl Render for ChannelList {
                 can_manage_ch,
                 active_channel_id,
                 active_voice_id.as_deref(),
+                voice_connecting,
+                connecting_voice_id.as_deref(),
                 voice_timer_str.as_deref(),
                 read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
                 sessions,
@@ -1965,6 +1997,8 @@ impl Render for ChannelList {
                         can_manage_ch,
                         active_channel_id,
                         active_voice_id.as_deref(),
+                        voice_connecting,
+                        connecting_voice_id.as_deref(),
                         voice_timer_str.as_deref(),
                         read_states.get(&ch.id).map(|r| r.unread_count).unwrap_or(0),
                         sessions,
@@ -2194,6 +2228,8 @@ impl ChannelList {
         can_manage_ch: bool,
         active_channel_id: Option<&str>,
         active_voice_id: Option<&str>,
+        voice_connecting: bool,
+        connecting_voice_id: Option<&str>,
         voice_timer_str: Option<&str>,
         unread_count: u32,
         voice_sessions: Vec<VoiceSession>,
@@ -2202,8 +2238,12 @@ impl ChannelList {
         palette: ThemePalette,
     ) -> Div {
         let is_voice = channel.channel_type == ChannelType::Voice;
+        let is_connecting_voice_here =
+            is_voice && voice_connecting && connecting_voice_id == Some(channel.id.as_str());
+        let is_connected_voice_here =
+            is_voice && !voice_connecting && active_voice_id == Some(channel.id.as_str());
         let is_selected = if is_voice {
-            active_voice_id == Some(channel.id.as_str())
+            is_connected_voice_here || is_connecting_voice_here
         } else {
             active_channel_id == Some(channel.id.as_str())
         };
@@ -2242,8 +2282,10 @@ impl ChannelList {
             .child(svg_icon(
                 prefix_icon,
                 15.0,
-                if is_selected && is_voice {
+                if is_connected_voice_here {
                     rgb(SPEAKING_GREEN)
+                } else if is_connecting_voice_here {
+                    rgb(IDLE_YELLOW)
                 } else {
                     rgb(palette.text_muted)
                 },
@@ -2354,7 +2396,7 @@ impl ChannelList {
                         .bg(rgb(palette.text_primary))
                         .flex_shrink_0(),
                 );
-        } else if is_voice && is_selected {
+        } else if is_connected_voice_here {
             if let Some(timer) = voice_timer_str {
                 row = row.child(
                     div()
@@ -2380,8 +2422,11 @@ impl ChannelList {
                     .unwrap_or(&vs.user.username);
                 let muted = vs.is_muted || vs.server_muted.unwrap_or(false);
                 let deafened = vs.is_deafened || vs.server_deafened.unwrap_or(false);
-                let is_speaking =
-                    !muted && !deafened && speaking_ids.iter().any(|id| id == &vs.user_id);
+                let is_local_connecting = is_connecting_voice_here && vs.user_id == self_id;
+                let is_speaking = !is_local_connecting
+                    && !muted
+                    && !deafened
+                    && speaking_ids.iter().any(|id| id == &vs.user_id);
 
                 let mut state_icons = div().flex().items_center().gap(px(4.0));
                 if vs.is_screensharing {
@@ -2413,6 +2458,7 @@ impl ChannelList {
                         .px(px(6.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
+                        .when(is_local_connecting, |d| d.opacity(0.5))
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2527,7 +2573,9 @@ impl ChannelList {
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .text_color(if is_speaking {
+                                        .text_color(if is_local_connecting {
+                                            rgb(palette.text_muted)
+                                        } else if is_speaking {
                                             rgb(palette.text_primary)
                                         } else {
                                             rgb(palette.text_secondary)
@@ -4172,7 +4220,8 @@ impl Render for UserBar {
         let (
             palette,
             user_opt,
-            active_voice_id,
+            voice_status,
+            voice_channel_id,
             voice_label,
             voice_joined_at,
             voice_error,
@@ -4191,9 +4240,9 @@ impl Render for UserBar {
                 .as_ref()
                 .map(|u| b.is_user_speaking(&u.id))
                 .unwrap_or(false);
-            let voice_label = b
-                .snapshot
-                .active_voice_channel_id
+            let voice_status = b.voice_connection_status();
+            let voice_channel_id = b.voice_target_channel_id().map(str::to_string);
+            let voice_label = voice_channel_id
                 .as_deref()
                 .map(|cid| Self::voice_channel_label(b, cid));
 
@@ -4218,7 +4267,8 @@ impl Render for UserBar {
             (
                 b.palette(),
                 user_opt,
-                b.snapshot.active_voice_channel_id.clone(),
+                voice_status,
+                voice_channel_id,
                 voice_label,
                 b.voice_joined_at,
                 b.voice_error.clone(),
@@ -4232,6 +4282,7 @@ impl Render for UserBar {
                 b.snapshot.settings.clone(),
             )
         };
+        let is_voice_connected = voice_status == VoiceConnectionStatus::Connected;
 
         let mut card = div()
             .mx(px(6.0))
@@ -4335,188 +4386,220 @@ impl Render for UserBar {
         }
 
         // 2. Voice connection bar (2-column grid for Câmera & Tela + disconnect)
-        if active_voice_id.is_some() {
+        if voice_channel_id.is_some() {
             let bridge_cam = self.bridge.clone();
             let bridge_screen = self.bridge.clone();
             let bridge_disc = self.bridge.clone();
             let next_cam = !cam_on;
+            let status_color = if is_voice_connected {
+                SPEAKING_GREEN
+            } else {
+                IDLE_YELLOW
+            };
+            let status_label = if is_voice_connected {
+                "Voz Conectada"
+            } else {
+                "Conectando..."
+            };
 
-            card = card.child(
-                div()
-                    .w_full()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .border_b_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("userbar-voice-status-btn")
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .rounded(px(6.0))
-                                    .px(px(4.0))
-                                    .py(px(2.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.audio_dropup = None;
-                                        this.show_status_menu = false;
-                                        this.show_voice_popout = !this.show_voice_popout;
-                                        cx.notify();
-                                    }))
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_end()
-                                                    .gap(px(1.5))
-                                                    .h(px(12.0))
-                                                    .child(div().w(px(2.5)).h(px(4.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                                    .child(div().w(px(2.5)).h(px(7.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                                    .child(div().w(px(2.5)).h(px(10.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                                    .child(div().w(px(2.5)).h(px(12.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN))),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(SPEAKING_GREEN))
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child("Voz Conectada"),
-                                            )
-                                            .child(svg_icon(
+            let mut voice_section = div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("userbar-voice-status-btn")
+                                .flex_1()
+                                .overflow_hidden()
+                                .rounded(px(6.0))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.audio_dropup = None;
+                                    this.show_status_menu = false;
+                                    this.show_voice_popout = !this.show_voice_popout;
+                                    cx.notify();
+                                }))
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_end()
+                                                .gap(px(1.5))
+                                                .h(px(12.0))
+                                                .child(div().w(px(2.5)).h(px(4.0)).rounded(px(1.0)).bg(rgb(status_color)))
+                                                .child(div().w(px(2.5)).h(px(7.0)).rounded(px(1.0)).bg(rgb(status_color)))
+                                                .child(div().w(px(2.5)).h(px(10.0)).rounded(px(1.0)).bg(rgb(status_color)))
+                                                .child(div().w(px(2.5)).h(px(12.0)).rounded(px(1.0)).bg(rgb(status_color))),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(status_color))
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .child(status_label),
+                                        )
+                                        .when(is_voice_connected, |d| {
+                                            d.child(svg_icon(
                                                 "icons/lock.svg",
                                                 11.0,
                                                 rgb(SPEAKING_GREEN),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .whitespace_nowrap()
-                                            .text_color(rgb(palette.text_muted))
-                                            .text_size(px(11.0))
-                                            .child(voice_label.clone().unwrap_or_default()),
-                                    ),
-                            )
-                            .child(
-                                svg_icon_button(
-                                    "voice-disc-btn",
-                                    "icons/phone-off.svg",
-                                    false,
-                                    true,
+                                            ))
+                                        }),
                                 )
-                                .on_click(move |_, _, cx| {
-                                    bridge_disc.update(cx, |b, cx| {
-                                        b.leave_voice(cx);
-                                    });
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("voice-cam-btn")
-                                    .flex_1()
-                                    .h(px(30.0))
-                                    .rounded(px(6.0))
-                                    .bg(if cam_on {
-                                        rgb(SPEAKING_GREEN)
-                                    } else {
-                                        rgb(palette.bg_elevated)
-                                    })
-                                    .hover(move |s| {
-                                        if cam_on {
-                                            s.opacity(0.9)
-                                        } else {
-                                            s.bg(rgb(palette.bg_hover))
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .text_color(rgb(palette.text_primary))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .on_click(move |_, _, cx| {
-                                        bridge_cam.update(cx, |b, cx| {
-                                            b.toggle_camera(next_cam, cx);
-                                        });
-                                    })
-                                    .child(svg_icon(
-                                        if cam_on {
-                                            "icons/video.svg"
-                                        } else {
-                                            "icons/video-off.svg"
-                                        },
-                                        14.0,
-                                        rgb(palette.text_primary),
-                                    ))
-                                    .child("Câmera"),
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(palette.text_muted))
+                                        .text_size(px(11.0))
+                                        .child(voice_label.clone().unwrap_or_default()),
+                                ),
+                        )
+                        .child(
+                            svg_icon_button(
+                                "voice-disc-btn",
+                                "icons/phone-off.svg",
+                                false,
+                                true,
                             )
-                            .child(
-                                div()
-                                    .id("voice-screen-btn")
-                                    .flex_1()
-                                    .h(px(30.0))
-                                    .rounded(px(6.0))
-                                    .bg(if screenshare_on {
-                                        rgb(SPEAKING_GREEN)
+                            .on_click(move |_, _, cx| {
+                                bridge_disc.update(cx, |b, cx| {
+                                    b.leave_voice(cx);
+                                });
+                            }),
+                        ),
+                );
+
+            if is_voice_connected {
+                voice_section = voice_section.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child({
+                            let has_camera = self.bridge.read(cx).has_camera;
+                            let can_cam = has_camera || cam_on;
+                            div()
+                                .id("voice-cam-btn")
+                                .flex_1()
+                                .h(px(30.0))
+                                .rounded(px(6.0))
+                                .bg(if cam_on {
+                                    rgb(SPEAKING_GREEN)
+                                } else {
+                                    rgb(palette.bg_elevated)
+                                })
+                                .when(!can_cam, |d| d.opacity(0.45).cursor_not_allowed())
+                                .when(can_cam, |d| {
+                                    d.cursor_pointer()
+                                        .hover(move |s| {
+                                            if cam_on {
+                                                s.opacity(0.9)
+                                            } else {
+                                                s.bg(rgb(palette.bg_hover))
+                                            }
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            bridge_cam.update(cx, |b, cx| {
+                                                b.toggle_camera(next_cam, cx);
+                                            });
+                                        })
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .text_color(if cam_on {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(palette.text_primary)
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(svg_icon(
+                                    if cam_on {
+                                        "icons/video.svg"
                                     } else {
-                                        rgb(palette.bg_elevated)
-                                    })
-                                    .hover(move |s| {
+                                        "icons/video-off.svg"
+                                    },
+                                    14.0,
+                                    if cam_on {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgb(palette.text_primary)
+                                    },
+                                ))
+                                .child("Câmera")
+                        })
+                        .child(
+                            div()
+                                .id("voice-screen-btn")
+                                .flex_1()
+                                .h(px(30.0))
+                                .rounded(px(6.0))
+                                .bg(if screenshare_on {
+                                    rgb(SPEAKING_GREEN)
+                                } else {
+                                    rgb(palette.bg_elevated)
+                                })
+                                .hover(move |s| {
+                                    if screenshare_on {
+                                        s.opacity(0.9)
+                                    } else {
+                                        s.bg(rgb(palette.bg_hover))
+                                    }
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .text_color(rgb(palette.text_primary))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(move |_, _, cx| {
+                                    bridge_screen.update(cx, |b, cx| {
                                         if screenshare_on {
-                                            s.opacity(0.9)
+                                            b.stop_screen_share(cx);
                                         } else {
-                                            s.bg(rgb(palette.bg_hover))
-                                        }
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .text_color(rgb(palette.text_primary))
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .on_click(move |_, _, cx| {
-                                        bridge_screen.update(cx, |b, cx| {
                                             b.open_modal(ActiveModal::ScreenShare, cx);
-                                        });
-                                    })
-                                    .child(svg_icon(
-                                        "icons/monitor.svg",
-                                        14.0,
-                                        rgb(palette.text_primary),
-                                    ))
-                                    .child("Tela"),
-                            ),
-                    ),
-            );
+                                        }
+                                    });
+                                })
+                                .child(svg_icon(
+                                    "icons/monitor.svg",
+                                    14.0,
+                                    rgb(palette.text_primary),
+                                ))
+                                .child("Tela"),
+                        ),
+                );
+            }
+
+            card = card.child(voice_section);
         }
 
         // 3. Local user row
@@ -5069,10 +5152,24 @@ impl Render for UserBar {
         }
 
         // Floating VoiceConnectionPopout
-        if self.show_voice_popout && active_voice_id.is_some() {
-            let duration_str = ChannelList::format_voice_duration(voice_joined_at)
-                .unwrap_or_else(|| "00:00".to_string());
+        if self.show_voice_popout && voice_channel_id.is_some() {
+            let duration_str = if is_voice_connected {
+                ChannelList::format_voice_duration(voice_joined_at)
+                    .unwrap_or_else(|| "00:00".to_string())
+            } else {
+                "--:--".to_string()
+            };
             let ch_label = voice_label.unwrap_or_else(|| "Canal de Voz".to_string());
+            let popout_color = if is_voice_connected {
+                SPEAKING_GREEN
+            } else {
+                IDLE_YELLOW
+            };
+            let popout_status = if is_voice_connected {
+                "Voz Conectada"
+            } else {
+                "Conectando..."
+            };
             let popout = div()
                 .id("voice-connection-popout")
                 .absolute()
@@ -5109,17 +5206,17 @@ impl Render for UserBar {
                                         .items_end()
                                         .gap(px(1.5))
                                         .h(px(12.0))
-                                        .child(div().w(px(2.5)).h(px(4.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                        .child(div().w(px(2.5)).h(px(7.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                        .child(div().w(px(2.5)).h(px(10.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN)))
-                                        .child(div().w(px(2.5)).h(px(12.0)).rounded(px(1.0)).bg(rgb(SPEAKING_GREEN))),
+                                        .child(div().w(px(2.5)).h(px(4.0)).rounded(px(1.0)).bg(rgb(popout_color)))
+                                        .child(div().w(px(2.5)).h(px(7.0)).rounded(px(1.0)).bg(rgb(popout_color)))
+                                        .child(div().w(px(2.5)).h(px(10.0)).rounded(px(1.0)).bg(rgb(popout_color)))
+                                        .child(div().w(px(2.5)).h(px(12.0)).rounded(px(1.0)).bg(rgb(popout_color))),
                                 )
                                 .child(
                                     div()
-                                        .text_color(rgb(SPEAKING_GREEN))
+                                        .text_color(rgb(popout_color))
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
-                                        .child("Voz Conectada"),
+                                        .child(popout_status),
                                 ),
                         )
                         .child(
@@ -5144,26 +5241,28 @@ impl Render for UserBar {
                         .whitespace_nowrap()
                         .child(ch_label),
                 )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(6.0))
-                        .bg(rgba((SPEAKING_GREEN << 8) | 0x1a))
-                        .border_1()
-                        .border_color(rgba((SPEAKING_GREEN << 8) | 0x44))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(svg_icon("icons/lock.svg", 13.0, rgb(SPEAKING_GREEN)))
-                        .child(
-                            div()
-                                .text_color(rgb(SPEAKING_GREEN))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child("Criptografia Ponta-a-Ponta (E2EE)"),
-                        ),
-                )
+                .when(is_voice_connected, |d| {
+                    d.child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(rgba((SPEAKING_GREEN << 8) | 0x1a))
+                            .border_1()
+                            .border_color(rgba((SPEAKING_GREEN << 8) | 0x44))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(svg_icon("icons/lock.svg", 13.0, rgb(SPEAKING_GREEN)))
+                            .child(
+                                div()
+                                    .text_color(rgb(SPEAKING_GREEN))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child("Criptografia Ponta-a-Ponta (E2EE)"),
+                            ),
+                    )
+                })
                 .child(
                     div()
                         .pt(px(6.0))

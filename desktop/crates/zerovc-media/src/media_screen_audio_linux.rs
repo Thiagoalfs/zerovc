@@ -119,14 +119,12 @@ fn run_pipewire_audio_loop(
     let stream = pw::stream::StreamBox::new(&core, "zerovc-screen-audio", props)
         .map_err(|e| format!("PipeWire StreamBox::new failed: {e}"))?;
 
-    let accum = Rc::new(RefCell::new(Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4)));
-    let accum_cb = Rc::clone(&accum);
     let tx_cb = tx.clone();
     let stop_cb = Arc::clone(stop);
 
     let _stream_listener = stream
-        .add_local_listener_with_user_data(())
-        .process(move |stream, _| {
+        .add_local_listener_with_user_data(Vec::<i16>::with_capacity(SAMPLES_PER_CHUNK * 4))
+        .process(move |stream, acc| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
@@ -134,13 +132,17 @@ fn run_pipewire_audio_loop(
             if datas.is_empty() {
                 return;
             }
-            let chunk_size = datas[0].chunk().size() as usize;
-            let chunk_offset = datas[0].chunk().offset() as usize;
+            let chunk = datas[0].chunk();
+            if chunk.flags().contains(pw::spa::buffer::ChunkFlags::CORRUPTED) || chunk.size() == 0
+            {
+                return;
+            }
+            let chunk_size = chunk.size() as usize;
+            let chunk_offset = chunk.offset() as usize;
             if let Some(slice) = datas[0].data() {
-                let end = (chunk_offset + chunk_size).min(slice.len());
+                let end = chunk_offset.saturating_add(chunk_size).min(slice.len());
                 if end > chunk_offset {
                     let pcm_bytes = &slice[chunk_offset..end];
-                    let mut acc = accum_cb.borrow_mut();
                     for pair in pcm_bytes.chunks_exact(2) {
                         acc.push(i16::from_le_bytes([pair[0], pair[1]]));
                     }
@@ -182,22 +184,73 @@ fn run_pipewire_audio_loop(
         .connect(
             Direction::Input,
             None,
-            pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+            pw::stream::StreamFlags::MAP_BUFFERS,
             &mut params,
         )
         .map_err(|e| format!("PipeWire stream connect failed: {e}"))?;
 
-    let external_nodes = Rc::new(RefCell::new(HashSet::<u32>::new()));
-    let our_in_ports = Rc::new(RefCell::new(HashMap::<String, u32>::new()));
-    let active_links = Rc::new(RefCell::new(Vec::<pw::link::Link>::new()));
+    #[derive(Default)]
+    struct LinkState {
+        our_node_id: Option<u32>,
+        our_in_ports: HashMap<String, u32>,
+        ext_nodes: HashSet<u32>,
+        seen_nodes: HashSet<u32>,
+        ext_out_ports: HashMap<u32, (u32, String)>,
+        pending_ports: HashMap<u32, Vec<(u32, String, String)>>,
+        linked_pairs: HashSet<(u32, u32)>,
+        active_links: HashMap<(u32, u32), pw::link::Link>,
+    }
 
-    let ext_nodes_reg = Rc::clone(&external_nodes);
-    let in_ports_reg = Rc::clone(&our_in_ports);
-    let links_reg = Rc::clone(&active_links);
+    fn resolve_target_in_port(our_in_ports: &HashMap<String, u32>, channel: &str) -> Option<u32> {
+        if let Some(&port_id) = our_in_ports.get(channel) {
+            return Some(port_id);
+        }
+        // Wait until all capture channels are registered before falling back (e.g., MONO -> FL)
+        // so an external FR port does not prematurely bind to FL before our FR port appears.
+        if our_in_ports.len() >= CHANNELS as usize {
+            return our_in_ports.get("FL").copied();
+        }
+        None
+    }
+
+    fn try_link_external_ports(core: &pw::core::CoreRc, state: &mut LinkState) {
+        let Some(in_node) = state.our_node_id else {
+            return;
+        };
+        if state.our_in_ports.is_empty() {
+            return;
+        }
+
+        let mut pending = Vec::new();
+        for (&ext_port_id, &(ext_node_id, ref channel)) in &state.ext_out_ports {
+            let Some(in_port_id) = resolve_target_in_port(&state.our_in_ports, channel) else {
+                continue;
+            };
+            if state.linked_pairs.contains(&(ext_port_id, in_port_id)) {
+                continue;
+            }
+            pending.push((ext_node_id, ext_port_id, in_port_id));
+        }
+
+        for (ext_node_id, ext_port_id, in_port_id) in pending {
+            let link_props = pw::properties::properties! {
+                "link.output.node" => ext_node_id.to_string(),
+                "link.output.port" => ext_port_id.to_string(),
+                "link.input.node" => in_node.to_string(),
+                "link.input.port" => in_port_id.to_string(),
+            };
+            if let Ok(link) = core.create_object::<pw::link::Link>("link-factory", &link_props) {
+                state.linked_pairs.insert((ext_port_id, in_port_id));
+                state.active_links.insert((ext_port_id, in_port_id), link);
+            }
+        }
+    }
+
+    let link_state = Rc::new(RefCell::new(LinkState::default()));
+    let state_global = Rc::clone(&link_state);
+    let state_remove = Rc::clone(&link_state);
     let node_name_reg = node_name.clone();
     let core_reg = core.clone();
-    let our_node_id = Rc::new(RefCell::new(None::<u32>));
-    let our_node_id_reg = Rc::clone(&our_node_id);
 
     let _reg_listener = registry
         .add_listener_local()
@@ -205,9 +258,19 @@ fn run_pipewire_audio_loop(
             let Some(props) = global.props else {
                 return;
             };
+            let mut state = state_global.borrow_mut();
             if global.type_ == pw::types::ObjectType::Node {
+                state.seen_nodes.insert(global.id);
+                let pending = state.pending_ports.remove(&global.id).unwrap_or_default();
+
                 if props.get("node.name") == Some(node_name_reg.as_str()) {
-                    *our_node_id_reg.borrow_mut() = Some(global.id);
+                    state.our_node_id = Some(global.id);
+                    for (port_id, direction, channel) in pending {
+                        if direction == "in" {
+                            state.our_in_ports.insert(channel, port_id);
+                        }
+                    }
+                    try_link_external_ports(&core_reg, &mut state);
                     return;
                 }
                 if props.get("media.class") != Some("Stream/Output/Audio") {
@@ -217,10 +280,17 @@ fn run_pipewire_audio_loop(
                     .get("application.process.id")
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(0);
+                // Never capture ZeroVC's own audio or any child process audio.
                 if pid != 0 && is_in_process_tree(pid, self_pid) {
                     return;
                 }
-                ext_nodes_reg.borrow_mut().insert(global.id);
+                state.ext_nodes.insert(global.id);
+                for (port_id, direction, channel) in pending {
+                    if direction == "out" {
+                        state.ext_out_ports.insert(port_id, (global.id, channel));
+                    }
+                }
+                try_link_external_ports(&core_reg, &mut state);
             } else if global.type_ == pw::types::ObjectType::Port {
                 let Some(node_id) = props.get("node.id").and_then(|s| s.parse::<u32>().ok()) else {
                     return;
@@ -228,30 +298,51 @@ fn run_pipewire_audio_loop(
                 let direction = props.get("port.direction").unwrap_or("");
                 let channel = props.get("audio.channel").unwrap_or("MONO").to_string();
 
-                if Some(node_id) == *our_node_id_reg.borrow() && direction == "in" {
-                    in_ports_reg.borrow_mut().insert(channel, global.id);
-                } else if direction == "out" && ext_nodes_reg.borrow().contains(&node_id) {
-                    let target_port = {
-                        let ports = in_ports_reg.borrow();
-                        ports
-                            .get(&channel)
-                            .or_else(|| ports.get("FL"))
-                            .copied()
-                    };
-                    if let (Some(in_node), Some(in_port)) = (*our_node_id_reg.borrow(), target_port)
-                    {
-                        let link_props = pw::properties::properties! {
-                            "link.output.node" => node_id.to_string(),
-                            "link.output.port" => global.id.to_string(),
-                            "link.input.node" => in_node.to_string(),
-                            "link.input.port" => in_port.to_string(),
-                        };
-                        if let Ok(link) =
-                            core_reg.create_object::<pw::link::Link>("link-factory", &link_props)
-                        {
-                            links_reg.borrow_mut().push(link);
-                        }
+                if Some(node_id) == state.our_node_id {
+                    if direction == "in" {
+                        state.our_in_ports.insert(channel, global.id);
+                        try_link_external_ports(&core_reg, &mut state);
                     }
+                } else if state.ext_nodes.contains(&node_id) {
+                    if direction == "out" {
+                        state.ext_out_ports.insert(global.id, (node_id, channel));
+                        try_link_external_ports(&core_reg, &mut state);
+                    }
+                } else if !state.seen_nodes.contains(&node_id) {
+                    state
+                        .pending_ports
+                        .entry(node_id)
+                        .or_default()
+                        .push((global.id, direction.to_string(), channel));
+                }
+            }
+        })
+        .global_remove(move |id| {
+            let mut state = state_remove.borrow_mut();
+            state.seen_nodes.remove(&id);
+            state.pending_ports.remove(&id);
+
+            if state.ext_nodes.remove(&id) {
+                let removed_ports: Vec<u32> = state
+                    .ext_out_ports
+                    .iter()
+                    .filter(|(_, (node_id, _))| *node_id == id)
+                    .map(|(&port_id, _)| port_id)
+                    .collect();
+                for port_id in removed_ports {
+                    state.ext_out_ports.remove(&port_id);
+                    state.linked_pairs.retain(|&(ext_p, _)| ext_p != port_id);
+                    state.active_links.retain(|&(ext_p, _), _| ext_p != port_id);
+                }
+            } else if state.ext_out_ports.remove(&id).is_some() {
+                state.linked_pairs.retain(|&(ext_p, _)| ext_p != id);
+                state.active_links.retain(|&(ext_p, _), _| ext_p != id);
+            } else {
+                let was_our_port = state.our_in_ports.values().any(|&p| p == id);
+                if was_our_port {
+                    state.our_in_ports.retain(|_, &mut p| p != id);
+                    state.linked_pairs.retain(|&(_, in_p)| in_p != id);
+                    state.active_links.retain(|&(_, in_p), _| in_p != id);
                 }
             }
         })
@@ -274,4 +365,56 @@ fn run_pipewire_audio_loop(
     eprintln!("[PipeWire Audio] Started native capture loop -> 48000Hz Stereo i16");
     mainloop.run();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_in_process_tree() {
+        let self_pid = std::process::id();
+        assert!(is_in_process_tree(self_pid, self_pid));
+        assert!(!is_in_process_tree(0, self_pid));
+        assert!(!is_in_process_tree(self_pid, 0));
+        if self_pid != 1 {
+            assert!(!is_in_process_tree(1, self_pid));
+        }
+    }
+
+    #[test]
+    fn test_pipewire_audio_loop_starts_and_stops_cleanly() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_helper = Arc::clone(&stop);
+        let (tx, _rx) = mpsc::channel::<Vec<i16>>(8);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let self_pid = std::process::id();
+
+        let loop_thread = std::thread::spawn(move || {
+            let res = run_pipewire_audio_loop(self_pid, &stop, tx);
+            let _ = done_tx.send(res);
+        });
+
+        let helper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            stop_helper.store(true, Ordering::Relaxed);
+        });
+
+        let res = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("run_pipewire_audio_loop timed out instead of stopping cleanly");
+        let _ = helper.join();
+        let _ = loop_thread.join();
+
+        match res {
+            Ok(()) => {}
+            Err(err)
+                if err.contains("PipeWire ContextRc init failed")
+                    || err.contains("PipeWire Core connect_rc failed") =>
+            {
+                eprintln!("[test] Skipping live PipeWire assertion (unavailable): {err}");
+            }
+            Err(err) => panic!("unexpected PipeWire audio loop error: {err}"),
+        }
+    }
 }

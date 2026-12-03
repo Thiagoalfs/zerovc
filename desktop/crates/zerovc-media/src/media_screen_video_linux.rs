@@ -1,5 +1,5 @@
 use crate::media_video_hub::{pack_i420_planes, VideoFrameHub};
-use crate::screenshare::bgra_scale_to_i420;
+use crate::screenshare::{bgra_scale_to_i420, bgra_scale_to_i420_strided};
 use livekit::webrtc::prelude::{I420Buffer, VideoFrame, VideoRotation};
 use livekit::webrtc::video_source::native::NativeVideoSource;
 use pipewire as pw;
@@ -30,31 +30,24 @@ pub async fn run_video_capture(
     let mut ready_opt = Some(ready);
 
     if is_wayland {
-        match run_wayland_pipewire_capture(
+        let res = run_wayland_pipewire_capture(
             width,
             height,
             fps,
-            source.clone(),
-            Arc::clone(&video_hub),
-            preview_key.clone(),
-            Arc::clone(&stop),
+            source,
+            video_hub,
+            preview_key,
+            stop,
             &mut ready_opt,
         )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                if err.contains("cancelled")
-                    || err.contains("Cancelled")
-                    || std::env::var("DISPLAY").is_err()
-                {
-                    if let Some(tx) = ready_opt.take() {
-                        let _ = tx.send(Err(err.clone()));
-                    }
-                    return Err(err);
-                }
+        .await;
+        if let Err(ref err) = res {
+            eprintln!("[ScreenShare][Wayland] Portal capture failed: {err}");
+            if let Some(tx) = ready_opt.take() {
+                let _ = tx.send(Err(err.clone()));
             }
         }
+        return res;
     }
 
     let res = run_x11_shm_capture(
@@ -104,7 +97,7 @@ async fn run_wayland_pipewire_capture(
             SourceType::Monitor | SourceType::Window,
             false,
             None,
-            PersistMode::Application,
+            PersistMode::DoNot,
         )
         .await
         .map_err(|e| format!("Failed to select portal sources: {e}"))?;
@@ -175,7 +168,7 @@ fn run_pipewire_video_loop(
     let negotiated_size = Rc::new(RefCell::new((width as usize, height as usize)));
     let negotiated_cb = Rc::clone(&negotiated_size);
     let start_ts = Instant::now();
-    let last_frame = Rc::new(RefCell::new(Instant::now() - Duration::from_secs(1)));
+    let last_frame = Rc::new(RefCell::new(None::<Instant>));
     let sx_cache = Rc::new(RefCell::new((0usize, Vec::<usize>::new())));
 
     let _listener = stream
@@ -199,22 +192,42 @@ fn run_pipewire_video_loop(
                 return;
             };
             let now = Instant::now();
-            if now.duration_since(*last_frame.borrow()) < frame_interval {
-                return;
+            if let Some(prev) = *last_frame.borrow() {
+                if now.duration_since(prev) < frame_interval {
+                    return;
+                }
             }
-            *last_frame.borrow_mut() = now;
 
             let datas = buffer.datas_mut();
             if datas.is_empty() {
                 return;
             }
+            let chunk = datas[0].chunk();
+            if chunk.flags().contains(pw::spa::buffer::ChunkFlags::CORRUPTED) || chunk.size() == 0
+            {
+                return;
+            }
+            let offset = chunk.offset() as usize;
+            let chunk_stride = chunk.stride();
+
             let (src_w, src_h) = *negotiated_size.borrow();
+            if src_w == 0 || src_h == 0 {
+                return;
+            }
+            let min_stride = src_w.saturating_mul(4);
+            let row_stride = match i32::try_from(min_stride) {
+                Ok(min_i32) if chunk_stride >= min_i32 => chunk_stride as usize,
+                _ => min_stride,
+            };
+
             let Some(slice) = datas[0].data() else {
                 return;
             };
-            if src_w == 0 || src_h == 0 || slice.len() < src_w * src_h * 4 {
+            let min_bytes = (src_h - 1).saturating_mul(row_stride).saturating_add(min_stride);
+            if offset >= slice.len() || slice.len() - offset < min_bytes {
                 return;
             }
+            *last_frame.borrow_mut() = Some(now);
 
             let mut cache = sx_cache.borrow_mut();
             if cache.0 != src_w {
@@ -223,7 +236,16 @@ fn run_pipewire_video_loop(
             }
 
             let mut i420 = I420Buffer::new(width, height);
-            bgra_scale_to_i420(slice, src_w, src_h, &mut i420, target_w, target_h, &cache.1);
+            bgra_scale_to_i420_strided(
+                &slice[offset..],
+                src_w,
+                src_h,
+                row_stride,
+                &mut i420,
+                target_w,
+                target_h,
+                &cache.1,
+            );
             publish_and_capture(&source, &video_hub, &preview_key, width, height, i420, start_ts);
         })
         .register()
@@ -381,7 +403,7 @@ fn publish_and_capture(
     i420: I420Buffer,
     start_ts: Instant,
 ) {
-    if video_hub.try_claim_publish_slot(preview_key, 60) {
+    if video_hub.try_claim_publish_slot(preview_key, 30) {
         let (sy, su, sv) = i420.strides();
         let (y_plane, u_plane, v_plane) = i420.data();
         let raw = pack_i420_planes(

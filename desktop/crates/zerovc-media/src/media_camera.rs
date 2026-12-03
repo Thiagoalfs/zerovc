@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 /// Lists available camera devices using `nokhwa::query(ApiBackend::Auto)`.
 pub fn list_video_devices() -> Vec<AudioDeviceInfo> {
-    let Ok(cameras) = nokhwa::query(ApiBackend::Auto) else {
+    let query_res = std::panic::catch_unwind(|| nokhwa::query(ApiBackend::Auto));
+    let Ok(Ok(cameras)) = query_res else {
         return Vec::new();
     };
     cameras
@@ -121,6 +122,9 @@ impl CameraController {
         video_hub: Arc<VideoFrameHub>,
         local_stream_key: String,
     ) -> Result<Self, String> {
+        if list_video_devices().is_empty() {
+            return Err("Nenhuma câmera detectada no sistema.".to_string());
+        }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -128,19 +132,27 @@ impl CameraController {
         let worker_thread = std::thread::Builder::new()
             .name("zerovc-camera".to_string())
             .spawn(move || {
-                let index = resolve_camera_index(device_id.as_deref());
-                let mut camera = match open_camera_with_fallback(index) {
-                    Ok(cam) => cam,
-                    Err(err) => {
+                let open_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let index = resolve_camera_index(device_id.as_deref());
+                    let mut camera = open_camera_with_fallback(index)?;
+                    camera
+                        .open_stream()
+                        .map_err(|err| format!("Failed to open camera stream: {err}"))?;
+                    Ok::<Camera, String>(camera)
+                }));
+                let mut camera = match open_res {
+                    Ok(Ok(cam)) => cam,
+                    Ok(Err(err)) => {
                         let _ = ready_tx.send(Err(err));
                         return;
                     }
+                    Err(_) => {
+                        let _ = ready_tx.send(Err(
+                            "Falha interna ao inicializar o driver de câmera.".to_string(),
+                        ));
+                        return;
+                    }
                 };
-
-                if let Err(err) = camera.open_stream() {
-                    let _ = ready_tx.send(Err(format!("Failed to open camera stream: {err}")));
-                    return;
-                }
 
                 let _ = ready_tx.send(Ok(()));
 

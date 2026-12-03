@@ -1,13 +1,15 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, rgb, rgba, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Task, Window,
+    div, img, px, rgb, rgba, Bounds, Context, Div, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
 };
 use serde_json::Value;
 use tokio::task::AbortHandle;
@@ -68,14 +70,27 @@ const KEYBIND_DEFS: &[KeybindDef] = &[
     },
 ];
 
-const ACCENT_SWATCHES: &[(&str, &str, u32)] = &[
-    ("indigo", "Índigo", 0x5865f2),
-    ("purple", "Roxo", 0xa855f7),
-    ("emerald", "Esmeralda", 0x10b981),
-    ("rose", "Rosa", 0xf43f5e),
-    ("cyan", "Ciano", 0x06b6d4),
-    ("amber", "Âmbar", 0xf59e0b),
+const THEME_SWATCHES: &[(&str, u32, u32)] = &[
+    ("dark", 0x313338, 0xffffff),
+    ("oled", 0x000000, 0xffffff),
+    ("light", 0xffffff, 0x060607),
 ];
+
+const ACCENT_SWATCHES: &[(&str, u32)] = &[
+    ("indigo", 0x5865f2),
+    ("purple", 0xa855f7),
+    ("emerald", 0x10b981),
+    ("rose", 0xf43f5e),
+    ("cyan", 0x06b6d4),
+    ("amber", 0xf59e0b),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveSettingsSlider {
+    InputVolume,
+    OutputVolume,
+    UiZoom,
+}
 
 #[derive(Debug, Clone)]
 struct E2eeDeviceEntry {
@@ -276,6 +291,13 @@ pub struct SettingsModal {
     selected_video_device_id: String,
     open_device_dropdown: Option<&'static str>,
 
+    // Interactive sliders drag state & measured track bounds
+    active_slider: Option<ActiveSettingsSlider>,
+    input_volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
+    output_volume_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
+    ui_zoom_slider_bounds: Rc<Cell<Bounds<Pixels>>>,
+    slider_media_slot: TaskSlot,
+
     // Streamer mode local config
     streamer_cfg: StreamerModeConfig,
 
@@ -410,6 +432,11 @@ impl SettingsModal {
             devices: Vec::new(),
             selected_video_device_id,
             open_device_dropdown: None,
+            active_slider: None,
+            input_volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
+            output_volume_slider_bounds: Rc::new(Cell::new(Bounds::default())),
+            ui_zoom_slider_bounds: Rc::new(Cell::new(Bounds::default())),
+            slider_media_slot: TaskSlot::default(),
             streamer_cfg,
             game_name_input: String::new(),
             game_exe_input: String::new(),
@@ -1248,6 +1275,221 @@ impl SettingsModal {
             )
     }
 
+    fn slider_ratio_from_bounds(bounds: Bounds<Pixels>, mouse_x: f32) -> Option<f32> {
+        let width = f32::from(bounds.size.width);
+        if width <= 1.0 {
+            return None;
+        }
+        let rel = (mouse_x - f32::from(bounds.origin.x)) / width;
+        Some(rel.clamp(0.0, 1.0))
+    }
+
+    fn apply_slider_drag(
+        &mut self,
+        kind: ActiveSettingsSlider,
+        mouse_x: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = match kind {
+            ActiveSettingsSlider::InputVolume => self.input_volume_slider_bounds.get(),
+            ActiveSettingsSlider::OutputVolume => self.output_volume_slider_bounds.get(),
+            ActiveSettingsSlider::UiZoom => self.ui_zoom_slider_bounds.get(),
+        };
+        let Some(ratio) = Self::slider_ratio_from_bounds(bounds, mouse_x) else {
+            return;
+        };
+
+        let mut next = self.current_settings(cx);
+        match kind {
+            ActiveSettingsSlider::InputVolume => {
+                let val = (ratio * 200.0).round().clamp(0.0, 200.0) as u32;
+                if val == next.input_volume {
+                    return;
+                }
+                next.input_volume = val;
+                let (media, rt) = {
+                    let b = self.bridge.read(cx);
+                    (Arc::clone(&b.media), b.rt.clone())
+                };
+                self.bridge.update(cx, |b, cx| {
+                    b.snapshot.settings = next;
+                    cx.notify();
+                });
+                let task = rt.spawn(async move {
+                    media.set_input_volume(val as f32).await;
+                });
+                let gen = self.slider_media_slot.begin(Some(task.abort_handle()));
+                self.slider_media_slot.task = Some(cx.spawn(async move |this, cx| {
+                    let _ = task.await;
+                    let _ = this.update(cx, |modal, _| {
+                        modal.slider_media_slot.finish(gen);
+                    });
+                }));
+            }
+            ActiveSettingsSlider::OutputVolume => {
+                let val = (ratio * 200.0).round().clamp(0.0, 200.0) as u32;
+                if val == next.output_volume {
+                    return;
+                }
+                next.output_volume = val;
+                let (media, rt) = {
+                    let b = self.bridge.read(cx);
+                    (Arc::clone(&b.media), b.rt.clone())
+                };
+                self.bridge.update(cx, |b, cx| {
+                    b.snapshot.settings = next;
+                    cx.notify();
+                });
+                let task = rt.spawn(async move {
+                    media.set_output_volume(val as f32).await;
+                });
+                let gen = self.slider_media_slot.begin(Some(task.abort_handle()));
+                self.slider_media_slot.task = Some(cx.spawn(async move |this, cx| {
+                    let _ = task.await;
+                    let _ = this.update(cx, |modal, _| {
+                        modal.slider_media_slot.finish(gen);
+                    });
+                }));
+            }
+            ActiveSettingsSlider::UiZoom => {
+                let step = (ratio * 15.0).round().clamp(0.0, 15.0);
+                let val = 75.0 + step * 5.0;
+                if (val - next.ui_zoom).abs() < f32::EPSILON {
+                    return;
+                }
+                next.ui_zoom = val;
+                self.bridge.update(cx, |b, cx| {
+                    b.snapshot.settings = next;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn commit_slider(&mut self, kind: ActiveSettingsSlider, cx: &mut Context<Self>) {
+        let current = self.current_settings(cx);
+        let sync_audio = matches!(
+            kind,
+            ActiveSettingsSlider::InputVolume | ActiveSettingsSlider::OutputVolume
+        );
+        self.persist_settings(current, sync_audio, cx);
+    }
+
+    fn render_slider_card(
+        &self,
+        id_prefix: &'static str,
+        title: impl Into<SharedString>,
+        value_label: impl Into<SharedString>,
+        ratio: f32,
+        slider_kind: ActiveSettingsSlider,
+        bounds_cell: &Rc<Cell<Bounds<Pixels>>>,
+        fallback_track_w: f32,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = crate::theme::active_palette();
+        let ratio = ratio.clamp(0.0, 1.0);
+        let measured_w = f32::from(bounds_cell.get().size.width);
+        let track_w = if measured_w > 1.0 {
+            measured_w
+        } else {
+            fallback_track_w
+        };
+        let thumb_size = 14.0_f32;
+        let thumb_left =
+            (track_w * ratio - thumb_size / 2.0).clamp(0.0, (track_w - thumb_size).max(0.0));
+        let bounds_for_canvas = Rc::clone(bounds_cell);
+        let track_id: SharedString = format!("{id_prefix}-slider").into();
+
+        div()
+            .p(px(12.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette.bg_darker))
+            .border_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(palette.text_primary))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title.into()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(palette.text_primary))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(value_label.into()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(track_id)
+                    .relative()
+                    .w_full()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.active_slider = Some(slider_kind);
+                            this.apply_slider_drag(slider_kind, f32::from(ev.position.x), cx);
+                        }),
+                    )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, _| {
+                                bounds_for_canvas.set(bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(rgb(palette.bg_active))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(gpui::relative(ratio))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(rgb(palette.brand)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(thumb_left))
+                            .w(px(thumb_size))
+                            .h(px(thumb_size))
+                            .rounded_full()
+                            .bg(rgb(0xffffff))
+                            .border_2()
+                            .border_color(rgb(palette.brand))
+                            .shadow_sm(),
+                    ),
+            )
+    }
+
     fn stepper_row(
         id_prefix: &'static str,
         title: impl Into<SharedString>,
@@ -1442,6 +1684,7 @@ impl SettingsModal {
         title: &'static str,
         kind: &'static str,
         selected_id: &str,
+        menu_width: f32,
         cx: &mut Context<Self>,
     ) -> Div {
         let palette = self.bridge.read(cx).palette();
@@ -1458,7 +1701,7 @@ impl SettingsModal {
 
         let dropdown = SelectDropdown::new(id_prefix, options, selected_id, is_open, palette)
             .placeholder("Padrão do Sistema")
-            .menu_width(480.0)
+            .menu_width(menu_width)
             .on_open(move |_, cx| {
                 entity_open.update(cx, |this, cx| {
                     this.open_device_dropdown = Some(id_prefix);
@@ -1987,58 +2230,71 @@ impl SettingsModal {
                             .child("Atualizar Dispositivos"),
                     ),
             )
-            .child(self.render_device_selector(
-                "dev-in",
-                "ENTRADA (MICROFONE)",
-                "audioinput",
-                &s.audio_input_device_id,
-                cx,
-            ))
-            .child(self.render_device_selector(
-                "dev-out",
-                "SAÍDA (ALTO-FALANTE / FONE)",
-                "audiooutput",
-                &s.audio_output_device_id,
-                cx,
-            ))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(self.render_device_selector(
+                                "dev-in",
+                                "ENTRADA (MICROFONE)",
+                                "audioinput",
+                                &s.audio_input_device_id,
+                                264.0,
+                                cx,
+                            ))
+                            .child(self.render_slider_card(
+                                "vol-in",
+                                "Volume de Entrada",
+                                format!("{}%", s.input_volume),
+                                (s.input_volume as f32 / 200.0).clamp(0.0, 1.0),
+                                ActiveSettingsSlider::InputVolume,
+                                &self.input_volume_slider_bounds,
+                                238.0,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(self.render_device_selector(
+                                "dev-out",
+                                "SAÍDA",
+                                "audiooutput",
+                                &s.audio_output_device_id,
+                                264.0,
+                                cx,
+                            ))
+                            .child(self.render_slider_card(
+                                "vol-out",
+                                "Volume de Saída",
+                                format!("{}%", s.output_volume),
+                                (s.output_volume as f32 / 200.0).clamp(0.0, 1.0),
+                                ActiveSettingsSlider::OutputVolume,
+                                &self.output_volume_slider_bounds,
+                                238.0,
+                                cx,
+                            )),
+                    ),
+            )
             .child(self.render_device_selector(
                 "dev-cam",
                 "CÂMERA",
                 "videoinput",
                 &self.selected_video_device_id,
-                cx,
-            ))
-            .child(Self::section_title("VOLUMES"))
-            .child(Self::stepper_row(
-                "vol-in",
-                "Volume de Entrada (Microfone)",
-                format!("{}%", s.input_volume),
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.input_volume = next.input_volume.saturating_sub(10);
-                    this.persist_settings(next, true, cx);
-                },
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.input_volume = (next.input_volume + 10).min(200);
-                    this.persist_settings(next, true, cx);
-                },
-                cx,
-            ))
-            .child(Self::stepper_row(
-                "vol-out",
-                "Volume de Saída",
-                format!("{}%", s.output_volume),
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.output_volume = next.output_volume.saturating_sub(10);
-                    this.persist_settings(next, true, cx);
-                },
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.output_volume = (next.output_volume + 10).min(200);
-                    this.persist_settings(next, true, cx);
-                },
+                480.0,
                 cx,
             ))
             .child(Self::section_title("MODO DE ENTRADA"))
@@ -2157,75 +2413,89 @@ impl SettingsModal {
         let font_px = s.chat_font_size.clamp(11, 22) as f32;
         let animations_enabled = !s.reduced_motion;
         let zoom_pct = s.ui_zoom.round() as i32;
-        let theme_idx = match s.theme.as_str() {
-            "oled" => 1u8,
-            "light" => 2u8,
-            _ => 0u8,
+        let zoom_ratio = ((s.ui_zoom - 75.0) / 75.0).clamp(0.0, 1.0);
+        let active_theme = match s.theme.as_str() {
+            "oled" => "oled",
+            "light" => "light",
+            _ => "dark",
         };
         let active_accent = if ACCENT_SWATCHES
             .iter()
-            .any(|(k, _, _)| *k == s.accent_color.as_str())
+            .any(|(k, _)| *k == s.accent_color.as_str())
         {
             s.accent_color.as_str()
         } else {
             "indigo"
         };
+        let unselected_border = if palette.is_light {
+            0x00000033
+        } else {
+            0xffffff2e
+        };
 
-        let mut accent_row = div().flex().flex_wrap().gap(px(10.0));
-        for (idx, (key, label, hex)) in ACCENT_SWATCHES.iter().copied().enumerate() {
+        let mut theme_row = div().flex().items_center().gap(px(8.0));
+        for (idx, (key, bg_hex, check_hex)) in THEME_SWATCHES.iter().copied().enumerate() {
+            let is_selected = active_theme == key;
+            let swatch_id: SharedString = format!("theme-swatch-{idx}").into();
+            theme_row = theme_row.child(
+                div()
+                    .id(swatch_id)
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(bg_hex))
+                    .when(is_selected, |d| {
+                        d.border_2().border_color(rgb(palette.brand))
+                    })
+                    .when(!is_selected, |d| {
+                        d.border_1().border_color(rgba(unselected_border))
+                    })
+                    .hover(|st| st.opacity(0.88))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let mut next = this.current_settings(cx);
+                        next.theme = key.to_string();
+                        this.persist_settings(next, false, cx);
+                    }))
+                    .when(is_selected, |d| {
+                        d.child(svg_icon("icons/check.svg", 14.0, rgb(check_hex)))
+                    }),
+            );
+        }
+
+        let mut accent_row = div().flex().flex_wrap().items_center().gap(px(8.0));
+        for (idx, (key, hex)) in ACCENT_SWATCHES.iter().copied().enumerate() {
             let is_selected = active_accent == key;
             let swatch_id: SharedString = format!("accent-swatch-{idx}").into();
             accent_row = accent_row.child(
                 div()
                     .id(swatch_id)
-                    .px(px(10.0))
-                    .py(px(7.0))
+                    .w(px(32.0))
+                    .h(px(32.0))
                     .rounded(px(8.0))
-                    .bg(if is_selected {
-                        rgb(crate::theme::active_palette().bg_active)
-                    } else {
-                        rgb(crate::theme::active_palette().bg_darker)
+                    .bg(rgb(hex))
+                    .when(is_selected, |d| {
+                        d.border_2().border_color(rgb(palette.text_primary))
                     })
-                    .border_1()
-                    .border_color(if is_selected {
-                        rgb(hex)
-                    } else {
-                        rgba(crate::theme::active_palette().border_subtle)
+                    .when(!is_selected, |d| {
+                        d.border_1().border_color(rgba(unselected_border))
                     })
-                    .hover(|st| st.bg(rgb(crate::theme::active_palette().bg_hover)))
+                    .hover(|st| st.opacity(0.88))
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .justify_center()
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let mut next = this.current_settings(cx);
                         next.accent_color = key.to_string();
                         this.persist_settings(next, false, cx);
                     }))
-                    .child(
-                        div()
-                            .w(px(18.0))
-                            .h(px(18.0))
-                            .rounded_full()
-                            .bg(rgb(hex))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(is_selected, |d| {
-                                d.child(svg_icon("icons/check.svg", 11.0, rgb(0xffffff)))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(crate::theme::active_palette().text_primary))
-                            .text_xs()
-                            .font_weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .child(label),
-                    ),
+                    .when(is_selected, |d| {
+                        d.child(svg_icon("icons/check.svg", 14.0, rgb(0xffffff)))
+                    }),
             );
         }
 
@@ -2233,25 +2503,34 @@ impl SettingsModal {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .child(Self::section_title("TEMA"))
-            .child(Self::option_pills(
-                "appearance-theme",
-                &[(0u8, "Dark"), (1u8, "OLED"), (2u8, "Claro")],
-                theme_idx,
-                |this, idx, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.theme = match idx {
-                        1 => "oled",
-                        2 => "light",
-                        _ => "dark",
-                    }
-                    .to_string();
-                    this.persist_settings(next, false, cx);
-                },
-                cx,
-            ))
-            .child(Self::section_title("COR DE DESTAQUE"))
-            .child(accent_row)
+            .child(Self::section_title("PRÉVIA DE APARÊNCIA"))
+            .child(Self::render_appearance_preview(palette, is_compact, font_px))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(px(20.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(Self::section_title("TEMA"))
+                            .child(theme_row),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(Self::section_title("COR DE DESTAQUE"))
+                            .child(accent_row),
+                    ),
+            )
             .child(Self::section_title("EXIBIÇÃO DO CHAT"))
             .child(Self::toggle_row(
                 "toggle-compact-mode",
@@ -2270,20 +2549,14 @@ impl SettingsModal {
                 },
                 cx,
             ))
-            .child(Self::stepper_row(
+            .child(self.render_slider_card(
                 "ui-zoom",
                 "Zoom da Interface",
                 format!("{zoom_pct}%"),
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.ui_zoom = (next.ui_zoom - 5.0).max(75.0);
-                    this.persist_settings(next, false, cx);
-                },
-                |this, cx| {
-                    let mut next = this.current_settings(cx);
-                    next.ui_zoom = (next.ui_zoom + 5.0).min(150.0);
-                    this.persist_settings(next, false, cx);
-                },
+                zoom_ratio,
+                ActiveSettingsSlider::UiZoom,
+                &self.ui_zoom_slider_bounds,
+                500.0,
                 cx,
             ))
             .child(Self::stepper_row(
@@ -2339,8 +2612,6 @@ impl SettingsModal {
                 },
                 cx,
             ))
-            .child(Self::section_title("PRÉVIA DE APARÊNCIA"))
-            .child(Self::render_appearance_preview(palette, is_compact, font_px))
     }
 
     fn render_appearance_preview(palette: ThemePalette, is_compact: bool, font_px: f32) -> Div {
@@ -3589,6 +3860,7 @@ impl Render for SettingsModal {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = tab_val;
                         this.recording_shortcut = None;
+                        this.active_slider = None;
                         this.settings_error = None;
                         if tab_val == SettingsTab::Sessions
                             && !this.sessions_loaded
@@ -3699,6 +3971,27 @@ impl Render for SettingsModal {
                 cx.listener(|this, _, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.modal_focus);
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(kind) = this.active_slider {
+                    this.apply_slider_drag(kind, f32::from(ev.position.x), cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(kind) = this.active_slider.take() {
+                        this.commit_slider(kind, cx);
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(kind) = this.active_slider.take() {
+                        this.commit_slider(kind, cx);
+                    }
                 }),
             )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {

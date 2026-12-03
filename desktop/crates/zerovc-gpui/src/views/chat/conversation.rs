@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, App, AppContext, Context, ElementId, Entity, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window,
+    anchored, deferred, div, px, rgb, rgba, App, AppContext, Context, Corner, ElementId, Entity,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window,
 };
 use tokio::sync::mpsc;
 use zerovc_core::api::{SendMessageRequest, UpdateProfileRequest};
@@ -25,7 +25,11 @@ use zerovc_media::AudioInputConfig;
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
-use crate::theme::{avatar_circle, handle_text_input_key, icon_circle_button, resolve_media_url, svg_icon, svg_icon_button, DND_RED, IDLE_YELLOW, SPEAKING_GREEN};
+use crate::theme::{
+    avatar_circle, handle_text_input_key_with_clipboard, icon_circle_button, resolve_media_url,
+    svg_icon, svg_icon_button, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
+};
+use crate::views::sidebar::MemberList;
 
 use super::emoji_gif_picker::{EmojiGifPickerView, PickerEvent, PickerTab};
 use super::markdown::{
@@ -41,6 +45,11 @@ use super::message_item::{
     MentionChannelInfo, MentionRoleInfo, MentionUserInfo, MessageAction, MessageItemView,
     MessageMentionContext, MessageTextSelection, VideoPreviewState,
 };
+use super::search_filters::{
+    apply_search_suggestion, compute_search_suggestions, filter_messages, parse_search_query,
+    sort_filtered_messages, SearchSortOption,
+};
+use super::search_panel::{render_search_results_panel, SearchPanelProps, SEARCH_PAGE_SIZE};
 use super::video_player::VideoPlayerView;
 use super::voice_note::{
     cache_voice_note_bytes, format_duration_ms, get_cached_voice_note_bytes, VoiceNotePlayerView,
@@ -306,133 +315,6 @@ fn normalize_reaction_emoji(raw: &str) -> String {
     trimmed.to_string()
 }
 
-#[derive(Default)]
-struct SearchFilter {
-    from_authors: Vec<String>,
-    has_types: Vec<String>,
-    pinned: Option<bool>,
-    free_text: String,
-}
-
-impl SearchFilter {
-    fn parse(raw: &str) -> Self {
-        let mut parsed = Self::default();
-        let mut free_words = Vec::new();
-        for token in raw.split_whitespace() {
-            let lower = token.to_lowercase();
-            if let Some(val) = lower
-                .strip_prefix("de:")
-                .or_else(|| lower.strip_prefix("from:"))
-            {
-                let v = val
-                    .trim_matches(|c| c == '"' || c == '\'')
-                    .trim_start_matches('@');
-                if !v.is_empty() {
-                    parsed.from_authors.push(v.to_string());
-                }
-            } else if let Some(val) = lower
-                .strip_prefix("tem:")
-                .or_else(|| lower.strip_prefix("has:"))
-            {
-                let v = val.trim_matches(|c| c == '"' || c == '\'');
-                if !v.is_empty() {
-                    parsed.has_types.push(v.to_string());
-                }
-            } else if let Some(val) = lower
-                .strip_prefix("fixado:")
-                .or_else(|| lower.strip_prefix("pinned:"))
-            {
-                let v = val.trim_matches(|c| c == '"' || c == '\'');
-                match v {
-                    "sim" | "true" | "1" | "yes" => parsed.pinned = Some(true),
-                    "nao" | "não" | "false" | "0" | "no" => parsed.pinned = Some(false),
-                    _ => {}
-                }
-            } else {
-                free_words.push(token);
-            }
-        }
-        parsed.free_text = free_words.join(" ");
-        parsed
-    }
-
-    fn has_tags(&self) -> bool {
-        !self.from_authors.is_empty() || !self.has_types.is_empty() || self.pinned.is_some()
-    }
-
-    fn matches(&self, msg: &Message, check_free_text: bool) -> bool {
-        if !self.from_authors.is_empty() {
-            let username = msg.author.username.to_lowercase();
-            let display = msg
-                .author
-                .display_name
-                .as_deref()
-                .unwrap_or("")
-                .to_lowercase();
-            if !self
-                .from_authors
-                .iter()
-                .any(|a| username.contains(a) || display.contains(a))
-            {
-                return false;
-            }
-        }
-        if let Some(expected_pin) = self.pinned {
-            if msg.is_pinned != expected_pin {
-                return false;
-            }
-        }
-        for has in &self.has_types {
-            let content_lower = msg.content.to_lowercase();
-            let ok = match has.as_str() {
-                "imagem" | "image" | "foto" | "photo" | "img" => {
-                    msg.attachments.iter().any(MessageItemView::is_image_attachment)
-                        || (content_lower.contains("http")
-                            && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-                                .iter()
-                                .any(|ext| content_lower.contains(ext)))
-                }
-                "video" | "vídeo" | "vid" => msg.attachments.iter().any(|a| {
-                    let lower = a.filename.to_lowercase();
-                    a.content_type.starts_with("video/")
-                        || lower.ends_with(".mp4")
-                        || lower.ends_with(".webm")
-                        || lower.ends_with(".mov")
-                }),
-                "audio" | "áudio" | "voz" | "voice" | "som" => {
-                    msg.attachments.iter().any(MessageItemView::is_audio_attachment)
-                        || msg.content.starts_with("[Áudio]")
-                }
-                "arquivo" | "file" | "documento" | "doc" | "anexo" | "attachment" => {
-                    !msg.attachments.is_empty()
-                }
-                "link" | "url" | "site" => {
-                    content_lower.contains("http://") || content_lower.contains("https://")
-                }
-                "reacao" | "reação" | "reaction" | "react" => !msg.reactions.is_empty(),
-                "fixado" | "pinned" | "pin" => msg.is_pinned,
-                _ => true,
-            };
-            if !ok {
-                return false;
-            }
-        }
-        if check_free_text && !self.free_text.is_empty() {
-            let q = self.free_text.to_lowercase();
-            let author = msg
-                .author
-                .display_name
-                .as_deref()
-                .unwrap_or(&msg.author.username)
-                .to_lowercase();
-            if !msg.content.to_lowercase().contains(&q) && !author.contains(&q) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
 fn parse_role_hex_color(raw: &str) -> Option<u32> {
     let hex = raw.trim().trim_start_matches('#');
     if hex.len() != 6 {
@@ -643,6 +525,7 @@ struct CachedMessageParse {
 
 pub struct ConversationView {
     bridge: Entity<AppBridge>,
+    member_list: Entity<MemberList>,
     composer: Entity<MessageInputView>,
     picker: Entity<EmojiGifPickerView>,
     scroll_handle: ScrollHandle,
@@ -668,12 +551,22 @@ pub struct ConversationView {
     scrollbar_hovered: bool,
     show_pinned: bool,
     loading_pins: bool,
-    show_search: bool,
     search_query: String,
+    applied_search_query: String,
     search_results: Vec<Message>,
-    has_searched: bool,
+    search_results_open: bool,
+    search_autocomplete_open: bool,
+    search_autocomplete_idx: usize,
+    search_autocomplete_navigated: bool,
+    search_caret_visible: bool,
+    _search_caret_task: Option<Task<()>>,
+    search_sort: SearchSortOption,
+    search_page: usize,
+    search_scroll_handle: ScrollHandle,
     is_searching: bool,
     search_focus: gpui::FocusHandle,
+    member_resizer_drag: Option<(f32, f32)>,
+    drag_member_width: Option<f32>,
     picker_open: bool,
     pending_reaction_message_id: Option<String>,
     quick_react_message_id: Option<String>,
@@ -695,7 +588,11 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
-    pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        bridge: Entity<AppBridge>,
+        member_list: Entity<MemberList>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let recorder = cx.new(|cx| VoiceNoteRecorderState::new(bridge.clone(), cx));
         let composer =
             cx.new(|cx| MessageInputView::new(bridge.clone(), recorder.clone(), cx));
@@ -764,6 +661,7 @@ impl ConversationView {
 
         let mut view = Self {
             bridge,
+            member_list,
             composer,
             picker,
             scroll_handle: ScrollHandle::new(),
@@ -789,12 +687,22 @@ impl ConversationView {
             scrollbar_hovered: false,
             show_pinned: false,
             loading_pins: false,
-            show_search: false,
             search_query: String::new(),
+            applied_search_query: String::new(),
             search_results: Vec::new(),
-            has_searched: false,
+            search_results_open: false,
+            search_autocomplete_open: false,
+            search_autocomplete_idx: 0,
+            search_autocomplete_navigated: false,
+            search_caret_visible: true,
+            _search_caret_task: None,
+            search_sort: SearchSortOption::Newest,
+            search_page: 1,
+            search_scroll_handle: ScrollHandle::new(),
             is_searching: false,
             search_focus: cx.focus_handle(),
+            member_resizer_drag: None,
+            drag_member_width: None,
             picker_open: false,
             pending_reaction_message_id: None,
             quick_react_message_id: None,
@@ -849,11 +757,16 @@ impl ConversationView {
         self.scrollbar_hovered = false;
         self.show_pinned = false;
         self.loading_pins = false;
-        self.show_search = false;
         self.search_query.clear();
+        self.applied_search_query.clear();
         self.search_results.clear();
-        self.has_searched = false;
+        self.search_results_open = false;
+        self.search_autocomplete_open = false;
+        self.search_sort = SearchSortOption::Newest;
+        self.search_page = 1;
         self.is_searching = false;
+        self.member_resizer_drag = None;
+        self.drag_member_width = None;
         self.picker_open = false;
         self.pending_reaction_message_id = None;
         self.quick_react_message_id = None;
@@ -1006,6 +919,16 @@ impl ConversationView {
         let next_key = target.as_ref().map(ConversationTarget::key);
 
         if next_key != self.active_key {
+            let same_guild = match (self.active_key.as_deref(), next_key.as_deref()) {
+                (Some(old_k), Some(new_k))
+                    if old_k.starts_with("channel:") && new_k.starts_with("channel:") =>
+                {
+                    let old_gid = old_k.split(':').nth(1);
+                    let new_gid = new_k.split(':').nth(1);
+                    old_gid.is_some() && old_gid == new_gid
+                }
+                _ => false,
+            };
             self.active_key = next_key;
             self.clear_voice_players(cx);
             self.loading_history = false;
@@ -1014,11 +937,16 @@ impl ConversationView {
             self.scrollbar_drag = None;
             self.show_pinned = false;
             self.loading_pins = false;
-            self.show_search = false;
-            self.search_query.clear();
-            self.search_results.clear();
-            self.has_searched = false;
-            self.is_searching = false;
+            self.search_autocomplete_open = false;
+            if !same_guild {
+                self.search_query.clear();
+                self.applied_search_query.clear();
+                self.search_results.clear();
+                self.search_results_open = false;
+                self.search_sort = SearchSortOption::Newest;
+                self.search_page = 1;
+                self.is_searching = false;
+            }
             self.picker_open = false;
             self.pending_reaction_message_id = None;
             self.quick_react_message_id = None;
@@ -2629,28 +2557,99 @@ impl ConversationView {
         .detach();
     }
 
-    fn submit_search(&mut self, cx: &mut Context<Self>) {
+    fn persist_member_width(&mut self, member_w: f32, cx: &mut Context<Self>) {
+        let mut next = self.bridge.read(cx).snapshot.settings.clone();
+        next.member_list_width = member_w.clamp(200.0, 320.0).round() as u32;
+        self.bridge.update(cx, |b, cx| {
+            b.update_settings(next, cx);
+        });
+    }
+
+    fn reset_search_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.search_caret_visible = true;
+        self._search_caret_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        view.search_caret_visible = !view.search_caret_visible;
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn execute_search(&mut self, cx: &mut Context<Self>) {
         let query = self.search_query.trim().to_string();
+        self.applied_search_query = query.clone();
+        self.search_autocomplete_open = false;
+        self.search_page = 1;
         if query.is_empty() {
             self.search_results.clear();
-            self.has_searched = false;
+            self.search_results_open = false;
+            self.is_searching = false;
             cx.notify();
             return;
         }
         let Some(target) = self.current_target(cx) else {
             return;
         };
-        let filter = SearchFilter::parse(&query);
-        if filter.free_text.is_empty() && !filter.has_tags() {
+        let parsed = parse_search_query(&query);
+        if !parsed.has_any_filter() {
             self.search_results.clear();
-            self.has_searched = false;
+            self.search_results_open = false;
+            self.is_searching = false;
             cx.notify();
             return;
         }
-        self.has_searched = true;
+        self.search_results_open = true;
+
+        let (accessible_ids, accessible_text_channels, channel_names, cached_guild_msgs) = {
+            let b = self.bridge.read(cx);
+            let self_id = b
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|u| u.id.as_str())
+                .unwrap_or("");
+            match &target {
+                ConversationTarget::Channel { guild_id, .. } => {
+                    let mut ids = HashSet::new();
+                    let mut text_chs: Vec<(String, String)> = Vec::new();
+                    let mut names = HashMap::new();
+                    let mut cached: Vec<Message> = Vec::new();
+                    if let Some(g) = b.snapshot.guilds.iter().find(|g| &g.id == guild_id) {
+                        for c in &g.channels {
+                            if c.channel_type == ChannelType::Category {
+                                continue;
+                            }
+                            if !crate::permissions::can_view_channel(g, c, self_id) {
+                                continue;
+                            }
+                            ids.insert(c.id.clone());
+                            names.insert(c.id.clone(), c.name.clone());
+                            if c.channel_type == ChannelType::Text {
+                                text_chs.push((c.id.clone(), c.name.clone()));
+                                if let Some(list) = b.snapshot.messages_by_channel.get(&c.id) {
+                                    cached.extend(list.iter().cloned());
+                                }
+                            }
+                        }
+                    }
+                    (ids, text_chs, names, cached)
+                }
+                _ => (HashSet::new(), Vec::new(), HashMap::new(), Vec::new()),
+            }
+        };
 
         match target {
-            ConversationTarget::Channel { channel_id, .. } if filter.free_text.len() >= 2 => {
+            ConversationTarget::Channel { guild_id, .. } if parsed.free_text.len() >= 2 => {
                 self.is_searching = true;
                 cx.notify();
 
@@ -2658,10 +2657,10 @@ impl ConversationView {
                     let b = self.bridge.read(cx);
                     (Arc::clone(&b.core), b.rt.clone())
                 };
-                let api_query = filter.free_text.clone();
+                let api_query = parsed.free_text.clone();
                 let task = rt.spawn(async move {
                     core.api()
-                        .search_channel_messages(&channel_id, &api_query)
+                        .search_guild_messages(&guild_id, &api_query)
                         .await
                         .map_err(|e| e.to_string())
                 });
@@ -2672,10 +2671,12 @@ impl ConversationView {
                         view.is_searching = false;
                         match res {
                             Ok(Ok(results)) => {
-                                view.search_results = results
+                                let permitted: Vec<Message> = results
                                     .into_iter()
-                                    .filter(|m| filter.matches(m, false))
+                                    .filter(|m| m.channel_id.as_deref().is_some_and(|cid| accessible_ids.contains(cid)))
                                     .collect();
+                                view.search_results =
+                                    filter_messages(&permitted, &parsed, Some(&channel_names));
                             }
                             Ok(Err(err)) => {
                                 view.status_notice = Some(format!("Erro na busca: {err}"));
@@ -2689,13 +2690,78 @@ impl ConversationView {
                 })
                 .detach();
             }
+            ConversationTarget::Channel { .. } => {
+                // Filter-only (e.g. `de:usuario`, `tem:imagem`, `fixado:sim`) or short-text guild search:
+                // scan all accessible text channels across the entire server (excluding channels without VIEW_CHANNEL).
+                let target_channel_ids: Vec<String> = accessible_text_channels
+                    .into_iter()
+                    .filter(|(_, ch_name)| {
+                        if parsed.in_channels.is_empty() {
+                            true
+                        } else {
+                            let lower = ch_name.to_ascii_lowercase();
+                            parsed
+                                .in_channels
+                                .iter()
+                                .any(|needle| lower.contains(needle.as_str()))
+                        }
+                    })
+                    .map(|(id, _)| id)
+                    .collect();
+
+                self.is_searching = true;
+                cx.notify();
+
+                let (core, rt) = {
+                    let b = self.bridge.read(cx);
+                    (Arc::clone(&b.core), b.rt.clone())
+                };
+
+                let task = rt.spawn(async move {
+                    let mut by_id: HashMap<String, Message> = HashMap::new();
+                    for msg in cached_guild_msgs {
+                        by_id.insert(msg.id.clone(), msg);
+                    }
+
+                    let mut join_set = tokio::task::JoinSet::new();
+                    for cid in target_channel_ids {
+                        let core_ref = Arc::clone(&core);
+                        join_set.spawn(async move {
+                            core_ref.api().get_channel_messages(&cid, 100, None).await
+                        });
+                    }
+                    while let Some(joined) = join_set.join_next().await {
+                        if let Ok(Ok(msgs)) = joined {
+                            for msg in msgs {
+                                by_id.entry(msg.id.clone()).or_insert(msg);
+                            }
+                        }
+                    }
+
+                    by_id.into_values().collect::<Vec<Message>>()
+                });
+
+                cx.spawn(async move |this, cx| {
+                    let res = task.await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.is_searching = false;
+                        if let Ok(all_msgs) = res {
+                            let permitted: Vec<Message> = all_msgs
+                                .into_iter()
+                                .filter(|m| m.channel_id.as_deref().is_some_and(|cid| accessible_ids.contains(cid)))
+                                .collect();
+                            view.search_results =
+                                filter_messages(&permitted, &parsed, Some(&channel_names));
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
             _ => {
                 let msgs = self.collect_messages(&target, cx);
-                self.search_results = msgs
-                    .into_iter()
-                    .rev()
-                    .filter(|m| filter.matches(m, true))
-                    .collect();
+                self.search_results = filter_messages(&msgs, &parsed, None);
+                self.is_searching = false;
                 cx.notify();
             }
         }
@@ -3528,6 +3594,7 @@ impl Render for ConversationView {
             compact_density,
             speaking_ids,
             show_member_list,
+            member_width,
             voice_muted,
             voice_deafened,
             voice_camera_on,
@@ -3542,6 +3609,9 @@ impl Render for ConversationView {
             censor_usernames,
             favorite_gif_urls,
             link_previews_snapshot,
+            search_members,
+            search_channels,
+            search_channel_names,
         ) = {
             let b = self.bridge.read(cx);
             let active_vc = b.snapshot.active_voice_channel_id.as_deref();
@@ -3664,6 +3734,79 @@ impl Render for ConversationView {
                     .collect(),
             );
             let link_previews_snapshot = b.link_previews.clone();
+            let member_width = self
+                .drag_member_width
+                .unwrap_or(b.snapshot.settings.member_list_width as f32)
+                .clamp(200.0, 320.0);
+
+            let (search_members, search_channels) = if self.search_autocomplete_open {
+                match &target {
+                    ConversationTarget::Channel { guild_id, .. } => {
+                        let self_id = b
+                            .snapshot
+                            .current_user
+                            .as_ref()
+                            .map(|u| u.id.as_str())
+                            .unwrap_or("");
+                        b.snapshot
+                            .guilds
+                            .iter()
+                            .find(|g| &g.id == guild_id)
+                            .map(|g| {
+                                let visible_channels = g
+                                    .channels
+                                    .iter()
+                                    .filter(|c| crate::permissions::can_view_channel(g, c, self_id))
+                                    .cloned()
+                                    .collect();
+                                (g.members.clone(), visible_channels)
+                            })
+                            .unwrap_or_default()
+                    }
+                    ConversationTarget::Dm { room_id } => {
+                        let mut members = Vec::new();
+                        if let Some(me) = b.snapshot.current_user.as_ref() {
+                            members.push(me.clone());
+                        }
+                        if let Some(room) = b.snapshot.dm_rooms.iter().find(|r| &r.id == room_id) {
+                            members.push(room.recipient.clone());
+                        }
+                        (members, Vec::new())
+                    }
+                    ConversationTarget::DmGroup { group_id } => {
+                        let members = b
+                            .snapshot
+                            .dm_groups
+                            .iter()
+                            .find(|g| &g.id == group_id)
+                            .map(|g| g.members.clone())
+                            .unwrap_or_default();
+                        (members, Vec::new())
+                    }
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let search_channel_names: HashMap<String, String> = if self.search_results_open {
+                match &target {
+                    ConversationTarget::Channel { guild_id, .. } => b
+                        .snapshot
+                        .guilds
+                        .iter()
+                        .find(|g| &g.id == guild_id)
+                        .map(|g| {
+                            g.channels
+                                .iter()
+                                .map(|c| (c.id.clone(), c.name.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    _ => HashMap::new(),
+                }
+            } else {
+                HashMap::new()
+            };
 
             (
                 b.snapshot
@@ -3678,6 +3821,7 @@ impl Render for ConversationView {
                     .eq_ignore_ascii_case("compact"),
                 b.speaking_user_ids.clone(),
                 b.show_member_list,
+                member_width,
                 b.snapshot.voice_muted,
                 b.snapshot.voice_deafened,
                 b.voice_camera_on,
@@ -3692,6 +3836,9 @@ impl Render for ConversationView {
                 censor_usernames,
                 favorite_gif_urls,
                 link_previews_snapshot,
+                search_members,
+                search_channels,
+                search_channel_names,
             )
         };
         let need_refresh_favs = !self.favorite_gifs_requested;
@@ -4115,147 +4262,30 @@ impl Render for ConversationView {
             .collect();
 
         let _has_messages = !messages.is_empty();
+        let palette = crate::theme::active_palette();
+        let is_guild_view = matches!(target, ConversationTarget::Channel { .. });
+        let is_dm_group_view = matches!(target, ConversationTarget::DmGroup { .. });
+        let show_right_member_sidebar =
+            !self.search_results_open && (is_guild_view || is_dm_group_view) && show_member_list;
+        let autocomplete_suggestions = if self.search_autocomplete_open {
+            compute_search_suggestions(
+                &self.search_query,
+                &search_members,
+                &search_channels,
+                is_guild_view,
+            )
+        } else {
+            Vec::new()
+        };
 
-        div()
-            .size_full()
-            .bg(rgb(crate::theme::active_palette().bg_dark))
+        let mut chat_column = div()
             .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.quick_react_message_id.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                if this.scrollbar_drag.is_some() {
-                    this.apply_scrollbar_drag(f32::from(ev.position.y), cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.scrollbar_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            // 1. ChatHeader
-            .child(
-                div()
-                    .h(px(48.0))
-                    .px(px(16.0))
-                    .bg(rgb(crate::theme::active_palette().bg_dark))
-                    .border_b_1()
-                    .border_color(rgba(crate::theme::active_palette().border_subtle))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .min_w_0()
-                            .when_some(dm_recipient, |el, user| {
-                                el.child(avatar_circle(
-                                    user.display_name.as_deref().unwrap_or(&user.username),
-                                    user.avatar_url.as_deref(),
-                                    26.0,
-                                    false,
-                                    Some(user.status),
-                                ))
-                            })
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(crate::theme::active_palette().text_primary))
-                                    .truncate()
-                                    .child(header_title),
-                            )
-                            .when_some(header_subtitle, |el, sub| {
-                                el.child(div().w(px(1.0)).h(px(14.0)).bg(rgba(crate::theme::active_palette().border_subtle)))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(crate::theme::active_palette().text_muted))
-                                            .truncate()
-                                            .child(sub),
-                                    )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_shrink_0()
-                            .when(show_call_btn, |el| {
-                                el.child(
-                                    svg_icon_button(
-                                        "chat-dm-call-btn",
-                                        "icons/phone.svg",
-                                        false,
-                                        false,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_dm_or_group_call(cx);
-                                    })),
-                                )
-                            })
-                            .child(
-                                svg_icon_button(
-                                    "chat-pins-toggle",
-                                    "icons/pin.svg",
-                                    self.show_pinned,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_pinned = !this.show_pinned;
-                                    if this.show_pinned {
-                                        this.load_pins(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .when(show_members_btn, |el| {
-                                el.child(
-                                    svg_icon_button(
-                                        "chat-members-toggle",
-                                        "icons/users.svg",
-                                        show_member_list,
-                                        false,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.bridge.update(cx, |b, cx| b.toggle_member_list(cx));
-                                    })),
-                                )
-                            })
-                            .child(
-                                svg_icon_button(
-                                    "chat-search-toggle",
-                                    "icons/search.svg",
-                                    self.show_search,
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_search = !this.show_search;
-                                    if this.show_search {
-                                        window.focus(&this.search_focus);
-                                    } else {
-                                        this.search_query.clear();
-                                        this.search_results.clear();
-                                        this.has_searched = false;
-                                    }
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
-            )
             // Compact DM / Group calling banner ("Chamando...")
             .when(is_dm_calling, |el| {
                 el.child(
@@ -4391,7 +4421,9 @@ impl Render for ConversationView {
                                         this.bridge.update(cx, |b, cx| b.toggle_deafen(cx));
                                     })),
                                 )
-                                .child(
+                                .child({
+                                    let has_camera = self.bridge.read(cx).has_camera;
+                                    let can_cam = has_camera || voice_camera_on;
                                     icon_circle_button(
                                         "dm-call-camera",
                                         if voice_camera_on {
@@ -4402,15 +4434,16 @@ impl Render for ConversationView {
                                         voice_camera_on,
                                         false,
                                     )
-                                    .when(voice_camera_on, |d| {
-                                        d.bg(rgb(SPEAKING_GREEN)).hover(|s| s.opacity(0.9))
+                                    .when(voice_camera_on, |d| d.bg(rgb(SPEAKING_GREEN)))
+                                    .when(!can_cam, |d| d.opacity(0.45).cursor_not_allowed())
+                                    .when(can_cam, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.bridge.update(cx, |b, cx| {
+                                                b.toggle_camera(!voice_camera_on, cx);
+                                            });
+                                        }))
                                     })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.bridge.update(cx, |b, cx| {
-                                            b.toggle_camera(!voice_camera_on, cx);
-                                        });
-                                    })),
-                                )
+                                })
                                 .child(
                                     icon_circle_button(
                                         "dm-call-screen",
@@ -4418,9 +4451,13 @@ impl Render for ConversationView {
                                         voice_screensharing,
                                         false,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.bridge.update(cx, |b, cx| {
-                                            b.open_modal(ActiveModal::ScreenShare, cx);
+                                            if voice_screensharing {
+                                                b.stop_screen_share(cx);
+                                            } else {
+                                                b.open_modal(ActiveModal::ScreenShare, cx);
+                                            }
                                         });
                                     })),
                                 )
@@ -4595,191 +4632,9 @@ impl Render for ConversationView {
                             )
                         }),
                 )
-            })
-            // 3. SearchResultsPanel (when search active)
-            .when(self.show_search, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .max_h(px(260.0))
-                        .bg(rgb(crate::theme::active_palette().bg_darker))
-                        .border_b_1()
-                        .border_color(rgba(crate::theme::active_palette().border_subtle))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .px(px(16.0))
-                                .py(px(8.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .id("chat-search-input")
-                                        .track_focus(&self.search_focus)
-                                        .flex_1()
-                                        .h(px(32.0))
-                                        .px(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(crate::theme::active_palette().bg_darkest))
-                                        .border_1()
-                                        .border_color(if search_focused {
-                                            rgb(crate::theme::active_palette().brand)
-                                        } else {
-                                            rgba(crate::theme::active_palette().border_subtle)
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(if self.search_query.is_empty() {
-                                            rgb(crate::theme::active_palette().text_muted)
-                                        } else {
-                                            rgb(crate::theme::active_palette().text_primary)
-                                        })
-                                        .cursor_text()
-                                        .on_click(cx.listener(|this, _, window, _| {
-                                            window.focus(&this.search_focus);
-                                        }))
-                                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                            if ev.keystroke.key == "escape" {
-                                                this.show_search = false;
-                                                this.search_query.clear();
-                                                this.search_results.clear();
-                                                this.has_searched = false;
-                                                cx.notify();
-                                                return;
-                                            }
-                                            if handle_text_input_key(&mut this.search_query, ev) {
-                                                this.submit_search(cx);
-                                            } else {
-                                                cx.notify();
-                                            }
-                                        }))
-                                        .child(if self.search_query.is_empty() {
-                                            "Buscar mensagens (Enter)...".to_string()
-                                        } else {
-                                            self.search_query.clone()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .id("chat-search-submit")
-                                        .px(px(12.0))
-                                        .h(px(32.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(crate::theme::active_palette().brand))
-                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(crate::theme::active_palette().text_primary))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.submit_search(cx);
-                                        }))
-                                        .child("Buscar"),
-                                )
-                                .child(
-                                    div()
-                                        .id("chat-search-clear")
-                                        .px(px(8.0))
-                                        .h(px(32.0))
-                                        .rounded(px(6.0))
-                                        .bg(rgb(crate::theme::active_palette().bg_elevated))
-                                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
-                                        .flex()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(rgb(crate::theme::active_palette().text_secondary))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_search = false;
-                                            this.search_query.clear();
-                                            this.search_results.clear();
-                                            this.has_searched = false;
-                                            cx.notify();
-                                        }))
-                                        .child("Limpar"),
-                                ),
-                        )
-                        .when(self.is_searching, |s| {
-                            s.child(
-                                div()
-                                    .px(px(16.0))
-                                    .pb(px(10.0))
-                                    .text_xs()
-                                    .text_color(rgb(crate::theme::active_palette().text_muted))
-                                    .child("Buscando..."),
-                            )
-                        })
-                        .when(self.has_searched && !self.is_searching, |s| {
-                            let count = self.search_results.len();
-                            s.child(
-                                div()
-                                    .id("search-results-scroll")
-                                    .overflow_y_scroll()
-                                    .px(px(16.0))
-                                    .pb(px(10.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(crate::theme::active_palette().text_muted))
-                                            .child(format!("{count} resultados encontrados")),
-                                    )
-                                    .children(self.search_results.iter().enumerate().map(|(idx, rm)| {
-                                        let author = rm
-                                            .author
-                                            .display_name
-                                            .as_deref()
-                                            .unwrap_or(&rm.author.username)
-                                            .to_string();
-                                        let msg_id = rm.id.clone();
-                                        let card_id: ElementId = SharedString::from(format!(
-                                            "search-result-{idx}-{}",
-                                            rm.id
-                                        ))
-                                        .into();
-                                        div()
-                                            .id(card_id)
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(rgb(crate::theme::active_palette().bg_elevated))
-                                            .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.show_search = false;
-                                                this.jump_to_message(msg_id.clone(), cx);
-                                            }))
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(crate::theme::active_palette().text_primary))
-                                                    .child(format!(
-                                                        "{author}  •  {}",
-                                                        format_timestamp(&rm.created_at)
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(crate::theme::active_palette().text_secondary))
-                                                    .child(if rm.content.is_empty() {
-                                                        "[anexo]".to_string()
-                                                    } else {
-                                                        rm.content.clone()
-                                                    }),
-                                            )
-                                    })),
-                            )
-                        }),
-                )
-            })
+            });
+
+        chat_column = chat_column
             // Optional status / slash command notice banner
             .when_some(self.status_notice.clone(), |el, notice| {
                 el.child(
@@ -5077,7 +4932,649 @@ impl Render for ConversationView {
                 )
             })
             // 7. MessageInput
-            .child(self.composer.clone())
+            .child(self.composer.clone());
+
+        let key_suggestions = autocomplete_suggestions.clone();
+        let active_autocomplete_idx = if autocomplete_suggestions.is_empty() {
+            0
+        } else {
+            self.search_autocomplete_idx
+                .min(autocomplete_suggestions.len() - 1)
+        };
+        let autocomplete_navigated = self.search_autocomplete_navigated;
+        let show_caret = search_focused && self.search_caret_visible;
+
+        let search_bar = div()
+            .relative()
+            .child(
+                div()
+                    .id("chat-header-search-input")
+                    .track_focus(&self.search_focus)
+                    .w(px(220.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(palette.bg_darkest))
+                    .border_1()
+                    .border_color(if search_focused {
+                        rgb(palette.brand)
+                    } else {
+                        rgba(palette.border_subtle)
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_text()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        if this._search_caret_task.take().is_some() {
+                            this.search_caret_visible = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        window.focus(&this.search_focus);
+                        this.search_autocomplete_open = true;
+                        this.search_autocomplete_idx = 0;
+                        this.search_autocomplete_navigated = false;
+                        this.reset_search_caret_blink(cx);
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        if ev.keystroke.key == "escape" {
+                            if this.search_autocomplete_open {
+                                this.search_autocomplete_open = false;
+                                this.search_autocomplete_navigated = false;
+                            } else {
+                                this.search_query.clear();
+                                this.applied_search_query.clear();
+                                this.search_results.clear();
+                                this.search_results_open = false;
+                                this.is_searching = false;
+                                this._search_caret_task = None;
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if this.search_autocomplete_open && !key_suggestions.is_empty() {
+                            if ev.keystroke.key == "down" {
+                                cx.stop_propagation();
+                                if !this.search_autocomplete_navigated {
+                                    this.search_autocomplete_idx = 0;
+                                    this.search_autocomplete_navigated = true;
+                                } else {
+                                    this.search_autocomplete_idx =
+                                        (this.search_autocomplete_idx + 1) % key_suggestions.len();
+                                }
+                                this.reset_search_caret_blink(cx);
+                                cx.notify();
+                                return;
+                            }
+                            if ev.keystroke.key == "up" {
+                                cx.stop_propagation();
+                                if !this.search_autocomplete_navigated {
+                                    this.search_autocomplete_idx = key_suggestions.len() - 1;
+                                    this.search_autocomplete_navigated = true;
+                                } else if this.search_autocomplete_idx == 0 {
+                                    this.search_autocomplete_idx = key_suggestions.len() - 1;
+                                } else {
+                                    this.search_autocomplete_idx -= 1;
+                                }
+                                this.reset_search_caret_blink(cx);
+                                cx.notify();
+                                return;
+                            }
+                            if ev.keystroke.key == "tab"
+                                || (ev.keystroke.key == "enter"
+                                    && this.search_autocomplete_navigated)
+                            {
+                                cx.stop_propagation();
+                                let idx = this
+                                    .search_autocomplete_idx
+                                    .min(key_suggestions.len() - 1);
+                                let next_query = apply_search_suggestion(
+                                    &this.search_query,
+                                    &key_suggestions[idx],
+                                );
+                                this.search_autocomplete_open = next_query.ends_with(':');
+                                this.search_query = next_query;
+                                this.search_autocomplete_idx = 0;
+                                this.search_autocomplete_navigated = false;
+                                this.reset_search_caret_blink(cx);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+                        if handle_text_input_key_with_clipboard(
+                            &mut this.search_query,
+                            ev,
+                            200,
+                            clip.as_deref(),
+                        ) {
+                            this.search_autocomplete_navigated = false;
+                            this.execute_search(cx);
+                        } else {
+                            this.search_autocomplete_open = true;
+                            this.search_autocomplete_idx = 0;
+                            this.search_autocomplete_navigated = false;
+                            this.reset_search_caret_blink(cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(svg_icon(
+                        "icons/search.svg",
+                        13.0,
+                        rgb(palette.text_muted),
+                    ))
+                    .child(if self.search_query.is_empty() {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .when(show_caret, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(1.5))
+                                        .h(px(14.0))
+                                        .mr(px(1.0))
+                                        .flex_shrink_0()
+                                        .bg(rgb(palette.text_primary)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_muted))
+                                    .child("Buscar..."),
+                            )
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .text_color(rgb(palette.text_primary))
+                                    .child(self.search_query.clone()),
+                            )
+                            .when(show_caret, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(1.5))
+                                        .h(px(14.0))
+                                        .ml(px(1.0))
+                                        .flex_shrink_0()
+                                        .bg(rgb(palette.text_primary)),
+                                )
+                            })
+                    })
+                    .when(
+                        !self.search_query.is_empty() || self.search_results_open,
+                        |el| {
+                            el.child(
+                                div()
+                                    .id("chat-header-search-clear")
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_query.clear();
+                                        this.applied_search_query.clear();
+                                        this.search_results.clear();
+                                        this.search_results_open = false;
+                                        this.search_autocomplete_open = false;
+                                        this.is_searching = false;
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon(
+                                        "icons/x.svg",
+                                        11.0,
+                                        rgb(palette.text_muted),
+                                    )),
+                            )
+                        },
+                    ),
+            )
+            .when(
+                self.search_autocomplete_open && !autocomplete_suggestions.is_empty(),
+                |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_full()
+                            .right_0()
+                            .w(px(0.0))
+                            .h(px(0.0))
+                            .child(
+                                deferred(
+                                    anchored()
+                                        .anchor(Corner::TopRight)
+                                        .snap_to_window_with_margin(px(8.0))
+                                        .child(
+                                            div().pt(px(4.0)).child(
+                                                div()
+                                                    .id("search-autocomplete-popout")
+                                            .w(px(300.0))
+                                            .max_h(px(320.0))
+                                            .overflow_y_scroll()
+                                            .bg(rgb(palette.bg_darker))
+                                            .border_1()
+                                            .border_color(rgba(palette.border_subtle))
+                                            .rounded(px(8.0))
+                                            .shadow_lg()
+                                            .p(px(6.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .occlude()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                                this.search_autocomplete_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(palette.text_muted))
+                                                    .child("OPÇÕES DE PESQUISA"),
+                                            )
+                                            .children(
+                                                autocomplete_suggestions.into_iter().enumerate().map(
+                                                    |(idx, suggestion)| {
+                                                        let label = suggestion.label.clone();
+                                                        let detail = suggestion.detail.clone();
+                                                        let is_highlighted = autocomplete_navigated
+                                                            && idx == active_autocomplete_idx;
+                                                        div()
+                                                            .id(("search-suggestion", idx))
+                                                            .px(px(8.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(5.0))
+                                                            .when(is_highlighted, |d| {
+                                                                d.bg(rgb(palette.bg_active))
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                s.bg(rgb(palette.bg_hover))
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    let next_query =
+                                                                        apply_search_suggestion(
+                                                                            &this.search_query,
+                                                                            &suggestion,
+                                                                        );
+                                                                    let keeps_open =
+                                                                        next_query.ends_with(':');
+                                                                    this.search_query = next_query;
+                                                                    this.search_autocomplete_open =
+                                                                        keeps_open;
+                                                                    this.search_autocomplete_idx = 0;
+                                                                    this.search_autocomplete_navigated =
+                                                                        false;
+                                                                    this.reset_search_caret_blink(cx);
+                                                                    window.focus(&this.search_focus);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(rgb(
+                                                                        palette.text_primary
+                                                                    ))
+                                                                    .flex_shrink_0()
+                                                                    .child(label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(rgb(
+                                                                        palette.text_muted
+                                                                    ))
+                                                                    .truncate()
+                                                                    .child(detail),
+                                                            )
+                                                    },
+                                                ),
+                                            ),
+                                    ),
+                                ),
+                                )
+                                .with_priority(30),
+                            ),
+                    )
+                },
+            );
+
+        let full_header = div()
+            .w_full()
+            .h(px(48.0))
+            .px(px(16.0))
+            .bg(rgb(palette.bg_dark))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .when_some(dm_recipient, |el, user| {
+                        el.child(avatar_circle(
+                            user.display_name.as_deref().unwrap_or(&user.username),
+                            user.avatar_url.as_deref(),
+                            26.0,
+                            false,
+                            Some(user.status),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .truncate()
+                            .child(header_title),
+                    )
+                    .when_some(header_subtitle, |el, sub| {
+                        el.child(
+                            div()
+                                .w(px(1.0))
+                                .h(px(14.0))
+                                .bg(rgba(palette.border_subtle)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(palette.text_muted))
+                                .truncate()
+                                .child(sub),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .when(show_call_btn, |el| {
+                        el.child(
+                            svg_icon_button(
+                                "chat-dm-call-btn",
+                                "icons/phone.svg",
+                                false,
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_dm_or_group_call(cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        svg_icon_button(
+                            "chat-pins-toggle",
+                            "icons/pin.svg",
+                            self.show_pinned,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_pinned = !this.show_pinned;
+                            if this.show_pinned {
+                                this.load_pins(cx);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .when(show_members_btn, |el| {
+                        el.child(
+                            svg_icon_button(
+                                "chat-members-toggle",
+                                "icons/users.svg",
+                                show_member_list,
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.update(cx, |b, cx| b.toggle_member_list(cx));
+                            })),
+                        )
+                    })
+                    .child(search_bar),
+            );
+
+        let mut body_row = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .child(chat_column);
+
+        if self.search_results_open {
+            let parsed_applied = parse_search_query(&self.applied_search_query);
+            let sorted_results = sort_filtered_messages(
+                self.search_results.clone(),
+                self.search_sort,
+                &parsed_applied,
+            );
+            let total_results = sorted_results.len();
+            let total_pages = total_results.div_ceil(SEARCH_PAGE_SIZE).max(1);
+            let current_page = self.search_page.clamp(1, total_pages);
+            let start_idx = (current_page - 1) * SEARCH_PAGE_SIZE;
+            let end_idx = (start_idx + SEARCH_PAGE_SIZE).min(total_results);
+            let page_messages = if start_idx < total_results {
+                &sorted_results[start_idx..end_idx]
+            } else {
+                &[]
+            };
+            let sort_idx = match self.search_sort {
+                SearchSortOption::Newest => 0,
+                SearchSortOption::Oldest => 1,
+                SearchSortOption::Relevant => 2,
+            };
+
+            let panel = render_search_results_panel(
+                SearchPanelProps {
+                    raw_query: &self.applied_search_query,
+                    free_text: &parsed_applied.free_text,
+                    page_messages,
+                    total_results,
+                    active_filter_count: parsed_applied.active_filter_count(),
+                    current_page,
+                    total_pages,
+                    sort_idx,
+                    is_loading: self.is_searching,
+                    base_url: &base_url,
+                    channel_names: &search_channel_names,
+                    scroll_handle: &self.search_scroll_handle,
+                },
+                |this, _, cx| {
+                    this.search_results_open = false;
+                    this.applied_search_query.clear();
+                    this.search_query.clear();
+                    this.search_results.clear();
+                    this.search_autocomplete_open = false;
+                    this.is_searching = false;
+                    cx.notify();
+                },
+                |this, idx, cx| {
+                    this.search_sort = match idx {
+                        1 => SearchSortOption::Oldest,
+                        2 => SearchSortOption::Relevant,
+                        _ => SearchSortOption::Newest,
+                    };
+                    this.search_page = 1;
+                    this.search_scroll_handle
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                },
+                |this, page, cx| {
+                    this.search_page = page.max(1);
+                    this.search_scroll_handle
+                        .set_offset(gpui::point(px(0.0), px(0.0)));
+                    cx.notify();
+                },
+                |this, channel_id, message_id, cx| {
+                    if let Some(ConversationTarget::Channel {
+                        guild_id,
+                        channel_id: cur_channel_id,
+                    }) = this.current_target(cx)
+                    {
+                        if !channel_id.is_empty() && channel_id != cur_channel_id {
+                            this.bridge.update(cx, |b, cx| {
+                                b.set_active_view(
+                                    ActiveView::GuildChannel {
+                                        guild_id,
+                                        channel_id,
+                                    },
+                                    cx,
+                                );
+                            });
+                        }
+                    }
+                    this.jump_to_message(message_id, cx);
+                },
+                cx,
+            );
+
+            body_row = body_row.child(
+                div()
+                    .w(px(340.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(panel),
+            );
+        } else if show_right_member_sidebar {
+            let is_dragging_member = self.member_resizer_drag.is_some();
+            let member_resizer = div()
+                .id("member-sidebar-resizer")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(-2.0))
+                .w(px(5.0))
+                .cursor_col_resize()
+                .flex()
+                .justify_center()
+                .group("mem-resizer")
+                .child(
+                    div()
+                        .w(px(2.0))
+                        .h_full()
+                        .bg(if is_dragging_member {
+                            rgba((palette.brand << 8) | 0xcc)
+                        } else {
+                            rgba(0x00000000)
+                        })
+                        .group_hover("mem-resizer", move |s| {
+                            s.bg(rgba((palette.brand << 8) | 0x88))
+                        }),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        if ev.click_count == 2 {
+                            this.member_resizer_drag = None;
+                            this.drag_member_width = None;
+                            this.persist_member_width(240.0, cx);
+                        } else {
+                            this.member_resizer_drag =
+                                Some((f32::from(ev.position.x), member_width));
+                        }
+                    }),
+                );
+
+            body_row = body_row.child(
+                div()
+                    .relative()
+                    .w(px(member_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .size_full()
+                            .overflow_hidden()
+                            .child(self.member_list.clone()),
+                    )
+                    .child(member_resizer),
+            );
+        }
+
+        div()
+            .size_full()
+            .bg(rgb(palette.bg_dark))
+            .relative()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.quick_react_message_id.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.scrollbar_drag.is_some() {
+                    this.apply_scrollbar_drag(f32::from(ev.position.y), cx);
+                }
+                if let Some((start_x, start_w)) = this.member_resizer_drag {
+                    let dx = f32::from(ev.position.x) - start_x;
+                    this.drag_member_width = Some((start_w - dx).clamp(200.0, 320.0));
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.scrollbar_drag.take().is_some() {
+                        cx.notify();
+                    }
+                    if this.member_resizer_drag.take().is_some() {
+                        if let Some(mw) = this.drag_member_width.take() {
+                            this.persist_member_width(mw, cx);
+                        }
+                    }
+                }),
+            )
+            .child(full_header)
+            .child(body_row)
             .into_any_element()
     }
 }

@@ -93,7 +93,15 @@ impl TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, update_available, is_updating, update_progress, update_error, center_title) = {
+        let (
+            palette,
+            update_available,
+            is_updating,
+            update_progress,
+            update_error,
+            update_status,
+            center_title,
+        ) = {
             let b = self.bridge.read(cx);
             (
                 b.palette(),
@@ -101,11 +109,13 @@ impl Render for TitleBar {
                 b.is_updating,
                 b.update_progress,
                 b.update_error.clone(),
+                b.update_status.clone(),
                 Self::center_title(b),
             )
         };
         let is_maximized = window.is_maximized();
         let bridge_for_update = self.bridge.clone();
+        let bridge_for_close = self.bridge.clone();
 
         let left = div()
             .flex()
@@ -177,6 +187,12 @@ impl Render for TitleBar {
                 DND_RED,
                 palette.text_primary,
             ));
+        } else if let Some(status) = update_status {
+            right = right.child(pill_badge(
+                status,
+                palette.bg_hover,
+                palette.text_secondary,
+            ));
         }
 
         let win_controls = div()
@@ -234,8 +250,12 @@ impl Render for TitleBar {
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(DND_RED)))
-                    .on_click(|_, window, _| {
-                        window.remove_window();
+                    .on_click(move |_, window, cx| {
+                        if bridge_for_close.read(cx).snapshot.settings.minimize_to_tray {
+                            window.minimize_window();
+                        } else {
+                            window.remove_window();
+                        }
                     })
                     .child(svg_icon("icons/x.svg", 14.0, rgb(palette.text_secondary))),
             );

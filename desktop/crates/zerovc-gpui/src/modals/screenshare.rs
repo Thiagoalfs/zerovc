@@ -302,12 +302,22 @@ impl ScreenShareModal {
     }
 
     fn drop_all_thumbnails_in_app(&mut self, cx: &mut App) {
-        for img_arc in self.stale_thumbnails.drain(..) {
-            cx.drop_image(img_arc, None);
+        let mut images: Vec<Arc<RenderImage>> = self.stale_thumbnails.drain(..).collect();
+        images.extend(self.thumbnails.drain().map(|(_, img)| img));
+        if images.is_empty() {
+            return;
         }
-        for (_, img_arc) in self.thumbnails.drain() {
-            cx.drop_image(img_arc, None);
-        }
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let _ = cx.update(|cx| {
+                for img_arc in images {
+                    cx.drop_image(img_arc, None);
+                }
+            });
+        })
+        .detach();
     }
 
     fn reload_sources(&mut self, cx: &mut Context<Self>) {
@@ -412,11 +422,40 @@ impl ScreenShareModal {
 
         if is_wayland_portal {
             let bridge = self.bridge.clone();
+            let core = self.bridge.read(cx).core.clone();
+            let rt_state = self.bridge.read(cx).rt.clone();
             cx.spawn(async move |_, cx| {
-                let _ = task.await;
-                let _ = bridge.update(cx, |b, cx| {
-                    b.refresh_snapshot(cx);
-                });
+                let res = task.await;
+                match res {
+                    Ok(out) if out.success => {
+                        let _ = rt_state
+                            .spawn(async move {
+                                let _ = core.update_voice_state(None, None, Some(true)).await;
+                            })
+                            .await;
+                        let _ = bridge.update(cx, |b, cx| {
+                            b.voice_error = None;
+                            b.refresh_snapshot(cx);
+                        });
+                    }
+                    Ok(out) => {
+                        let err = out.error.unwrap_or_default();
+                        let cancelled = err.to_ascii_lowercase().contains("cancel");
+                        let _ = bridge.update(cx, |b, cx| {
+                            if !cancelled && !err.is_empty() {
+                                b.voice_error = Some(err);
+                            }
+                            b.refresh_snapshot(cx);
+                        });
+                    }
+                    Err(join_err) => {
+                        let _ = bridge.update(cx, |b, cx| {
+                            b.voice_error =
+                                Some(format!("Erro ao iniciar transmissão: {join_err}"));
+                            cx.notify();
+                        });
+                    }
+                }
             })
             .detach();
             self.bridge.update(cx, |b, cx| b.close_modal(cx));
@@ -1092,7 +1131,7 @@ impl Render for ScreenShareModal {
             .child(if self.is_starting {
                 "Iniciando..."
             } else if wayland_portal {
-                "Abrir Portal do Sistema"
+                "Compartilhar tela"
             } else {
                 "Iniciar transmissão"
             });

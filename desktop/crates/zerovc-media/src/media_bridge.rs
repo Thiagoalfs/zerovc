@@ -673,6 +673,10 @@ impl MediaBridge {
             }
         }
 
+        let _ = self.event_tx.send(MediaEvent::Connected {
+            room_name: room_name.clone(),
+            local_identity: local_identity.clone(),
+        });
         emit_participants_snapshot(&self.event_tx, &self.inner).await;
 
         Ok(BridgeConnectResult {
@@ -688,6 +692,9 @@ impl MediaBridge {
         };
         if let Some(session) = prev {
             teardown_session(session).await;
+            let _ = self.event_tx.send(MediaEvent::Disconnected {
+                reason: "local_disconnect".to_string(),
+            });
         }
     }
 
@@ -1395,6 +1402,24 @@ impl MediaBridge {
 
         {
             let mut guard = self.inner.lock().await;
+            if stop_flag.load(Ordering::Relaxed) {
+                drop(guard);
+                if let Some(at) = audio_task {
+                    at.abort();
+                }
+                video_hub.remove_stream(&preview_key);
+                let _ = room
+                    .local_participant()
+                    .unpublish_track(&video_pub.sid())
+                    .await;
+                if let Some(ref sid) = audio_pub_sid {
+                    let _ = room.local_participant().unpublish_track(sid).await;
+                }
+                return NativeScreenShareResult {
+                    success: false,
+                    error: Some("Screen capture exited before publish completed".to_string()),
+                };
+            }
             if let Some(session) = guard.as_mut() {
                 session.screen_stop = Some(stop_flag);
                 session.screen_video_task = Some(video_task);

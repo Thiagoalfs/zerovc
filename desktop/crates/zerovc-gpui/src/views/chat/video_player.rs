@@ -1,4 +1,5 @@
 use std::collections::hash_map::DefaultHasher;
+use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +29,8 @@ const MAX_INLINE_W: f32 = 420.0;
 const MAX_INLINE_H: f32 = 320.0;
 const MIN_INLINE_W: f32 = 220.0;
 const CONTROLS_IDLE_HIDE_SECS: u64 = 2;
+const GPU_RETIRE_DELAY_FRAMES: u64 = 3;
+const RELEASE_DROP_DELAY: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone)]
 struct PreparedVideo {
@@ -71,7 +74,8 @@ pub struct VideoPlayerView {
     duration_ms: u64,
     error: Option<String>,
     current_frame: Option<Arc<RenderImage>>,
-    prev_frame: Option<Arc<RenderImage>>,
+    paint_generation: u64,
+    retired_frames: VecDeque<(u64, Arc<RenderImage>)>,
     is_hovered: bool,
     controls_visible: bool,
     volume_slider_open: bool,
@@ -123,7 +127,8 @@ impl VideoPlayerView {
             duration_ms: 0,
             error: None,
             current_frame: None,
-            prev_frame: None,
+            paint_generation: 0,
+            retired_frames: VecDeque::new(),
             is_hovered: false,
             controls_visible: true,
             volume_slider_open: false,
@@ -233,9 +238,7 @@ impl VideoPlayerView {
 
     fn set_next_frame(&mut self, next: Arc<RenderImage>, position_ms: u64, cx: &mut Context<Self>) {
         if let Some(old) = self.current_frame.take() {
-            if let Some(even_older) = self.prev_frame.replace(old) {
-                cx.drop_image(even_older, None);
-            }
+            self.retired_frames.push_back((self.paint_generation, old));
         }
         self.current_frame = Some(next);
         self.position_ms = position_ms.min(self.duration_ms.max(position_ms));
@@ -243,12 +246,23 @@ impl VideoPlayerView {
     }
 
     fn drop_all_images_in_app(&mut self, cx: &mut App) {
-        if let Some(prev) = self.prev_frame.take() {
-            cx.drop_image(prev, None);
-        }
+        let mut images: Vec<Arc<RenderImage>> =
+            self.retired_frames.drain(..).map(|(_, img)| img).collect();
         if let Some(curr) = self.current_frame.take() {
-            cx.drop_image(curr, None);
+            images.push(curr);
         }
+        if images.is_empty() {
+            return;
+        }
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(RELEASE_DROP_DELAY).await;
+            let _ = cx.update(|cx| {
+                for img in images {
+                    cx.drop_image(img, None);
+                }
+            });
+        })
+        .detach();
     }
 
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
@@ -685,8 +699,15 @@ impl VideoPlayerView {
         cx: &mut Context<Self>,
         fullscreen: bool,
     ) -> gpui::AnyElement {
-        if let Some(prev) = self.prev_frame.take() {
-            let _ = window.drop_image(prev);
+        self.paint_generation = self.paint_generation.wrapping_add(1);
+        while let Some((retired_gen, _)) = self.retired_frames.front() {
+            if self.paint_generation.wrapping_sub(*retired_gen) >= GPU_RETIRE_DELAY_FRAMES {
+                if let Some((_, old)) = self.retired_frames.pop_front() {
+                    let _ = window.drop_image(old);
+                }
+            } else {
+                break;
+            }
         }
 
         let (max_w, max_h) = if fullscreen {

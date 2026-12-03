@@ -3,6 +3,8 @@ pub mod emoji_gif_picker;
 pub mod markdown;
 pub mod message_input;
 pub mod message_item;
+pub mod search_filters;
+pub mod search_panel;
 pub mod time;
 pub mod video_player;
 pub mod voice_note;

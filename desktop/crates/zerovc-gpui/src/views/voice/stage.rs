@@ -16,7 +16,10 @@ use zerovc_media::{AudioInputConfig, BridgeParticipant, MediaEvent};
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
 use crate::permissions::{can_moderate_member, BAN_MEMBERS, KICK_MEMBERS, MUTE_MEMBERS};
-use crate::theme::{avatar_accent, avatar_circle, icon_circle_button, pill_badge, resolve_media_url, svg_icon, svg_icon_button, ThemePalette, DND_RED, SPEAKING_GREEN};
+use crate::theme::{
+    avatar_accent, avatar_circle, icon_circle_button, pill_badge, resolve_media_url, svg_icon,
+    svg_icon_button, ThemePalette, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
+};
 use crate::video::VideoSurfaceView;
 
 #[derive(Debug, Clone)]
@@ -25,6 +28,7 @@ struct StageParticipant {
     display_name: String,
     avatar_url: Option<String>,
     is_local: bool,
+    is_connecting: bool,
     is_speaking: bool,
     is_muted: bool,
     is_deafened: bool,
@@ -78,7 +82,7 @@ fn find_user_in_bridge(bridge: &AppBridge, user_id: &str) -> Option<User> {
 }
 
 fn active_voice_guild_id(bridge: &AppBridge) -> Option<String> {
-    let cid = bridge.snapshot.active_voice_channel_id.as_deref()?;
+    let cid = bridge.voice_target_channel_id()?;
     bridge
         .snapshot
         .guilds
@@ -104,10 +108,11 @@ fn build_stage_participants(
 ) -> Vec<StageParticipant> {
     let local_user = bridge.snapshot.current_user.as_ref();
     let local_id = local_user.map(|u| u.id.as_str()).unwrap_or("");
-    let active_channel_id = bridge.snapshot.active_voice_channel_id.as_deref();
+    let target_channel_id = bridge.voice_target_channel_id();
+    let is_voice_connecting = bridge.is_voice_connecting();
 
     let mut sessions_by_uid = HashMap::new();
-    if let Some(cid) = active_channel_id {
+    if let Some(cid) = target_channel_id {
         if let Some(list) = bridge.snapshot.voice_states_by_channel.get(cid) {
             for vs in list {
                 sessions_by_uid.insert(vs.user_id.clone(), vs.clone());
@@ -130,6 +135,7 @@ fn build_stage_participants(
 
     for (uid, vs) in &sessions_by_uid {
         let is_local = uid == local_id;
+        let is_connecting = is_local && is_voice_connecting;
         let name = vs
             .user
             .display_name
@@ -157,7 +163,8 @@ fn build_stage_participants(
                 || deafened_identities.iter().any(|id| id == uid)
         };
 
-        let is_speaking = !is_muted && !is_deafened && bridge.is_user_speaking(uid);
+        let is_speaking =
+            !is_connecting && !is_muted && !is_deafened && bridge.is_user_speaking(uid);
 
         by_uid.insert(
             uid.clone(),
@@ -166,12 +173,17 @@ fn build_stage_participants(
                 display_name: name,
                 avatar_url,
                 is_local,
+                is_connecting,
                 is_speaking,
                 is_muted,
                 is_deafened,
-                is_camera_on: if is_local { bridge.voice_camera_on } else { false },
+                is_camera_on: if is_local && !is_connecting {
+                    bridge.voice_camera_on
+                } else {
+                    false
+                },
                 is_screensharing: if is_local {
-                    bridge.snapshot.voice_screensharing || vs.is_screensharing
+                    !is_connecting && (bridge.snapshot.voice_screensharing || vs.is_screensharing)
                 } else {
                     vs.is_screensharing
                 },
@@ -180,75 +192,78 @@ fn build_stage_participants(
         );
     }
 
-    for lp in live_participants {
-        let owner = strip_screenshare_prefix(&lp.identity).to_string();
-        let is_screenshare_bot = lp.identity.starts_with("screenshare:");
-        let is_local = lp.is_local || (!local_id.is_empty() && owner == local_id);
+    if !is_voice_connecting {
+        for lp in live_participants {
+            let owner = strip_screenshare_prefix(&lp.identity).to_string();
+            let is_screenshare_bot = lp.identity.starts_with("screenshare:");
+            let is_local = lp.is_local || (!local_id.is_empty() && owner == local_id);
 
-        let entry = by_uid.entry(owner.clone()).or_insert_with(|| {
-            let fallback_user = bridge
-                .snapshot
-                .guilds
-                .iter()
-                .flat_map(|g| g.members.iter())
-                .find(|m| m.id == owner);
-            let display_name = if let Some(u) = fallback_user {
-                u.display_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&u.username)
-                    .to_string()
-            } else if !lp.name.trim().is_empty() {
-                lp.name.clone()
+            let entry = by_uid.entry(owner.clone()).or_insert_with(|| {
+                let fallback_user = bridge
+                    .snapshot
+                    .guilds
+                    .iter()
+                    .flat_map(|g| g.members.iter())
+                    .find(|m| m.id == owner);
+                let display_name = if let Some(u) = fallback_user {
+                    u.display_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&u.username)
+                        .to_string()
+                } else if !lp.name.trim().is_empty() {
+                    lp.name.clone()
+                } else {
+                    owner.clone()
+                };
+                let avatar_url = fallback_user
+                    .and_then(|u| u.avatar_url.as_deref())
+                    .map(|u| resolve_media_url(&bridge.base_url, u))
+                    .filter(|s| !s.is_empty());
+
+                StageParticipant {
+                    user_id: owner.clone(),
+                    display_name,
+                    avatar_url,
+                    is_local,
+                    is_connecting: false,
+                    is_speaking: bridge.is_user_speaking(&owner) || lp.is_speaking,
+                    is_muted: !lp.is_microphone_enabled,
+                    is_deafened: deafened_identities.iter().any(|id| id == &owner),
+                    is_camera_on: false,
+                    is_screensharing: false,
+                    has_screen_audio: false,
+                }
+            });
+
+            if is_screenshare_bot {
+                if lp.is_screen_share_enabled {
+                    entry.is_screensharing = true;
+                }
+                if lp.has_screen_share_audio {
+                    entry.has_screen_audio = true;
+                }
             } else {
-                owner.clone()
-            };
-            let avatar_url = fallback_user
-                .and_then(|u| u.avatar_url.as_deref())
-                .map(|u| resolve_media_url(&bridge.base_url, u))
-                .filter(|s| !s.is_empty());
-
-            StageParticipant {
-                user_id: owner.clone(),
-                display_name,
-                avatar_url,
-                is_local,
-                is_speaking: bridge.is_user_speaking(&owner) || lp.is_speaking,
-                is_muted: !lp.is_microphone_enabled,
-                is_deafened: deafened_identities.iter().any(|id| id == &owner),
-                is_camera_on: false,
-                is_screensharing: false,
-                has_screen_audio: false,
-            }
-        });
-
-        if is_screenshare_bot {
-            if lp.is_screen_share_enabled {
-                entry.is_screensharing = true;
-            }
-            if lp.has_screen_share_audio {
-                entry.has_screen_audio = true;
-            }
-        } else {
-            let raw_speaking = entry.is_speaking || lp.is_speaking;
-            if is_local {
-                entry.is_camera_on = bridge.voice_camera_on || lp.is_camera_enabled;
-                entry.is_screensharing =
-                    entry.is_screensharing || lp.is_screen_share_enabled;
-            } else {
-                entry.is_camera_on = lp.is_camera_enabled;
-                entry.is_screensharing = entry.is_screensharing || lp.is_screen_share_enabled;
-                entry.is_muted = entry.is_muted || !lp.is_microphone_enabled;
-            }
-            entry.is_speaking = raw_speaking && !entry.is_muted && !entry.is_deafened;
-            if lp.has_screen_share_audio {
-                entry.has_screen_audio = true;
+                let raw_speaking = entry.is_speaking || lp.is_speaking;
+                if is_local {
+                    entry.is_camera_on = bridge.voice_camera_on || lp.is_camera_enabled;
+                    entry.is_screensharing =
+                        entry.is_screensharing || lp.is_screen_share_enabled;
+                } else {
+                    entry.is_camera_on = lp.is_camera_enabled;
+                    entry.is_screensharing = entry.is_screensharing || lp.is_screen_share_enabled;
+                    entry.is_muted = entry.is_muted || !lp.is_microphone_enabled;
+                }
+                entry.is_speaking = raw_speaking && !entry.is_muted && !entry.is_deafened;
+                if lp.has_screen_share_audio {
+                    entry.has_screen_audio = true;
+                }
             }
         }
     }
 
     if let Some(me) = local_user {
-        if active_channel_id.is_some() && !by_uid.contains_key(&me.id) {
+        if target_channel_id.is_some() && !by_uid.contains_key(&me.id) {
             let display_name = me
                 .display_name
                 .as_deref()
@@ -269,11 +284,15 @@ fn build_stage_participants(
                     display_name,
                     avatar_url,
                     is_local: true,
-                    is_speaking: !muted && !deafened && bridge.is_user_speaking(&me.id),
+                    is_connecting: is_voice_connecting,
+                    is_speaking: !is_voice_connecting
+                        && !muted
+                        && !deafened
+                        && bridge.is_user_speaking(&me.id),
                     is_muted: muted,
                     is_deafened: deafened,
-                    is_camera_on: bridge.voice_camera_on,
-                    is_screensharing: bridge.snapshot.voice_screensharing,
+                    is_camera_on: !is_voice_connecting && bridge.voice_camera_on,
+                    is_screensharing: !is_voice_connecting && bridge.snapshot.voice_screensharing,
                     has_screen_audio: false,
                 },
             );
@@ -292,9 +311,9 @@ fn build_stage_participants(
 }
 
 fn active_voice_title(bridge: &AppBridge) -> String {
-    if let Some(ref cid) = bridge.snapshot.active_voice_channel_id {
+    if let Some(cid) = bridge.voice_target_channel_id() {
         for g in &bridge.snapshot.guilds {
-            if let Some(ch) = g.channels.iter().find(|c| &c.id == cid) {
+            if let Some(ch) = g.channels.iter().find(|c| c.id == cid) {
                 return format!("{} — {}", ch.name, g.name);
             }
         }
@@ -615,12 +634,10 @@ impl VoiceControlBar {
         camera_on: bool,
         screensharing: bool,
         show_screenshare_menu: bool,
-        has_spotlight: bool,
-        is_fullscreen: bool,
+        watching_remote_screen: bool,
         cx: &mut Context<V>,
         on_set_screenshare_menu: impl Fn(&mut V, bool, &mut Context<V>) + Clone + 'static,
         on_stop_watching: impl Fn(&mut V, &mut Context<V>) + 'static,
-        on_toggle_fullscreen: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> Div {
         let bridge_mute = bridge.clone();
         let bridge_deaf = bridge.clone();
@@ -644,9 +661,7 @@ impl VoiceControlBar {
                     .relative()
                     .child(
                         icon_circle_button("voicebar-screenshare", "icons/monitor.svg", true, false)
-                            .when(screensharing, |d| {
-                                d.bg(rgb(SPEAKING_GREEN)).hover(|s| s.opacity(0.9))
-                            })
+                            .when(screensharing, |d| d.bg(rgb(SPEAKING_GREEN)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if screensharing {
                                     on_ss_btn(this, !show_screenshare_menu, cx);
@@ -738,19 +753,7 @@ impl VoiceControlBar {
                             .hover(|s| s.bg(rgba((DND_RED << 8) | 0x22)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_ss_stop(this, false, cx);
-                                let (media, rt) = {
-                                    let b = bridge_ss_stop.read(cx);
-                                    (Arc::clone(&b.media), b.rt.clone())
-                                };
-                                let b_refresh = bridge_ss_stop.clone();
-                                let task = rt.spawn(async move {
-                                    media.stop_screen_share(true).await;
-                                });
-                                cx.spawn(async move |_, cx| {
-                                    let _ = task.await;
-                                    let _ = b_refresh.update(cx, |b, cx| b.refresh_snapshot(cx));
-                                })
-                                .detach();
+                                bridge_ss_stop.update(cx, |b, cx| b.stop_screen_share(cx));
                             }))
                             .child(svg_icon("icons/x.svg", 14.0, rgb(DND_RED)))
                             .child("Parar compartilhamento"),
@@ -758,7 +761,7 @@ impl VoiceControlBar {
             );
         }
 
-        let mut bar = div()
+        let bar = div()
             .px(px(14.0))
             .py(px(8.0))
             .rounded(px(999.0))
@@ -798,7 +801,9 @@ impl VoiceControlBar {
                     bridge_deaf.update(cx, |b, cx| b.toggle_deafen(cx));
                 }),
             )
-            .child(
+            .child({
+                let has_camera = bridge_cam.read(cx).has_camera;
+                let can_cam = has_camera || camera_on;
                 icon_circle_button(
                     "voicebar-camera",
                     if camera_on {
@@ -809,67 +814,33 @@ impl VoiceControlBar {
                     camera_on,
                     false,
                 )
-                .when(camera_on, |d| {
-                    d.bg(rgb(SPEAKING_GREEN)).hover(|s| s.opacity(0.9))
+                .when(camera_on, |d| d.bg(rgb(SPEAKING_GREEN)))
+                .when(!can_cam, |d| d.opacity(0.45).cursor_not_allowed())
+                .when(can_cam, |d| {
+                    d.on_click(move |_, _, cx| {
+                        bridge_cam.update(cx, |b, cx| b.toggle_camera(!camera_on, cx));
+                    })
                 })
-                .on_click(move |_, _, cx| {
-                    bridge_cam.update(cx, |b, cx| b.toggle_camera(!camera_on, cx));
-                }),
-            )
+            })
             .child(screenshare_wrap);
 
-        if has_spotlight {
-            bar = bar
-                .child(
-                    div()
-                        .id("voicebar-stop-watching")
-                        .h(px(36.0))
-                        .px(px(12.0))
-                        .rounded_full()
-                        .bg(rgb(crate::theme::active_palette().bg_active))
-                        .text_color(rgb(crate::theme::active_palette().text_primary))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(crate::theme::active_palette().bg_hover)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            on_stop_watching(this, cx);
-                        }))
-                        .child(svg_icon("icons/eye-off.svg", 14.0, rgb(crate::theme::active_palette().text_primary)))
-                        .child("Parar de Ver"),
-                )
-                .child(
-                    icon_circle_button(
-                        "voicebar-fullscreen",
-                        if is_fullscreen {
-                            "icons/minimize-2.svg"
-                        } else {
-                            "icons/maximize-2.svg"
-                        },
-                        is_fullscreen,
-                        false,
-                    )
-                    .when(is_fullscreen, |d| {
-                        d.bg(rgb(crate::theme::active_palette().brand)).hover(|s| s.bg(rgb(crate::theme::active_palette().brand_hover)))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_toggle_fullscreen(this, window, cx);
+        if watching_remote_screen {
+            bar.child(
+                icon_circle_button("voicebar-stop-watching", "icons/monitor-off.svg", false, true)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_stop_watching(this, cx);
                     })),
-                );
+            )
+        } else {
+            bar.child(
+                icon_circle_button("voicebar-disconnect", "icons/phone-off.svg", false, true)
+                    .on_click(move |_, _, cx| {
+                        bridge_disc.update(cx, |b, cx| {
+                            b.leave_voice(cx);
+                        });
+                    }),
+            )
         }
-
-        bar.child(
-            icon_circle_button("voicebar-disconnect", "icons/phone-off.svg", false, true).on_click(
-                move |_, _, cx| {
-                    bridge_disc.update(cx, |b, cx| {
-                        b.leave_voice(cx);
-                    });
-                },
-            ),
-        )
     }
 }
 
@@ -1070,6 +1041,7 @@ pub struct VoiceStageView {
     deafened_identities: Vec<String>,
     video_surfaces: HashMap<String, Entity<VideoSurfaceView>>,
     spotlight_stream_key: Option<String>,
+    auto_spotlighted_local_screen: bool,
     is_fullscreen: bool,
     fs_controls_visible: bool,
     fs_hide_task: Option<Task<()>>,
@@ -1080,7 +1052,9 @@ pub struct VoiceStageView {
     user_volumes: HashMap<String, f32>,
     stream_volumes: HashMap<String, f32>,
     focus_handle: FocusHandle,
+    window_active: bool,
     _sub: Subscription,
+    _window_activation_sub: Option<Subscription>,
     _media_task: Task<()>,
 }
 
@@ -1161,6 +1135,7 @@ impl VoiceStageView {
             deafened_identities: Vec::new(),
             video_surfaces: HashMap::new(),
             spotlight_stream_key: None,
+            auto_spotlighted_local_screen: false,
             is_fullscreen: false,
             fs_controls_visible: true,
             fs_hide_task: None,
@@ -1171,7 +1146,9 @@ impl VoiceStageView {
             user_volumes: HashMap::new(),
             stream_volumes: HashMap::new(),
             focus_handle: cx.focus_handle(),
+            window_active: true,
             _sub: sub,
+            _window_activation_sub: None,
             _media_task: media_task,
         };
         view.sync_video_surfaces(cx);
@@ -1190,13 +1167,20 @@ impl VoiceStageView {
                 self.live_participants.clear();
                 self.deafened_identities.clear();
                 self.spotlight_stream_key = None;
+                self.auto_spotlighted_local_screen = false;
                 self.set_fullscreen(false, None, cx);
                 self.show_screenshare_menu = false;
                 self.volume_popover_user_id = None;
                 self.volume_anchor = None;
                 self.strip_collapsed = false;
             }
-            MediaEvent::TrackUpdated | MediaEvent::NativeScreenShareEvent { .. } => {}
+            MediaEvent::TrackUpdated => {}
+            MediaEvent::NativeScreenShareEvent { event } => {
+                if event == "stopped" {
+                    self.bridge
+                        .update(cx, |b, cx| b.sync_screen_share_stopped(cx));
+                }
+            }
             _ => return,
         }
         self.sync_video_surfaces(cx);
@@ -1259,6 +1243,7 @@ impl VoiceStageView {
         let mut available_keys: HashSet<String> = HashSet::new();
         let mut surface_keys: HashSet<String> = HashSet::new();
 
+        let mut local_screen_key: Option<String> = None;
         for p in &participants {
             if p.is_camera_on {
                 let cam_key = format!("{}:camera", p.user_id);
@@ -1268,8 +1253,24 @@ impl VoiceStageView {
                 }
             }
             if p.is_screensharing {
-                available_keys.insert(format!("{}:screen_share", p.user_id));
+                let sk = format!("{}:screen_share", p.user_id);
+                available_keys.insert(sk.clone());
+                if p.is_local {
+                    local_screen_key = Some(sk);
+                }
             }
+        }
+
+        let mut local_screen_key_for_pause: Option<String> = None;
+        // Instantly open local screen share preview when the local user starts sharing.
+        if let Some(local_sk) = local_screen_key {
+            local_screen_key_for_pause = Some(local_sk.clone());
+            if !self.auto_spotlighted_local_screen {
+                self.auto_spotlighted_local_screen = true;
+                self.spotlight_stream_key = Some(local_sk);
+            }
+        } else {
+            self.auto_spotlighted_local_screen = false;
         }
 
         if let Some(ref spotlight) = self.spotlight_stream_key {
@@ -1286,12 +1287,30 @@ impl VoiceStageView {
         }
 
         self.video_surfaces.retain(|k, _| surface_keys.contains(k));
+        let window_active = self.window_active;
         for key in surface_keys {
             if !self.video_surfaces.contains_key(&key) {
                 let bridge = self.bridge.clone();
                 let key_clone = key.clone();
-                let entity = cx.new(|cx| VideoSurfaceView::new(bridge, key_clone, cx));
+                let is_local_screen = local_screen_key_for_pause.as_deref() == Some(key.as_str());
+                let entity = cx.new(|cx| {
+                    let mut surf = VideoSurfaceView::new(bridge, key_clone, cx);
+                    if is_local_screen && !window_active {
+                        surf.set_paused(true, cx);
+                    }
+                    surf
+                });
                 self.video_surfaces.insert(key, entity);
+            }
+        }
+    }
+
+    fn update_local_screen_pause(&self, paused: bool, cx: &mut Context<Self>) {
+        let participants = self.current_participants(cx);
+        if let Some(local_p) = participants.iter().find(|p| p.is_local && p.is_screensharing) {
+            let local_sk = format!("{}:screen_share", local_p.user_id);
+            if let Some(surface) = self.video_surfaces.get(&local_sk).cloned() {
+                surface.update(cx, |s, cx| s.set_paused(paused, cx));
             }
         }
     }
@@ -1385,6 +1404,7 @@ impl VoiceStageView {
             .bg(rgb(card_bg))
             .border_2()
             .border_color(border_col)
+            .when(p.is_connecting, |d| d.opacity(0.5))
             .when(p.is_speaking, |d| {
                 d.shadow(vec![BoxShadow {
                     color: rgba((SPEAKING_GREEN << 8) | 0x55).into(),
@@ -1537,6 +1557,66 @@ impl VoiceStageView {
             });
         }
 
+        let name_label = if p.is_local {
+            format!("{} (Você)", p.display_name)
+        } else {
+            p.display_name.clone()
+        };
+
+        // When screensharing is active, ParticipantCard shows ONLY the centered
+        // "Assistir transmissão" button and the participant name at the bottom-left.
+        if p.is_screensharing {
+            let sk = screen_key;
+            return card
+                .child(
+                    div()
+                        .id(SharedString::from(format!("watch-screen-{}", p.user_id)))
+                        .px(px(14.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(if is_spotlighted {
+                            rgb(palette.brand)
+                        } else {
+                            rgba(0x111214e6)
+                        })
+                        .border_1()
+                        .border_color(rgb(palette.brand))
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(palette.brand)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.spotlight_stream(sk.clone(), cx);
+                        }))
+                        .child(svg_icon("icons/monitor.svg", 14.0, rgb(0xffffff)))
+                        .child("Assistir transmissão"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left(px(8.0))
+                        .max_w(px(220.0))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x111214cc))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_color(rgb(0xffffff))
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name_label),
+                );
+        }
+
         if let Some(surface) = cam_surface {
             card = card.child(div().size_full().child(surface));
         } else {
@@ -1549,52 +1629,17 @@ impl VoiceStageView {
             ));
         }
 
-        // Top badges (LIVE screenshare / camera)
-        if p.is_screensharing || p.is_camera_on {
-            let mut left_badges = div()
-                .absolute()
-                .top(px(8.0))
-                .left(px(8.0))
-                .flex()
-                .items_center()
-                .gap(px(4.0));
-            if p.is_screensharing {
-                left_badges = left_badges.child(pill_badge("AO VIVO", DND_RED, crate::theme::active_palette().text_primary));
-            }
-            if p.is_camera_on {
-                left_badges = left_badges.child(pill_badge("CAM", SPEAKING_GREEN, crate::theme::active_palette().text_primary));
-            }
-            card = card.child(left_badges);
-        }
-
-        // Centered CTA "Assistir Transmissão" when screensharing and not in spotlight
-        if p.is_screensharing && !is_spotlighted && !compact {
-            let sk = screen_key;
+        // Top badge (camera)
+        if p.is_camera_on {
             card = card.child(
                 div()
-                    .id(SharedString::from(format!("watch-screen-{}", p.user_id)))
                     .absolute()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .rounded(px(8.0))
-                    .bg(rgba(0x111214e6))
-                    .border_1()
-                    .border_color(rgb(palette.brand))
-                    .text_color(rgb(crate::theme::active_palette().text_primary))
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
+                    .top(px(8.0))
+                    .left(px(8.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(rgb(palette.brand)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.spotlight_stream(sk.clone(), cx);
-                    }))
-                    .child(svg_icon("icons/monitor.svg", 14.0, rgb(crate::theme::active_palette().text_primary)))
-                    .child("Assistir Transmissão"),
+                    .gap(px(4.0))
+                    .child(pill_badge("CAM", SPEAKING_GREEN, 0xffffff)),
             );
         }
 
@@ -1643,12 +1688,6 @@ impl VoiceStageView {
             );
         }
 
-        let name_label = if p.is_local {
-            format!("{} (Você)", p.display_name)
-        } else {
-            p.display_name.clone()
-        };
-
         card.child(
             div()
                 .absolute()
@@ -1669,7 +1708,11 @@ impl VoiceStageView {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                        .text_color(if p.is_connecting {
+                            rgb(palette.text_muted)
+                        } else {
+                            rgb(crate::theme::active_palette().text_primary)
+                        })
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child(name_label),
@@ -1769,9 +1812,22 @@ impl VoiceStageView {
 
 impl Render for VoiceStageView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self._window_activation_sub.is_none() {
+            self.window_active = window.is_window_active();
+            self._window_activation_sub = Some(cx.observe_window_activation(
+                window,
+                |this, window, cx| {
+                    let active = window.is_window_active();
+                    this.window_active = active;
+                    this.update_local_screen_pause(!active, cx);
+                    cx.notify();
+                },
+            ));
+        }
+
         let (
             palette,
-            active_voice_id,
+            target_voice_id,
             voice_connecting,
             connecting_label,
             title,
@@ -1786,8 +1842,8 @@ impl Render for VoiceStageView {
             let b = self.bridge.read(cx);
             (
                 b.palette(),
-                b.snapshot.active_voice_channel_id.clone(),
-                b.voice_connecting,
+                b.voice_target_channel_id().map(str::to_string),
+                b.is_voice_connecting(),
                 connecting_channel_label(b),
                 active_voice_title(b),
                 b.snapshot.voice_muted,
@@ -1802,39 +1858,50 @@ impl Render for VoiceStageView {
 
         let participants = self.current_participants(cx);
         let has_spotlight = self.spotlight_stream_key.is_some();
+        let watching_remote_screen = self
+            .spotlight_stream_key
+            .as_deref()
+            .and_then(|sk| sk.strip_suffix(":screen_share"))
+            .is_some_and(|owner_uid| {
+                participants
+                    .iter()
+                    .find(|p| p.user_id == owner_uid)
+                    .is_some_and(|p| !p.is_local)
+            });
         if !screensharing {
             self.show_screenshare_menu = false;
         }
         let show_screenshare_menu = self.show_screenshare_menu;
+        let show_control_bar =
+            !voice_connecting && (target_voice_id.is_some() || !participants.is_empty());
 
-        let control_bar = VoiceControlBar::render(
-            self.bridge.clone(),
-            muted,
-            deafened,
-            camera_on,
-            screensharing,
-            show_screenshare_menu,
-            has_spotlight,
-            self.is_fullscreen,
-            cx,
-            |this, open, cx| {
-                this.show_screenshare_menu = open;
-                cx.notify();
-            },
-            |this, cx| {
-                this.clear_spotlight(cx);
-            },
-            |this, window, cx| {
-                let next = !this.is_fullscreen;
-                this.set_fullscreen(next, Some(window), cx);
-                cx.notify();
-            },
-        );
+        let mut control_bar = if show_control_bar {
+            Some(VoiceControlBar::render(
+                self.bridge.clone(),
+                muted,
+                deafened,
+                camera_on,
+                screensharing,
+                show_screenshare_menu,
+                watching_remote_screen,
+                cx,
+                |this, open, cx| {
+                    this.show_screenshare_menu = open;
+                    cx.notify();
+                },
+                |this, cx| {
+                    this.clear_spotlight(cx);
+                },
+            ))
+        } else {
+            None
+        };
 
         // Fullscreen video overlay mode
-        if self.is_fullscreen {
-            if let Some(ref sk) = self.spotlight_stream_key {
+        if self.is_fullscreen && !voice_connecting {
+            if let Some(sk) = self.spotlight_stream_key.as_ref() {
                 if let Some(surface) = self.video_surfaces.get(sk).cloned() {
+                    if let Some(fs_control_bar) = control_bar.take() {
                     let spotlight_title = self.spotlight_owner_label(sk, &participants);
                     let owner_uid = sk
                         .strip_suffix(":screen_share")
@@ -1889,7 +1956,7 @@ impl Render for VoiceStageView {
                             has_volume,
                             self.fs_controls_visible,
                             surface,
-                            control_bar,
+                            fs_control_bar,
                             cx,
                             |this, cx| {
                                 this.reset_fs_hide_timer(cx);
@@ -1920,6 +1987,7 @@ impl Render for VoiceStageView {
                     }
 
                     return fs_root;
+                    }
                 }
             }
         }
@@ -1997,12 +2065,19 @@ impl Render for VoiceStageView {
                         format!("{} na chamada", participants.len()),
                         palette.bg_active,
                         palette.text_secondary,
-                    )),
+                    ))
+                    .when(voice_connecting, |d| {
+                        d.child(pill_badge(
+                            "Conectando...",
+                            palette.bg_active,
+                            IDLE_YELLOW,
+                        ))
+                    }),
             )
             .child(header_actions);
 
         // Main stage body
-        let stage_body: AnyElement = if active_voice_id.is_none() && participants.is_empty() {
+        let stage_body: AnyElement = if target_voice_id.is_none() && participants.is_empty() {
             if voice_connecting {
                 div()
                     .flex_1()
@@ -2318,16 +2393,54 @@ impl Render for VoiceStageView {
             );
         }
 
-        root = root.child(stage_body).child(
-            div()
+        root = root.child(stage_body);
+
+        if let Some(bar) = control_bar {
+            let is_fullscreen = self.is_fullscreen;
+            let mut footer = div()
+                .relative()
                 .w_full()
                 .py(px(14.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .child(control_bar),
-        );
+                .child(bar);
+
+            if has_spotlight {
+                footer = footer.child(
+                    div()
+                        .id("voicebar-fullscreen")
+                        .absolute()
+                        .right(px(16.0))
+                        .bottom(px(16.0))
+                        .w(px(36.0))
+                        .h(px(36.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .opacity(0.85)
+                        .hover(|s| s.opacity(1.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let next = !this.is_fullscreen;
+                            this.set_fullscreen(next, Some(window), cx);
+                            cx.notify();
+                        }))
+                        .child(svg_icon(
+                            if is_fullscreen {
+                                "icons/minimize-2.svg"
+                            } else {
+                                "icons/maximize-2.svg"
+                            },
+                            18.0,
+                            rgb(palette.text_primary),
+                        )),
+                );
+            }
+
+            root = root.child(footer);
+        }
 
         if let Some(pop) = self.render_volume_popover_if_open(&participants, window, cx) {
             root = root.child(pop);
@@ -2535,21 +2648,36 @@ impl VoiceFloatingPiP {
 
 impl Render for VoiceFloatingPiP {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (palette, in_call, on_stage, voice_fs, channel_title, muted, deafened, participant_count) =
-            {
-                let b = self.bridge.read(cx);
-                let participants = build_stage_participants(b, &self.live_participants, &[]);
-                (
-                    b.palette(),
-                    b.snapshot.active_voice_channel_id.is_some(),
-                    matches!(b.active_view, ActiveView::VoiceStage),
-                    b.voice_fullscreen,
-                    active_voice_title(b),
-                    b.snapshot.voice_muted,
-                    b.snapshot.voice_deafened,
-                    participants.len(),
-                )
-            };
+        let (
+            palette,
+            in_call,
+            voice_connecting,
+            on_stage,
+            voice_fs,
+            channel_title,
+            muted,
+            deafened,
+            participant_count,
+        ) = {
+            let b = self.bridge.read(cx);
+            let participants = build_stage_participants(b, &self.live_participants, &[]);
+            (
+                b.palette(),
+                b.voice_target_channel_id().is_some(),
+                b.is_voice_connecting(),
+                matches!(b.active_view, ActiveView::VoiceStage),
+                b.voice_fullscreen,
+                active_voice_title(b),
+                b.snapshot.voice_muted,
+                b.snapshot.voice_deafened,
+                participants.len(),
+            )
+        };
+        let (pip_status_label, pip_status_color) = if voice_connecting {
+            ("Conectando...", IDLE_YELLOW)
+        } else {
+            ("Voz Conectada", SPEAKING_GREEN)
+        };
 
         let Some(ref preview_key) = self.active_preview_key.clone() else {
             return div().into_any_element();
@@ -2770,17 +2898,17 @@ impl Render for VoiceFloatingPiP {
                                         .w(px(8.0))
                                         .h(px(8.0))
                                         .rounded_full()
-                                        .bg(rgb(SPEAKING_GREEN)),
+                                        .bg(rgb(pip_status_color)),
                                 )
                                 .child(
                                     div()
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .text_color(rgb(SPEAKING_GREEN))
+                                        .text_color(rgb(pip_status_color))
                                         .text_xs()
                                         .font_weight(FontWeight::BOLD)
-                                        .child("Voz Conectada"),
+                                        .child(pip_status_label),
                                 ),
                         )
                         .child(
@@ -2814,36 +2942,38 @@ impl Render for VoiceFloatingPiP {
                                 cx.notify();
                             })),
                         )
-                        .child(
-                            svg_icon_button(
-                                "pip-mute-btn",
-                                if muted {
-                                    "icons/mic-off.svg"
-                                } else {
-                                    "icons/mic.svg"
-                                },
-                                false,
-                                muted,
+                        .when(!voice_connecting, |d| {
+                            d.child(
+                                svg_icon_button(
+                                    "pip-mute-btn",
+                                    if muted {
+                                        "icons/mic-off.svg"
+                                    } else {
+                                        "icons/mic.svg"
+                                    },
+                                    false,
+                                    muted,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_mute.update(cx, |b, cx| b.toggle_mute(cx));
+                                }),
                             )
-                            .on_click(move |_, _, cx| {
-                                bridge_mute.update(cx, |b, cx| b.toggle_mute(cx));
-                            }),
-                        )
-                        .child(
-                            svg_icon_button(
-                                "pip-deaf-btn",
-                                if deafened {
-                                    "icons/headphone-off.svg"
-                                } else {
-                                    "icons/headphones.svg"
-                                },
-                                false,
-                                deafened,
+                            .child(
+                                svg_icon_button(
+                                    "pip-deaf-btn",
+                                    if deafened {
+                                        "icons/headphone-off.svg"
+                                    } else {
+                                        "icons/headphones.svg"
+                                    },
+                                    false,
+                                    deafened,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    bridge_deaf.update(cx, |b, cx| b.toggle_deafen(cx));
+                                }),
                             )
-                            .on_click(move |_, _, cx| {
-                                bridge_deaf.update(cx, |b, cx| b.toggle_deafen(cx));
-                            }),
-                        )
+                        })
                         .child(
                             svg_icon_button("pip-disc-btn", "icons/phone-off.svg", false, true)
                                 .on_click(move |_, _, cx| {
@@ -3062,7 +3192,7 @@ impl IncomingCallOverlay {
                     Ok(Ok(room_id)) => {
                         overlay.incoming = None;
                         overlay.bridge.update(cx, |b, cx| {
-                            b.active_dm_call_room_id = Some(room_id.clone());
+                            b.set_active_dm_call_room_id(Some(room_id.clone()), cx);
                             b.set_active_view(ActiveView::Dm { room_id }, cx);
                             b.refresh_snapshot(cx);
                         });
@@ -3215,7 +3345,6 @@ impl Render for IncomingCallOverlay {
                         icon_circle_button("incoming-call-accept", "icons/phone.svg", true, false)
                             .bg(rgb(SPEAKING_GREEN))
                             .opacity(if disabled { 0.6 } else { 1.0 })
-                            .hover(|s| s.opacity(0.9))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.accept_call(cx);
                             })),
