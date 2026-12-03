@@ -21,16 +21,10 @@ jobs:
         run: |
           Add-MpPreference -ExclusionPath "${{ github.workspace }}", "$env:USERPROFILE\.cargo", "$env:TEMP" -ErrorAction SilentlyContinue
 
-      - name: Setup Node.js
+      - name: Setup Node.js (for minisign signer)
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: 'npm'
-          cache-dependency-path: client/package-lock.json
-
-      - name: Install dependencies
-        working-directory: client
-        run: npm ci
 
       - name: Setup MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -41,31 +35,57 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client
+          workspaces: desktop
           cache-on-failure: true
 
-      - name: Build Frontend
-        working-directory: client
-        run: npm run build
-
-      - name: Build Tauri Windows NSIS Installer
-        working-directory: client
+      - name: Build GPUI Desktop Binary (Windows)
+        shell: pwsh
         env:
           CARGO_INCREMENTAL: "0"
+        run: cargo build --manifest-path desktop/Cargo.toml --release -p zerovc-gpui
+
+      - name: Build NSIS Installer (ZeroVC-Setup.exe)
+        shell: pwsh
+        run: |
+          $versionLine = Select-String -Path desktop/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $versionLine) { throw "Could not parse workspace version from desktop/Cargo.toml" }
+          $version = $versionLine.Matches[0].Groups[1].Value
+
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
+          if (-not $makensis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+          if (-not $makensis) {
+            choco install nsis -y
+            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          }
+
+          New-Item -ItemType Directory -Force -Path release-out | Out-Null
+          $binPath = (Resolve-Path "desktop\target\release\zerovc.exe").Path
+          $iconsDir = (Resolve-Path "client\src-tauri\icons").Path
+          $outFile = Join-Path (Resolve-Path "release-out").Path "ZeroVC-Setup.exe"
+
+          & $makensis `
+            "/DVERSION=$version" `
+            "/DBINARY_PATH=$binPath" `
+            "/DICONS_DIR=$iconsDir" `
+            "/DOUT_FILE=$outFile" `
+            "desktop\packaging\windows\installer.nsi"
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+
+      - name: Sign Windows Installer (minisign)
+        shell: pwsh
+        env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles nsis
-
-      - name: Collect Windows Artifacts
         run: |
-          New-Item -ItemType Directory -Force -Path release-out | Out-Null
-          $nsis = Get-ChildItem -Path client\target\release\bundle\nsis -Filter "*-setup.exe" | Select-Object -First 1
-          if (-not $nsis) { throw "Windows NSIS installer not found in client\target\release\bundle\nsis" }
-          Copy-Item -Force $nsis.FullName release-out\ZeroVC-Setup.exe
-          $sig = "$($nsis.FullName).sig"
-          if (Test-Path $sig) {
-            Copy-Item -Force $sig release-out\ZeroVC-Setup.exe.sig
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            npx --yes @tauri-apps/cli@2 signer sign release-out\ZeroVC-Setup.exe
+            if ($LASTEXITCODE -ne 0) { throw "Signing ZeroVC-Setup.exe failed" }
+          } else {
+            Write-Warning "TAURI_SIGNING_PRIVATE_KEY not set; skipping signature."
           }
+          Get-ChildItem release-out
 
       - name: Upload Windows Artifacts
         uses: actions/upload-artifact@v4
@@ -79,45 +99,46 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js (for minisign signer)
         uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: 'npm'
-          cache-dependency-path: client/package-lock.json
 
-      - name: Install dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Install Linux Tauri, GStreamer WebRTC & native build dependencies
+      - name: Install Linux GPUI & Media build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            gstreamer1.0-plugins-base \
-            gstreamer1.0-plugins-good \
-            gstreamer1.0-plugins-bad \
-            gstreamer1.0-plugins-ugly \
-            gstreamer1.0-libav \
-            lsb-release \
-            wget \
-            software-properties-common \
-            gnupg \
-            rpm \
-            libarchive-tools \
-            libssl-dev \
-            pkg-config \
-            libglib2.0-dev \
-            libva-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
             libasound2-dev \
-            libv4l-dev \
             libpipewire-0.3-dev \
-            libclang-dev
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 21
+            libv4l-dev \
+            libva-dev \
+            libglib2.0-dev \
+            libssl-dev \
+            libdbus-1-dev \
+            pkg-config \
+            libclang-dev \
+            clang \
+            rpm \
+            curl
+
+      - name: Install nfpm & appimagetool
+        run: |
+          NFPM_VER="2.41.2"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" | sudo tar -xz -C /usr/local/bin nfpm
+          sudo chmod +x /usr/local/bin/nfpm
+
+          sudo curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -125,47 +146,32 @@ jobs:
       - name: Cache Rust builds
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client
+          workspaces: desktop
           cache-on-failure: true
 
-      - name: Build Frontend
-        working-directory: client
-        run: npm run build
-
-      - name: Build Tauri Linux Bundles (.deb, .rpm, AppImage)
-        working-directory: client
+      - name: Build GPUI Desktop Binary (Linux)
         env:
-          CC: clang-21
-          CXX: clang++-21
           CARGO_INCREMENTAL: "0"
-          APPIMAGE_EXTRACT_AND_RUN: 1
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npx tauri build --bundles deb,rpm,appimage
+        run: cargo build --manifest-path desktop/Cargo.toml --release -p zerovc-gpui
 
-      - name: Collect Linux Artifacts
+      - name: Package Linux Bundles (.deb, .rpm, .pacman, AppImage)
+        run: |
+          VERSION=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
+          bash desktop/packaging/linux/build-packages.sh "$VERSION" release-out
+
+      - name: Sign Linux Artifacts (minisign)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          mkdir -p release-out
-          DEB=$(find client/target/release/bundle/deb -maxdepth 1 -name '*.deb' | head -n 1)
-          RPM=$(find client/target/release/bundle/rpm -maxdepth 1 -name '*.rpm' | head -n 1)
-          PACMAN=$(find client/target/release/bundle -maxdepth 2 \( -name '*.pacman' -o -name '*.pkg.tar.*' \) | head -n 1 || true)
-          APPIMAGE=$(find client/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)
-          [ -n "$DEB" ] && cp -f "$DEB" release-out/ZeroVC.deb
-          [ -n "$RPM" ] && cp -f "$RPM" release-out/ZeroVC.rpm
-          [ -n "$PACMAN" ] && cp -f "$PACMAN" release-out/ZeroVC.pacman
-          if [ -n "$APPIMAGE" ]; then
-            cp -f "$APPIMAGE" release-out/ZeroVC.AppImage
-            [ -f "${APPIMAGE}.sig" ] && cp -f "${APPIMAGE}.sig" release-out/ZeroVC.AppImage.sig
-          fi
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
-            for pkg in release-out/ZeroVC.deb release-out/ZeroVC.rpm release-out/ZeroVC.pacman; do
+            for pkg in release-out/ZeroVC.AppImage release-out/ZeroVC.deb release-out/ZeroVC.rpm release-out/ZeroVC.pacman; do
               if [ -f "$pkg" ]; then
-                (cd client && npx tauri signer sign "../$pkg")
+                npx --yes @tauri-apps/cli@2 signer sign "$pkg"
               fi
             done
+          else
+            echo "::warning::TAURI_SIGNING_PRIVATE_KEY not set; skipping Linux signatures."
           fi
           ls -la release-out
 
@@ -236,13 +242,13 @@ jobs:
           path: downloads-out
           merge-multiple: true
 
-      - name: Generate Tauri Updater latest.json
+      - name: Generate Updater latest.json (Tauri & GPUI compatible)
         run: |
-          node -e '
+          VERSION=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
+          VERSION="$VERSION" node -e '
             const fs = require("fs");
-            const pkg = require("./client/package.json");
-            const repo = process.env.GITHUB_REPOSITORY || "safiroko/zerovc";
-            const tag = `v${pkg.version}`;
+            const repo = process.env.GITHUB_REPOSITORY || "Thiagoalfs/zerovc";
+            const tag = `v${process.env.VERSION}`;
             const platforms = {};
             if (fs.existsSync("downloads-out/ZeroVC-Setup.exe.sig")) {
               platforms["windows-x86_64"] = {
@@ -258,18 +264,19 @@ jobs:
             }
             const manifest = {
               version: tag,
-              notes: `ZeroVC ${tag}`,
+              notes: `ZeroVC ${tag} — Novo aplicativo nativo em Rust/GPUI`,
               pub_date: new Date().toISOString(),
               platforms
             };
             fs.writeFileSync("downloads-out/latest.json", JSON.stringify(manifest, null, 2) + "\n");
           '
+          cat downloads-out/latest.json
 
       - name: Upload Release Artifacts to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION=$(node -p "require('./client/package.json').version")
+          VERSION=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
           TAG="v${VERSION}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
           gh release upload "$TAG" downloads-out/* --clobber

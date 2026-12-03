@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ZeroVC
+Comment=ZeroVC Native Desktop Client
+Exec=/usr/bin/zerovc %u
+Icon=zerovc
+Terminal=false
+Categories=Network;Chat;AudioVideo;
+MimeType=x-scheme-handler/zerovc;
+StartupWMClass=zerovc
