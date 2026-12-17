@@ -104,22 +104,24 @@ fn persist_token_blocking(
             } else {
                 Err("keyring disabled".to_string())
             };
-            match keyring_res {
-                Ok(()) => {
-                    if let Some(path) = fallback {
-                        let _ = delete_fallback_token(path);
-                    }
+            // Always persist to the owner-only (0600) fallback file as well when configured,
+            // because Linux Secret Service / OS keyrings can be ephemeral or locked on cold boot.
+            let file_res = match fallback {
+                Some(path) => write_fallback_token(path, t),
+                None => Err("fallback path not configured".to_string()),
+            };
+            match (keyring_res, file_res) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Ok(()), Err(fb_err)) => {
+                    tracing::warn!("Keyring saved token, but fallback file write failed: {fb_err}");
                     Ok(())
                 }
-                Err(keyring_err) => {
-                    tracing::warn!(
-                        "Keyring unavailable ({keyring_err}); writing fallback token"
-                    );
-                    let Some(path) = fallback else {
-                        return Err(keyring_err);
-                    };
-                    write_fallback_token(path, t)
-                        .map_err(|fb_err| format!("{keyring_err}; fallback failed: {fb_err}"))
+                (Err(keyring_err), Ok(())) => {
+                    tracing::warn!("Keyring unavailable ({keyring_err}); persisted token to fallback file");
+                    Ok(())
+                }
+                (Err(keyring_err), Err(fb_err)) => {
+                    Err(format!("{keyring_err}; fallback failed: {fb_err}"))
                 }
             }
         }

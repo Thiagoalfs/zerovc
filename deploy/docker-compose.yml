@@ -17,7 +17,6 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./postgres-tuned.conf:/etc/postgresql/postgresql.conf
-      - ../backend/migrations/000001_init.up.sql:/docker-entrypoint-initdb.d/01_init.sql
     command: postgres -c config_file=/etc/postgresql/postgresql.conf
     networks:
       - zerovc-net

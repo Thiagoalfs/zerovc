@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Button as BaseButton } from "@base-ui/react/button";
+import { Slot } from "@radix-ui/react-slot";
 import { cn } from "@/lib/utils";
 
 export type ButtonVariant =
@@ -23,7 +23,7 @@ export interface ButtonProps
   asChild?: boolean;
   loading?: boolean;
   disabled?: boolean;
-  /** Keep the button focusable while disabled (Base UI behavior). */
+  /** Keep the button focusable while disabled. */
   focusableWhenDisabled?: boolean;
   leftIcon?: React.ReactNode;
   rightIcon?: React.ReactNode;
@@ -190,6 +190,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       rightIconMotion,
       children,
       type,
+      onClick,
       ...props
     },
     ref
@@ -206,6 +207,15 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       size,
       className: cn(hasIconMotion && "group", className),
     });
+
+    const handleClick: React.MouseEventHandler<HTMLButtonElement> = (event) => {
+      if (isDisabled) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      onClick?.(event);
+    };
 
     const content = (
       <>
@@ -244,35 +254,38 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
 
     if (asChild && React.isValidElement(children)) {
       return (
-        <BaseButton
+        <Slot
           data-wensity-primitive=""
           ref={ref as React.Ref<HTMLElement>}
-          disabled={isDisabled}
-          focusableWhenDisabled={focusableWhenDisabled}
-          nativeButton={false}
           className={composedClassName}
           aria-busy={loading ? true : undefined}
+          aria-disabled={isDisabled ? true : undefined}
+          data-disabled={isDisabled ? "" : undefined}
           data-loading={loading ? "" : undefined}
-          render={children as React.ReactElement}
+          onClick={handleClick as React.MouseEventHandler<HTMLElement>}
           {...props}
-        />
+        >
+          {children}
+        </Slot>
       );
     }
 
     return (
-      <BaseButton
+      <button
         data-wensity-primitive=""
         ref={ref}
-        disabled={isDisabled}
-        focusableWhenDisabled={focusableWhenDisabled}
+        disabled={focusableWhenDisabled ? undefined : isDisabled}
+        aria-disabled={focusableWhenDisabled && isDisabled ? true : undefined}
+        data-disabled={isDisabled ? "" : undefined}
         type={type ?? "button"}
         className={composedClassName}
         aria-busy={loading ? true : undefined}
         data-loading={loading ? "" : undefined}
+        onClick={handleClick}
         {...props}
       >
         {content}
-      </BaseButton>
+      </button>
     );
   }
 );

@@ -124,16 +124,17 @@ func ConfigureHubCallbacks(db *database.DB, hub *gateway.Hub) {
 		defer cancel()
 
 		var channelID, guildID uuid.UUID
+		var isPrivate bool
 		err := db.Pool.QueryRow(ctx, `
-			SELECT vs.channel_id, c.guild_id
+			SELECT vs.channel_id, c.guild_id, c.is_private
 			FROM voice_sessions vs
 			INNER JOIN channels c ON c.id = vs.channel_id
 			WHERE vs.user_id = $1
-		`, userID).Scan(&channelID, &guildID)
+		`, userID).Scan(&channelID, &guildID, &isPrivate)
 		if err == nil {
 			_, _ = db.Pool.Exec(ctx, "DELETE FROM voice_sessions WHERE user_id = $1", userID)
 			if guildID != uuid.Nil {
-				hub.BroadcastToGuild(guildID, models.WSEvent{
+				broadcastChannelEvent(ctx, db, hub, guildID, channelID, isPrivate, models.WSEvent{
 					Type: models.EventVoiceStateUpdate,
 					Data: map[string]any{
 						"action":     "leave",

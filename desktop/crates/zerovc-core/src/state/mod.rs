@@ -1,10 +1,11 @@
 mod e2ee;
 
 use crate::api::{
-    ApiClient, ApiError, ChannelPositionUpdate, SendMessageRequest, UpdateProfileRequest,
-    UpdateVoiceStateRequest, DEFAULT_SERVER_URL,
+    ApiClient, ApiError, ChannelPositionUpdate, SendMessageRequest, ToDeviceMessage,
+    UpdateProfileRequest, UpdateVoiceStateRequest, DEFAULT_SERVER_URL,
 };
 use crate::auth::oauth;
+use crate::crypto::CallKeyManager;
 use crate::events::CoreEvent;
 use crate::storage::{LocalStore, TokenVault};
 use crate::types::{
@@ -79,6 +80,7 @@ pub struct CoreEngine {
     store: LocalStore,
     gateway: WsGateway,
     ws_task: Mutex<Option<JoinHandle<()>>>,
+    call_key_manager: Arc<std::sync::Mutex<CallKeyManager>>,
 }
 
 impl CoreEngine {
@@ -126,6 +128,7 @@ impl CoreEngine {
             store,
             gateway,
             ws_task: Mutex::new(None),
+            call_key_manager: Arc::new(std::sync::Mutex::new(CallKeyManager::new())),
         })
     }
 
@@ -197,29 +200,7 @@ impl CoreEngine {
         let events_sync = self.events_tx.clone();
         tokio::spawn(async move {
             if e2ee::sync_room_keys(&api_sync, &store_sync, None).await > 0 {
-                let mut decrypted = 0usize;
-                {
-                    let mut snap_guard = snapshot_sync.write().await;
-                    let snap = &mut *snap_guard;
-                    for list in snap
-                        .messages_by_channel
-                        .values_mut()
-                        .chain(snap.dm_messages_by_room.values_mut())
-                        .chain(snap.group_messages_by_group.values_mut())
-                    {
-                        for msg in list.iter_mut() {
-                            if msg.encrypted
-                                && msg.decryption_status.as_deref() != Some("decrypted")
-                                && e2ee::decrypt_message_local(&store_sync, msg)
-                            {
-                                decrypted += 1;
-                            }
-                        }
-                    }
-                }
-                if decrypted > 0 {
-                    let _ = events_sync.send(CoreEvent::Hydrated);
-                }
+                redecrypt_snapshot_messages(&snapshot_sync, &events_sync, &store_sync).await;
             }
         });
 
@@ -279,6 +260,7 @@ impl CoreEngine {
         let events_tx = self.events_tx.clone();
         let api = self.api.clone();
         let store = self.store.clone();
+        let call_key_manager = Arc::clone(&self.call_key_manager);
 
         let handle = tokio::spawn(async move {
             while let Some(signal) = rx.recv().await {
@@ -292,7 +274,15 @@ impl CoreEngine {
                         let _ = events_tx.send(CoreEvent::GatewayDisconnected);
                     }
                     GatewaySignal::Event(ev) => {
-                        apply_ws_event_to_state(&snapshot, &events_tx, &api, &store, ev).await;
+                        apply_ws_event_to_state(
+                            &snapshot,
+                            &events_tx,
+                            &api,
+                            &store,
+                            &call_key_manager,
+                            ev,
+                        )
+                        .await;
                     }
                 }
             }
@@ -340,6 +330,9 @@ impl CoreEngine {
         self.store
             .clear_e2ee_state()
             .map_err(|e| format!("Failed to clear E2EE state: {e}"))?;
+        if let Ok(mut mgr) = self.call_key_manager.lock() {
+            mgr.end_call();
+        }
 
         {
             let mut snap = self.snapshot.write().await;
@@ -456,30 +449,7 @@ impl CoreEngine {
     /// Re-runs local Megolm decryption across all cached conversations (e.g. after restoring a
     /// cloud key backup or syncing keys via "Solicitar chave").
     pub async fn redecrypt_cached_messages(&self) -> usize {
-        let mut decrypted = 0usize;
-        {
-            let mut snap_guard = self.snapshot.write().await;
-            let snap = &mut *snap_guard;
-            for list in snap
-                .messages_by_channel
-                .values_mut()
-                .chain(snap.dm_messages_by_room.values_mut())
-                .chain(snap.group_messages_by_group.values_mut())
-            {
-                for msg in list.iter_mut() {
-                    if msg.encrypted
-                        && msg.decryption_status.as_deref() != Some("decrypted")
-                        && e2ee::decrypt_message_local(&self.store, msg)
-                    {
-                        decrypted += 1;
-                    }
-                }
-            }
-        }
-        if decrypted > 0 {
-            self.emit(CoreEvent::Hydrated);
-        }
-        decrypted
+        redecrypt_snapshot_messages(&self.snapshot, &self.events_tx, &self.store).await
     }
 
     async fn conversation_e2ee_state(&self, conv_type: &str, conv_id: &str) -> (bool, u32) {
@@ -625,6 +595,19 @@ impl CoreEngine {
         Ok(msg)
     }
 
+    pub async fn remove_local_message(&self, conversation_id: &str, message_id: &str) {
+        let mut snap = self.snapshot.write().await;
+        if let Some(list) = snap.messages_by_channel.get_mut(conversation_id) {
+            list.retain(|m| m.id != message_id);
+        }
+        if let Some(list) = snap.dm_messages_by_room.get_mut(conversation_id) {
+            list.retain(|m| m.id != message_id);
+        }
+        if let Some(list) = snap.group_messages_by_group.get_mut(conversation_id) {
+            list.retain(|m| m.id != message_id);
+        }
+    }
+
     pub async fn send_channel_message(
         &self,
         channel_id: &str,
@@ -710,9 +693,48 @@ impl CoreEngine {
         }
     }
 
+    /// Initializes or rotates an E2EE `CallKeyManager` key for a voice channel so
+    /// `zerovc-gpui` can pass it into `MediaBridge::set_e2ee_key` on join.
+    pub fn derive_e2ee_call_key(&self, channel_id: &str) -> Option<(Vec<u8>, u32)> {
+        let cid = channel_id.trim();
+        if cid.is_empty() {
+            return None;
+        }
+        let my_device_id =
+            e2ee::local_device_id(&self.store).unwrap_or_else(|| "local-device".to_string());
+        let mut mgr = self.call_key_manager.lock().ok()?;
+        let update = if mgr.call_id() == Some(cid) {
+            if mgr.is_distributor() {
+                mgr.rotate_key().ok()
+            } else if mgr.current_key().is_some() {
+                mgr.ratchet_in_place().ok()
+            } else {
+                mgr.start_call(cid, &my_device_id, &[]).ok().flatten()
+            }
+        } else if let Some(stored) = e2ee::load_stored_call_key(&self.store, cid) {
+            let peers = if stored.sender_device_id != my_device_id {
+                vec![stored.sender_device_id.clone()]
+            } else {
+                Vec::new()
+            };
+            match mgr.start_call(cid, &my_device_id, &peers).ok().flatten() {
+                Some(u) => Some(u),
+                None => mgr.handle_incoming_call_key(&stored).ok().flatten(),
+            }
+        } else {
+            mgr.start_call(cid, &my_device_id, &[]).ok().flatten()
+        }?;
+        Some((update.key.to_vec(), update.key_index))
+    }
+
     /// Rolls back local voice state and notifies the server to leave (for media connect failures).
     pub async fn rollback_voice_join(&self, channel_id: &str) {
         let _ = self.api.leave_voice(channel_id).await;
+        if let Ok(mut mgr) = self.call_key_manager.lock() {
+            if mgr.call_id() == Some(channel_id) {
+                mgr.end_call();
+            }
+        }
         let mut snap = self.snapshot.write().await;
         if snap.active_voice_channel_id.as_deref() == Some(channel_id) {
             snap.active_voice_channel_id = None;
@@ -734,6 +756,11 @@ impl CoreEngine {
         let Some(cid) = channel_id else {
             return Ok(());
         };
+        if let Ok(mut mgr) = self.call_key_manager.lock() {
+            if mgr.call_id() == Some(cid.as_str()) {
+                mgr.end_call();
+            }
+        }
         let res = self.api.leave_voice(&cid).await;
         self.emit(CoreEvent::VoiceLeft { channel_id: cid });
         res
@@ -807,8 +834,15 @@ impl CoreEngine {
     }
 
     pub async fn apply_ws_event(&self, event: WsEvent) {
-        apply_ws_event_to_state(&self.snapshot, &self.events_tx, &self.api, &self.store, event)
-            .await;
+        apply_ws_event_to_state(
+            &self.snapshot,
+            &self.events_tx,
+            &self.api,
+            &self.store,
+            &self.call_key_manager,
+            event,
+        )
+        .await;
     }
 }
 
@@ -817,6 +851,7 @@ async fn apply_ws_event_to_state(
     events_tx: &broadcast::Sender<CoreEvent>,
     api: &ApiClient,
     store: &LocalStore,
+    call_key_manager: &Arc<std::sync::Mutex<CallKeyManager>>,
     event: WsEvent,
 ) {
     match event {
@@ -1308,6 +1343,31 @@ async fn apply_ws_event_to_state(
             let _ = events_tx.send(CoreEvent::SessionRevoked);
         }
         WsEvent::E2eeToDevice(payload) => {
+            if let Ok(msg) =
+                serde_json::from_value::<ToDeviceMessage>(payload.get("data").unwrap_or(&payload).clone())
+            {
+                let store_clone = store.clone();
+                let msg_clone = msg.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    e2ee::process_to_device_message(&store_clone, &msg_clone)
+                })
+                .await
+                .unwrap_or_default();
+
+                if outcome.ack && !msg.id.trim().is_empty() {
+                    let _ = api.e2ee_ack_to_device(&[msg.id]).await;
+                }
+                if let Some(ck) = outcome.call_key {
+                    if let Ok(mut mgr) = call_key_manager.lock() {
+                        if mgr.call_id() == Some(ck.call_id.as_str()) {
+                            let _ = mgr.handle_incoming_call_key(&ck);
+                        }
+                    }
+                }
+                if outcome.room_key_added {
+                    redecrypt_snapshot_messages(snapshot, events_tx, store).await;
+                }
+            }
             let _ = events_tx.send(CoreEvent::E2eeToDevice { payload });
         }
         WsEvent::E2eeRosterUpdate(payload) => {
@@ -1484,6 +1544,37 @@ async fn mutate_cached_message(
             });
         }
     }
+}
+
+async fn redecrypt_snapshot_messages(
+    snapshot: &Arc<RwLock<CoreSnapshot>>,
+    events_tx: &broadcast::Sender<CoreEvent>,
+    store: &LocalStore,
+) -> usize {
+    let mut decrypted = 0usize;
+    {
+        let mut snap_guard = snapshot.write().await;
+        let snap = &mut *snap_guard;
+        for list in snap
+            .messages_by_channel
+            .values_mut()
+            .chain(snap.dm_messages_by_room.values_mut())
+            .chain(snap.group_messages_by_group.values_mut())
+        {
+            for msg in list.iter_mut() {
+                if msg.encrypted
+                    && msg.decryption_status.as_deref() != Some("decrypted")
+                    && e2ee::decrypt_message_local(store, msg)
+                {
+                    decrypted += 1;
+                }
+            }
+        }
+    }
+    if decrypted > 0 {
+        let _ = events_tx.send(CoreEvent::Hydrated);
+    }
+    decrypted
 }
 
 fn upsert_message(list: &mut Vec<Message>, mut msg: Message) {
@@ -1887,5 +1978,25 @@ mod tests {
             rx.recv().await.unwrap(),
             CoreEvent::CallEnded { reason, .. } if reason == "accepted"
         ));
+    }
+
+    #[tokio::test]
+    async fn test_derive_e2ee_call_key_initializes_rotates_and_clears() {
+        let engine = test_engine();
+        assert!(engine.derive_e2ee_call_key("").is_none());
+
+        let (k1, idx1) = engine.derive_e2ee_call_key("vc-e2ee-1").unwrap();
+        assert_eq!(k1.len(), 32);
+        assert_eq!(idx1, 1);
+
+        let (k2, idx2) = engine.derive_e2ee_call_key("vc-e2ee-1").unwrap();
+        assert_eq!(k2.len(), 32);
+        assert_eq!(idx2, 2);
+        assert_ne!(k1, k2);
+
+        engine.rollback_voice_join("vc-e2ee-1").await;
+        let (k3, idx3) = engine.derive_e2ee_call_key("vc-e2ee-1").unwrap();
+        assert_eq!(k3.len(), 32);
+        assert_eq!(idx3, 1);
     }
 }

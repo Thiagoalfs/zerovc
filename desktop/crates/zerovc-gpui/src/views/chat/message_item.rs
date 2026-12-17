@@ -507,13 +507,14 @@ impl RenderOnce for MessageItemView {
         let msg_for_ctx = msg.clone();
         let is_editing = self.inline_edit.is_some();
 
-        let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(4.0));
+        let mut body_col = div().flex_1().min_w_0().flex().flex_col().gap(px(1.0));
 
         // Header line (unless compactly grouped with previous message by same author or in compact IRC mode)
         if !self.grouped_with_prev && !self.compact_density {
             let mut header_row = div()
                 .flex()
                 .items_baseline()
+                .line_height(px(18.0))
                 .gap(px(6.0))
                 .child(
                     div()
@@ -1067,9 +1068,15 @@ impl RenderOnce for MessageItemView {
             body_col = body_col.child(att_col);
         }
 
-        // Embeds
+        // Embeds & Link Previews (deduplicated against embed URLs, stacked cleanly with gap)
+        let embed_urls: HashSet<&str> = msg
+            .embeds
+            .iter()
+            .filter_map(|e| e.url.as_deref())
+            .collect();
+        let mut embed_cards: Vec<AnyElement> = Vec::new();
         for (e_idx, embed) in msg.embeds.iter().enumerate() {
-            body_col = body_col.child(render_embed_card(
+            embed_cards.push(render_embed_card(
                 embed,
                 &msg_id,
                 e_idx,
@@ -1079,9 +1086,10 @@ impl RenderOnce for MessageItemView {
                 cx,
             ));
         }
-
-        // Link Previews (OpenGraph, YouTube, SmartGif)
         for (p_idx, preview) in self.link_previews.iter().enumerate() {
+            if embed_urls.contains(preview.url.as_str()) {
+                continue;
+            }
             if let Some(card) = render_link_preview_card(
                 preview,
                 &msg_id,
@@ -1092,8 +1100,22 @@ impl RenderOnce for MessageItemView {
                 window,
                 cx,
             ) {
-                body_col = body_col.child(card);
+                embed_cards.push(card);
             }
+        }
+        if !embed_cards.is_empty() {
+            let mut embeds_col = div()
+                .w_full()
+                .min_w_0()
+                .mt(px(4.0))
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(6.0));
+            for card in embed_cards {
+                embeds_col = embeds_col.child(card);
+            }
+            body_col = body_col.child(embeds_col);
         }
 
         // Reactions row
@@ -1180,11 +1202,12 @@ impl RenderOnce for MessageItemView {
             .relative()
             .w_full()
             .px(px(16.0))
-            .py(px(if self.compact_density || self.grouped_with_prev {
-                2.0
-            } else {
-                6.0
-            }))
+            .when(self.compact_density || self.grouped_with_prev, |el| {
+                el.py(px(3.0))
+            })
+            .when(!self.compact_density && !self.grouped_with_prev, |el| {
+                el.py(px(4.0))
+            })
             .when(self.is_highlighted, |el| {
                 el.border_l_2()
                     .border_color(rgb(crate::theme::active_palette().brand))
@@ -1463,14 +1486,21 @@ impl RenderOnce for MessageItemView {
             );
         }
 
-        outer
+        let row = outer
             .when_some(action_bar, |el, bar| el.child(bar))
             .when(self.show_quick_react && self.reactions_enabled, |el| {
                 el.child(build_quick_react_popover(
                     &msg_id,
                     Rc::clone(&self.on_action),
                 ))
+            });
+
+        div()
+            .w_full()
+            .when(!self.compact_density && !self.grouped_with_prev, |el| {
+                el.pt(px(10.0))
             })
+            .child(row)
     }
 }
 
@@ -2643,7 +2673,11 @@ fn build_styled_text_element(
             .font_family(emoji_font_family())
             .text_color(rgb(crate::theme::active_palette().text_primary))
     } else {
-        div().min_w_0().text_sm().text_color(rgb(crate::theme::active_palette().text_primary))
+        div()
+            .min_w_0()
+            .text_sm()
+            .line_height(px(19.0))
+            .text_color(rgb(crate::theme::active_palette().text_primary))
     }
     .cursor_text()
     .on_mouse_down(MouseButton::Left, move |ev: &MouseDownEvent, window, cx| {
@@ -2900,16 +2934,16 @@ fn render_embed_card(
         .unwrap_or(crate::theme::active_palette().brand);
 
     let mut card = div()
-        .mt(px(4.0))
+        .w_full()
         .max_w(px(480.0))
         .min_w(px(240.0))
+        .flex_shrink_0()
+        .overflow_hidden()
         .pl(px(12.0))
         .pr(px(14.0))
         .py(px(10.0))
         .rounded(px(8.0))
         .bg(rgb(crate::theme::active_palette().bg_darker))
-        .border_1()
-        .border_color(rgba(crate::theme::active_palette().border_subtle))
         .border_l(px(4.0))
         .border_color(rgb(accent_color))
         .flex()
@@ -3110,10 +3144,12 @@ fn render_embed_card(
             let img_id: ElementId =
                 SharedString::from(format!("emb-img-{msg_id}-{e_idx}")).into();
             card = card.child(
-                div().flex().items_start().child(
+                div().w_full().flex().items_start().child(
                     div()
                         .id(img_id)
-                        .max_w_full()
+                        .max_w(px(400.0))
+                        .max_h(px(300.0))
+                        .flex_shrink_0()
                         .rounded(px(6.0))
                         .overflow_hidden()
                         .bg(rgba(0x00000033))
@@ -3231,15 +3267,15 @@ fn render_link_preview_card(
                 SharedString::from(format!("yt-thumb-{msg_id}-{p_idx}")).into();
 
             let mut card = div()
-                .mt(px(4.0))
+                .w_full()
                 .max_w(px(400.0))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .pl(px(10.0))
                 .pr(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
                 .bg(rgb(crate::theme::active_palette().bg_darker))
-                .border_1()
-                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .border_l(px(4.0))
                 .border_color(rgb(0xff0000))
                 .flex()
@@ -3332,15 +3368,15 @@ fn render_link_preview_card(
                 .and_then(parse_hex_color)
                 .unwrap_or(crate::theme::active_palette().brand);
             let mut card = div()
-                .mt(px(4.0))
+                .w_full()
                 .max_w(px(420.0))
+                .flex_shrink_0()
+                .overflow_hidden()
                 .pl(px(10.0))
                 .pr(px(12.0))
                 .py(px(8.0))
                 .rounded(px(8.0))
                 .bg(rgb(crate::theme::active_palette().bg_darker))
-                .border_1()
-                .border_color(rgba(crate::theme::active_palette().border_subtle))
                 .border_l(px(4.0))
                 .border_color(rgb(accent))
                 .flex()
@@ -3395,10 +3431,12 @@ fn render_link_preview_card(
                     let iid: ElementId =
                         SharedString::from(format!("lp-img-{msg_id}-{p_idx}")).into();
                     card = card.child(
-                        div().flex().items_start().child(
+                        div().w_full().flex().items_start().child(
                             div()
                                 .id(iid)
-                                .max_w_full()
+                                .max_w(px(380.0))
+                                .max_h(px(220.0))
+                                .flex_shrink_0()
                                 .rounded(px(6.0))
                                 .overflow_hidden()
                                 .cursor_pointer()

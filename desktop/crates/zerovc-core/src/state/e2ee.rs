@@ -7,13 +7,17 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::api::{ApiClient, ApiError, E2eeDeviceRegistration, RoomKeyPayload, SendMessageRequest};
+use crate::api::{
+    ApiClient, ApiError, E2eeDeviceRegistration, RoomKeyPayload, SendMessageRequest, ToDeviceMessage,
+};
 use crate::crypto::{
-    BackupSessionItem, DeviceIdentity, EnvelopeAttachment, EnvelopeV1, InboundMegolmSession,
-    OutboundMegolmSession,
+    is_olm_encrypted_payload, BackupSessionItem, CallKeyToDevicePayload, DeviceIdentity,
+    EnvelopeAttachment, EnvelopeV1, InboundMegolmSession, OlmEncryptedPayload, OlmMessageType,
+    OlmSession, OutboundMegolmSession, RoomKeyToDevicePayload,
 };
 use crate::storage::LocalStore;
 use crate::types::{Attachment, Message};
@@ -24,8 +28,10 @@ const NS_DEVICE: &str = "device";
 const KEY_DEVICE_ID: &str = "zerovc_device_id";
 const NS_OLM_ACCOUNT: &str = "olm_account";
 const KEY_IDENTITY: &str = "identity";
+const NS_OLM_SESSIONS: &str = "olm_sessions";
 const NS_MEGOLM_OUTBOUND: &str = "megolm_outbound";
 const NS_MEGOLM_INBOUND: &str = "megolm_inbound";
+const NS_CALL_KEYS: &str = "call_keys";
 
 const MAX_SESSION_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -187,22 +193,266 @@ pub(crate) fn store_inbound_session_if_missing(
     false
 }
 
-/// Downloads room keys from the backend DB (`/e2ee/conversations/{id}/keys` or
-/// `/e2ee/my-room-keys`) into local SQLite without erasing any keys restored from cloud backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredOlmSession {
+    peer_device_id: String,
+    pickle: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToDeviceOutcome {
+    pub ack: bool,
+    pub room_key_added: bool,
+    pub call_key: Option<CallKeyToDevicePayload>,
+}
+
+pub(crate) fn local_device_id(store: &LocalStore) -> Option<String> {
+    let bytes = store.e2ee_get(NS_DEVICE, KEY_DEVICE_ID).ok()??;
+    let s = String::from_utf8(bytes).ok()?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "my_device" {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn decrypt_olm_to_device(
+    store: &LocalStore,
+    sender_device_id: &str,
+    raw_payload: &str,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let id_bytes = store.e2ee_get(NS_OLM_ACCOUNT, KEY_IDENTITY).ok()??;
+    let id_pickle = String::from_utf8(id_bytes).ok()?;
+    let pickle_key = get_or_create_pickle_key(store).ok()?;
+
+    let val: serde_json::Value = serde_json::from_str(raw_payload).ok()?;
+    if !is_olm_encrypted_payload(&val) {
+        return None;
+    }
+    let olm_payload: OlmEncryptedPayload = serde_json::from_value(val).ok()?;
+    let msg_type = OlmMessageType::try_from(olm_payload.msg_type).ok()?;
+
+    // Try existing Olm sessions with `sender_device_id` first (handles both Normal messages
+    // and consecutive PreKey messages before the peer receives a reply).
+    if let Ok(entries) = store.e2ee_list_entries(NS_OLM_SESSIONS) {
+        for (sess_id, raw) in entries {
+            let Ok(mut stored) = serde_json::from_slice::<StoredOlmSession>(&raw) else {
+                continue;
+            };
+            if stored.peer_device_id != sender_device_id {
+                continue;
+            }
+            let Ok(mut sess) = OlmSession::from_encrypted_pickle(&stored.pickle, &pickle_key)
+            else {
+                continue;
+            };
+            if let Ok(pt) = sess.decrypt(msg_type, &olm_payload.body) {
+                stored.pickle = sess.to_encrypted_pickle(&pickle_key);
+                if let Ok(bytes) = serde_json::to_vec(&stored).map(Zeroizing::new) {
+                    let _ = store.e2ee_set(NS_OLM_SESSIONS, &sess_id, &bytes);
+                }
+                return Some(Zeroizing::new(pt));
+            }
+        }
+    }
+
+    if msg_type != OlmMessageType::PreKey {
+        return None;
+    }
+
+    let mut identity = DeviceIdentity::from_encrypted_pickle(&id_pickle, &pickle_key).ok()?;
+    let res = identity
+        .create_inbound_session(
+            &olm_payload.body,
+            olm_payload.sender_identity_key.as_deref(),
+        )
+        .ok()?;
+
+    // Persist consumed OTK state and the newly established inbound OlmSession.
+    let updated_id = Zeroizing::new(identity.to_encrypted_pickle(&pickle_key));
+    let _ = store.e2ee_set(NS_OLM_ACCOUNT, KEY_IDENTITY, updated_id.as_bytes());
+
+    let sess_id = res.session.session_id();
+    let stored = StoredOlmSession {
+        peer_device_id: sender_device_id.to_string(),
+        pickle: res.session.to_encrypted_pickle(&pickle_key),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&stored).map(Zeroizing::new) {
+        let _ = store.e2ee_set(NS_OLM_SESSIONS, &sess_id, &bytes);
+    }
+    Some(Zeroizing::new(res.plaintext))
+}
+
+fn store_call_key_if_newer(store: &LocalStore, ck: &CallKeyToDevicePayload) -> bool {
+    if ck.msg_type != "call_key" || ck.call_id.trim().is_empty() {
+        return false;
+    }
+    let Ok(decoded) = STANDARD.decode(ck.key.trim()).map(Zeroizing::new) else {
+        return false;
+    };
+    if decoded.len() != 32 {
+        return false;
+    }
+    if let Ok(Some(existing_raw)) = store.e2ee_get(NS_CALL_KEYS, &ck.call_id) {
+        if let Ok(existing) = serde_json::from_slice::<CallKeyToDevicePayload>(&existing_raw) {
+            if (ck.key_index, ck.epoch) <= (existing.key_index, existing.epoch) {
+                return false;
+            }
+        }
+    }
+    if let Ok(bytes) = serde_json::to_vec(ck).map(Zeroizing::new) {
+        return store.e2ee_set(NS_CALL_KEYS, &ck.call_id, &bytes).is_ok();
+    }
+    false
+}
+
+pub(crate) fn load_stored_call_key(
+    store: &LocalStore,
+    channel_id: &str,
+) -> Option<CallKeyToDevicePayload> {
+    let raw = store.e2ee_get(NS_CALL_KEYS, channel_id).ok()??;
+    serde_json::from_slice::<CallKeyToDevicePayload>(&raw).ok()
+}
+
+/// Decrypts an incoming Olm-encrypted `to-device` message (`room_key` or `call_key`) and persists
+/// it into the local E2EE SQLite store. Messages for other devices are ignored without acking.
+pub(crate) fn process_to_device_message(
+    store: &LocalStore,
+    msg: &ToDeviceMessage,
+) -> ToDeviceOutcome {
+    if store
+        .e2ee_get(NS_OLM_ACCOUNT, KEY_IDENTITY)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return ToDeviceOutcome::default();
+    }
+    if let Some(my_id) = local_device_id(store) {
+        let recipient = msg.recipient_device_id.trim();
+        if !recipient.is_empty() && recipient != my_id {
+            return ToDeviceOutcome::default();
+        }
+    }
+
+    match msg.msg_type.as_str() {
+        "room_key" => {
+            let Some(pt) = decrypt_olm_to_device(store, &msg.sender_device_id, &msg.payload)
+            else {
+                tracing::warn!(
+                    "Failed to decrypt to-device room_key from {}",
+                    msg.sender_device_id
+                );
+                return ToDeviceOutcome::default();
+            };
+            let Ok(rk) = serde_json::from_slice::<RoomKeyToDevicePayload>(&pt) else {
+                return ToDeviceOutcome::default();
+            };
+            let sender = if rk.sender_device_id.trim().is_empty() {
+                msg.sender_device_id.clone()
+            } else {
+                rk.sender_device_id
+            };
+            let item = BackupSessionItem {
+                conversation_id: rk.conversation_id,
+                session_id: rk.session_id,
+                session_key: rk.session_key,
+                epoch: Some(rk.epoch.max(1)),
+                sender_device_id: Some(sender),
+            };
+            let added = store_inbound_session_if_missing(store, &item);
+            ToDeviceOutcome {
+                ack: true,
+                room_key_added: added,
+                call_key: None,
+            }
+        }
+        "call_key" => {
+            let Some(pt) = decrypt_olm_to_device(store, &msg.sender_device_id, &msg.payload)
+            else {
+                tracing::warn!(
+                    "Failed to decrypt to-device call_key from {}",
+                    msg.sender_device_id
+                );
+                return ToDeviceOutcome::default();
+            };
+            let Ok(ck) = serde_json::from_slice::<CallKeyToDevicePayload>(&pt) else {
+                return ToDeviceOutcome::default();
+            };
+            let updated = store_call_key_if_newer(store, &ck);
+            ToDeviceOutcome {
+                ack: true,
+                room_key_added: false,
+                call_key: if updated { Some(ck) } else { None },
+            }
+        }
+        _ => ToDeviceOutcome::default(),
+    }
+}
+
+/// Polls `/api/e2ee/to-device`, decrypts incoming Olm-encrypted `room_key` and `call_key`
+/// payloads into SQLite, and acknowledges processed messages via `/api/e2ee/to-device/ack`.
+pub(crate) async fn drain_to_device(api: &ApiClient, store: &LocalStore) -> usize {
+    if store
+        .e2ee_get(NS_OLM_ACCOUNT, KEY_IDENTITY)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return 0;
+    }
+
+    let pending = match api.e2ee_get_to_device().await {
+        Ok(list) if !list.is_empty() => list,
+        _ => return 0,
+    };
+
+    let store_clone = store.clone();
+    let (added, ack_ids) = tokio::task::spawn_blocking(move || {
+        let mut added = 0usize;
+        let mut ack_ids = Vec::new();
+        for msg in &pending {
+            let outcome = process_to_device_message(&store_clone, msg);
+            if outcome.room_key_added {
+                added += 1;
+            }
+            if outcome.ack && !msg.id.trim().is_empty() {
+                ack_ids.push(msg.id.clone());
+            }
+        }
+        (added, ack_ids)
+    })
+    .await
+    .unwrap_or((0, Vec::new()));
+
+    if !ack_ids.is_empty() {
+        if let Err(err) = api.e2ee_ack_to_device(&ack_ids).await {
+            tracing::warn!("Failed to ack {} to-device messages: {err}", ack_ids.len());
+        }
+    }
+
+    added
+}
+
+/// Drains pending `to-device` Olm room/call keys and also falls back to legacy DB room keys
+/// (`/e2ee/conversations/{id}/keys` or `/e2ee/my-room-keys`) for backwards compatibility.
 pub(crate) async fn sync_room_keys(
     api: &ApiClient,
     store: &LocalStore,
     conversation_id: Option<&str>,
 ) -> usize {
+    let to_device_added = drain_to_device(api, store).await;
+
     let keys = match conversation_id {
         Some(cid) => api.e2ee_get_conversation_room_keys(cid).await,
         None => api.e2ee_get_my_room_keys().await,
     };
     let Ok(list) = keys else {
-        return 0;
+        return to_device_added;
     };
     let store = store.clone();
-    tokio::task::spawn_blocking(move || {
+    let legacy_added = tokio::task::spawn_blocking(move || {
         let mut added = 0usize;
         for k in list {
             let item = BackupSessionItem {
@@ -219,7 +469,9 @@ pub(crate) async fn sync_room_keys(
         added
     })
     .await
-    .unwrap_or(0)
+    .unwrap_or(0);
+
+    to_device_added + legacy_added
 }
 
 /// Decrypts a single message using a pre-loaded session cache to avoid repeated SQLite reads
@@ -728,5 +980,125 @@ mod tests {
         assert_eq!(extracted[0].key, "a+b/c=");
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn to_device_olm_room_key_and_call_key_decrypt_and_store() {
+        use crate::crypto::ConversationType;
+        let store = LocalStore::open_in_memory().unwrap();
+        let pickle_key = get_or_create_pickle_key(&store).unwrap();
+
+        let mut bob = DeviceIdentity::new();
+        let bob_keys = bob.identity_keys();
+        let bob_otk = bob
+            .generate_one_time_keys(1)
+            .one_time_keys
+            .into_values()
+            .next()
+            .unwrap();
+        bob.mark_keys_as_published();
+        store
+            .e2ee_set(
+                NS_OLM_ACCOUNT,
+                KEY_IDENTITY,
+                bob.to_encrypted_pickle(&pickle_key).as_bytes(),
+            )
+            .unwrap();
+        store.e2ee_set(NS_DEVICE, KEY_DEVICE_ID, b"bob-dev").unwrap();
+
+        let alice = DeviceIdentity::new();
+        let alice_keys = alice.identity_keys();
+        let mut alice_sess = alice
+            .create_outbound_session(&bob_keys.curve25519, &bob_otk)
+            .unwrap();
+
+        // 1. PreKey room_key for bob-dev
+        let mut outbound = OutboundMegolmSession::new();
+        let rk_payload = RoomKeyToDevicePayload {
+            msg_type: "room_key".to_string(),
+            conversation_type: ConversationType::Dm,
+            conversation_id: "dm-99".to_string(),
+            session_id: outbound.session_id(),
+            session_key: outbound.session_key(),
+            epoch: 2,
+            sender_device_id: "alice-dev".to_string(),
+        };
+        let enc_rk = alice_sess
+            .encrypt_json(&rk_payload, Some(&alice_keys.curve25519))
+            .unwrap();
+        let rk_msg = ToDeviceMessage {
+            id: "td-1".to_string(),
+            recipient_device_id: "bob-dev".to_string(),
+            sender_device_id: "alice-dev".to_string(),
+            msg_type: "room_key".to_string(),
+            payload: serde_json::to_string(&enc_rk).unwrap(),
+            created_at: "2026-12-17T00:00:00Z".to_string(),
+        };
+
+        // Message addressed to another device must be ignored & not acked.
+        let mut wrong_dev = rk_msg.clone();
+        wrong_dev.recipient_device_id = "other-dev".to_string();
+        let wrong_out = process_to_device_message(&store, &wrong_dev);
+        assert!(!wrong_out.ack);
+        assert!(!wrong_out.room_key_added);
+
+        let out1 = process_to_device_message(&store, &rk_msg);
+        assert!(out1.ack);
+        assert!(out1.room_key_added);
+
+        // Verify Megolm decryption works using the stored to-device room key.
+        let env = EnvelopeV1 {
+            v: 1,
+            body: "via to-device".to_string(),
+            attachments: None,
+            reply_to: None,
+            mentions: None,
+            edit: None,
+            reaction: None,
+            link_previews: None,
+        };
+        let enc = outbound.encrypt_envelope(&env, 2, "alice-dev").unwrap();
+        let mut msg: Message = serde_json::from_value(json!({
+            "id": "m-td",
+            "dm_room_id": "dm-99",
+            "author_id": "alice",
+            "author": { "id": "alice", "username": "alice" },
+            "content": "",
+            "created_at": "2026-12-17T00:00:01Z",
+            "encrypted": true,
+            "e2ee_ciphertext": enc.ciphertext,
+            "e2ee_meta": enc.meta,
+        }))
+        .unwrap();
+        assert!(decrypt_message_local(&store, &mut msg));
+        assert_eq!(msg.content, "via to-device");
+
+        // 2. Follow-up Normal Olm call_key using persisted OlmSession
+        let ck_payload = CallKeyToDevicePayload {
+            msg_type: "call_key".to_string(),
+            call_id: "vc-1".to_string(),
+            key: STANDARD.encode([7u8; 32]),
+            key_index: 1,
+            epoch: 1,
+            sender_device_id: "alice-dev".to_string(),
+        };
+        let enc_ck = alice_sess
+            .encrypt_json(&ck_payload, Some(&alice_keys.curve25519))
+            .unwrap();
+        let ck_msg = ToDeviceMessage {
+            id: "td-2".to_string(),
+            recipient_device_id: "bob-dev".to_string(),
+            sender_device_id: "alice-dev".to_string(),
+            msg_type: "call_key".to_string(),
+            payload: serde_json::to_string(&enc_ck).unwrap(),
+            created_at: "2026-12-17T00:00:02Z".to_string(),
+        };
+        let out2 = process_to_device_message(&store, &ck_msg);
+        assert!(out2.ack);
+        assert_eq!(out2.call_key.as_ref().map(|c| c.call_id.as_str()), Some("vc-1"));
+        assert_eq!(
+            load_stored_call_key(&store, "vc-1").map(|c| c.key_index),
+            Some(1)
+        );
     }
 }

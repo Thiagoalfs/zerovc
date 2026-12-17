@@ -8,7 +8,7 @@ Unicode true
 !include "FileFunc.nsh"
 
 !ifndef VERSION
-  !define VERSION "2.0.0"
+  !define VERSION "2.0.1"
 !endif
 !ifndef BINARY_PATH
   !define BINARY_PATH "..\..\..\desktop\target\release\zerovc.exe"

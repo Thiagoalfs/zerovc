@@ -752,8 +752,25 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tx, err := h.db.Pool.Begin(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"Falha ao iniciar transação no banco."}`, http.StatusInternalServerError)
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	tag, err := tx.Exec(r.Context(), "UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = $1 AND used_at IS NULL", resetID)
+	if err != nil {
+		http.Error(w, `{"error":"Falha ao validar token de redefinição."}`, http.StatusInternalServerError)
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		http.Error(w, `{"error":"Link de redefinição de senha inválido ou expirado."}`, http.StatusBadRequest)
+		return
+	}
+
 	// Update user password and set email_verified = true
-	_, err = h.db.Pool.Exec(r.Context(), `
+	_, err = tx.Exec(r.Context(), `
 		UPDATE users
 		SET password_hash = $1, email_verified = TRUE, updated_at = CURRENT_TIMESTAMP
 		WHERE id = $2
@@ -763,11 +780,13 @@ func (h *AuthHandler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := tx.Commit(r.Context()); err != nil {
+		http.Error(w, `{"error":"Falha ao confirmar redefinição de senha."}`, http.StatusInternalServerError)
+		return
+	}
+
 	// Invalidate all active sessions on password reset
 	_ = h.revokeUserSessions(r.Context(), userID, "", false)
-
-	// Mark token as used
-	h.db.Pool.Exec(r.Context(), "UPDATE password_resets SET used_at = CURRENT_TIMESTAMP WHERE id = $1", resetID)
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"message":"Senha redefinida com sucesso! Você já pode fazer login com sua nova senha."}`))
@@ -805,7 +824,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	query := `
 		SELECT id, username, email, password_hash, display_name, avatar_url, banner_url, bio, status, custom_status, COALESCE(two_factor_secret, ''), email_verified, COALESCE(e2ee_backup_enabled, true), created_at, updated_at
 		FROM users
-		WHERE email = $1 OR username = $1
+		WHERE LOWER(email) = $1 OR LOWER(username) = $1
 	`
 	err := h.db.Pool.QueryRow(r.Context(), query, req.Email).Scan(
 		&user.ID, &user.Username, &user.Email, &user.PasswordHash, &user.DisplayName, &user.AvatarURL, &user.BannerURL, &user.Bio, &user.Status, &user.CustomStatus, &user.TwoFactorSecret, &user.EmailVerified, &user.E2EEBackupEnabled, &user.CreatedAt, &user.UpdatedAt,
@@ -1201,7 +1220,9 @@ func (h *AuthHandler) recordSession(ctx context.Context, userID uuid.UUID, token
 		    os = EXCLUDED.os,
 		    browser = EXCLUDED.browser
 	`
-	_, _ = h.db.Pool.Exec(ctx, query, userID, tokenHash, ip, ua, deviceType, os, browser)
+	if _, err := h.db.Pool.Exec(ctx, query, userID, tokenHash, ip, ua, deviceType, os, browser); err != nil {
+		log.Printf("[Auth] Failed to record user session for user %s: %v", userID, err)
+	}
 }
 
 func (h *AuthHandler) touchSession(ctx context.Context, userID uuid.UUID, token string, r *http.Request) {

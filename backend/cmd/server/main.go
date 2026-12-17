@@ -156,7 +156,7 @@ func main() {
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(middleware.Compress(5))
-	r.Use(middleware.Timeout(30 * time.Second))
+	timeoutMW := middleware.Timeout(30 * time.Second)
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
@@ -210,6 +210,7 @@ func main() {
 		"Muitas tentativas de login. Aguarde um instante antes de tentar novamente.",
 	)
 	r.Route("/api/auth", func(r chi.Router) {
+		r.Use(timeoutMW)
 		r.Use(limitByClientIP(10, time.Minute))
 		r.Post("/register", authHandler.Register)
 		r.Post("/verify-email", authHandler.VerifyEmail)
@@ -255,21 +256,31 @@ func main() {
 	})
 
 	// Public Invite Preview (Rate limit: 30 req/min por IP)
-	r.With(limitByClientIP(30, time.Minute)).Get("/api/invites/{code}", inviteHandler.GetInvite)
+	r.With(timeoutMW, limitByClientIP(30, time.Minute)).Get("/api/invites/{code}", inviteHandler.GetInvite)
 
 	// Public Link OpenGraph Metadata Preview (Rate limit: 20 req/min por IP + SSRF Protection)
-	r.With(limitByClientIP(20, time.Minute)).Get("/api/link-preview", linkPreviewHandler.GetMetadata)
+	r.With(timeoutMW, limitByClientIP(20, time.Minute)).Get("/api/link-preview", linkPreviewHandler.GetMetadata)
 
 	// Public E2EE Protocol Discovery & Capability Config
-	r.Get("/api/e2ee/config", e2eeHandler.GetConfig)
+	r.With(timeoutMW).Get("/api/e2ee/config", e2eeHandler.GetConfig)
 
 	// Public Turnstile Config & Embedded Widget (for Desktop Tauri WebView)
-	r.Get("/api/auth/turnstile-config", authHandler.GetTurnstileConfig)
+	r.With(timeoutMW).Get("/api/auth/turnstile-config", authHandler.GetTurnstileConfig)
 	r.Get("/api/auth/turnstile-widget", authHandler.GetTurnstileWidget)
-	r.With(limitByClientIP(10, time.Minute)).Post("/api/auth/desktop-exchange", authHandler.ExchangeDesktopAuthCode)
+	r.With(timeoutMW, limitByClientIP(10, time.Minute)).Post("/api/auth/desktop-exchange", authHandler.ExchangeDesktopAuthCode)
 
 	// Protected API Routes
 	r.Group(func(r chi.Router) {
+		r.Use(func(next http.Handler) http.Handler {
+			timed := timeoutMW(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ws" || strings.HasPrefix(r.URL.Path, "/api/upload/") || strings.HasPrefix(r.URL.Path, "/api/e2ee/attachments") {
+					next.ServeHTTP(w, r)
+					return
+				}
+				timed.ServeHTTP(w, r)
+			})
+		})
 		r.Use(authService.Middleware)
 		r.Use(csrfService.RequireCSRF)
 
@@ -420,6 +431,8 @@ func main() {
 		r.With(messageLimiter.Middleware).Post("/api/dm/groups/{id}/messages", dmGroupHandler.SendMessage)
 		r.With(messageMutationLimiter.Middleware).Patch("/api/dm/groups/{id}/messages/{messageID}", dmGroupHandler.UpdateMessage)
 		r.With(messageMutationLimiter.Middleware).Delete("/api/dm/groups/{id}/messages/{messageID}", dmGroupHandler.DeleteMessage)
+		r.With(reactionLimiter.Middleware).Post("/api/dm/groups/{id}/messages/{messageID}/reactions", dmGroupHandler.AddReaction)
+		r.With(reactionLimiter.Middleware).Delete("/api/dm/groups/{id}/messages/{messageID}/reactions/{emoji}", dmGroupHandler.RemoveReaction)
 		r.With(pinLimiter.Middleware).Post("/api/dm/groups/{id}/messages/{messageID}/pin", dmGroupHandler.TogglePin)
 		r.With(voiceJoinLimiter.Middleware).Post("/api/dm/groups/{id}/voice-token", dmGroupHandler.JoinVoice)
 
@@ -613,12 +626,6 @@ func main() {
 					htmlStr = strings.ReplaceAll(htmlStr, `content="Comunicação por voz, vídeo e texto ultrarrápida, moderna e sem limites para suas comunidades e amigos."`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteDesc)))
 					htmlStr = strings.ReplaceAll(htmlStr, fmt.Sprintf(`content="%s/icon.png"`, config.DefaultAppURL), fmt.Sprintf(`content="%s"`, html.EscapeString(inviteImg)))
 				}
-			} else if trimmedPath == "download" {
-				downloadTitle := "Baixar o ZeroVC para Windows | Cliente Desktop Oficial"
-				downloadDesc := "Baixe o aplicativo desktop oficial do ZeroVC com suporte a Push-to-Talk global, overlay de tela e máxima performance."
-				htmlStr = strings.ReplaceAll(htmlStr, "<title>ZeroVC | Voz, Vídeo e Mensagens em Tempo Real</title>", "<title>Baixar ZeroVC para Windows | Cliente Desktop</title>")
-				htmlStr = strings.ReplaceAll(htmlStr, `content="ZeroVC | Voz, Vídeo e Mensagens em Tempo Real"`, fmt.Sprintf(`content="%s"`, downloadTitle))
-				htmlStr = strings.ReplaceAll(htmlStr, `content="Comunicação por voz, vídeo e texto ultrarrápida, moderna e sem limites para suas comunidades e amigos."`, fmt.Sprintf(`content="%s"`, downloadDesc))
 			}
 
 			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")

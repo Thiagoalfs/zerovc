@@ -86,63 +86,61 @@ func (tc *TempCleaner) CleanupExpiredFiles(ctx context.Context) error {
 	}
 	rows.Close()
 
-	if len(expiredList) == 0 {
-		return nil
-	}
+	if len(expiredList) > 0 {
+		log.Printf("[TempCleaner] Found %d expired bot temporary files to clean up.\n", len(expiredList))
 
-	log.Printf("[TempCleaner] Found %d expired bot temporary files to clean up.\n", len(expiredList))
+		for _, item := range expiredList {
+			// 1. Remove physical file from disk
+			diskPath := item.filePath
+			if diskPath == "" {
+				diskPath = tc.resolveLocalPath(item.fileURL)
+			}
+			if diskPath != "" {
+				_ = os.Remove(diskPath)
+			}
 
-	for _, item := range expiredList {
-		// 1. Remove physical file from disk
-		diskPath := item.filePath
-		if diskPath == "" {
-			diskPath = tc.resolveLocalPath(item.fileURL)
-		}
-		if diskPath != "" {
-			_ = os.Remove(diskPath)
-		}
-
-		// 2. Update message in DB ONLY if it has an associated message
-		if item.messageID != nil {
-			if item.channelID != nil {
-				var content string
-				var attBytes []byte
-				if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
-					var atts []models.Attachment
-					_ = json.Unmarshal(attBytes, &atts)
-					// Only update content if there were actual attachments to expire
-					if len(atts) > 0 || strings.Contains(content, "[") {
-						newContent := formatExpiredContent(content)
-						_, _ = tc.db.Pool.Exec(ctx, "UPDATE messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+			// 2. Update message in DB ONLY if it has an associated message
+			if item.messageID != nil {
+				if item.channelID != nil {
+					var content string
+					var attBytes []byte
+					if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
+						var atts []models.Attachment
+						_ = json.Unmarshal(attBytes, &atts)
+						// Only update content if there were actual attachments to expire
+						if len(atts) > 0 || strings.Contains(content, "[") {
+							newContent := formatExpiredContent(content)
+							_, _ = tc.db.Pool.Exec(ctx, "UPDATE messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+						}
 					}
-				}
-			} else if item.dmRoomID != nil {
-				var content string
-				var attBytes []byte
-				if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM dm_messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
-					var atts []models.Attachment
-					_ = json.Unmarshal(attBytes, &atts)
-					if len(atts) > 0 || strings.Contains(content, "[") {
-						newContent := formatExpiredContent(content)
-						_, _ = tc.db.Pool.Exec(ctx, "UPDATE dm_messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+				} else if item.dmRoomID != nil {
+					var content string
+					var attBytes []byte
+					if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM dm_messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
+						var atts []models.Attachment
+						_ = json.Unmarshal(attBytes, &atts)
+						if len(atts) > 0 || strings.Contains(content, "[") {
+							newContent := formatExpiredContent(content)
+							_, _ = tc.db.Pool.Exec(ctx, "UPDATE dm_messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+						}
 					}
-				}
-			} else if item.dmGroupID != nil {
-				var content string
-				var attBytes []byte
-				if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM dm_group_messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
-					var atts []models.Attachment
-					_ = json.Unmarshal(attBytes, &atts)
-					if len(atts) > 0 || strings.Contains(content, "[") {
-						newContent := formatExpiredContent(content)
-						_, _ = tc.db.Pool.Exec(ctx, "UPDATE dm_group_messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+				} else if item.dmGroupID != nil {
+					var content string
+					var attBytes []byte
+					if err := tc.db.Pool.QueryRow(ctx, "SELECT content, attachments FROM dm_group_messages WHERE id = $1", *item.messageID).Scan(&content, &attBytes); err == nil {
+						var atts []models.Attachment
+						_ = json.Unmarshal(attBytes, &atts)
+						if len(atts) > 0 || strings.Contains(content, "[") {
+							newContent := formatExpiredContent(content)
+							_, _ = tc.db.Pool.Exec(ctx, "UPDATE dm_group_messages SET attachments = '[]'::jsonb, content = $1 WHERE id = $2", newContent, *item.messageID)
+						}
 					}
 				}
 			}
-		}
 
-		// 3. Delete from bot_temp_files
-		_, _ = tc.db.Pool.Exec(ctx, "DELETE FROM bot_temp_files WHERE id = $1", item.id)
+			// 3. Delete from bot_temp_files
+			_, _ = tc.db.Pool.Exec(ctx, "DELETE FROM bot_temp_files WHERE id = $1", item.id)
+		}
 	}
 
 	// 4. File-system sweep: remove orphaned files in bot_temp modified more than 24h ago

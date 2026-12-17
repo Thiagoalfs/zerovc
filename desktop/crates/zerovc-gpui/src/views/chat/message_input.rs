@@ -155,6 +155,33 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
+fn filter_regular_files(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths.iter().filter(|p| p.is_file()).cloned().collect()
+}
+
+fn stage_paths_into(staged_files: &mut Vec<PathBuf>, paths: Vec<PathBuf>) -> Option<String> {
+    let mut error = None;
+    for path in paths {
+        if staged_files.len() >= MAX_STAGED_FILES {
+            error = Some(format!("Máximo de {MAX_STAGED_FILES} anexos por mensagem."));
+            break;
+        }
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
+                error = Some(format!(
+                    "{} excede o limite de 20 MB.",
+                    path_filename(&path)
+                ));
+            }
+            Ok(_) => staged_files.push(path),
+            Err(err) => {
+                error = Some(format!("Erro ao ler {}: {err}", path_filename(&path)));
+            }
+        }
+    }
+    error
+}
+
 fn caret_indicator() -> gpui::Div {
     div()
         .w(px(1.5))
@@ -430,27 +457,23 @@ impl MessageInputView {
     }
 
     fn stage_paths(&mut self, paths: Vec<PathBuf>) {
-        self.attachment_error = None;
-        for path in paths {
-            if self.staged_files.len() >= MAX_STAGED_FILES {
-                self.attachment_error =
-                    Some(format!("Máximo de {MAX_STAGED_FILES} anexos por mensagem."));
-                break;
-            }
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.len() > MAX_ATTACHMENT_BYTES => {
-                    self.attachment_error = Some(format!(
-                        "{} excede o limite de 20 MB.",
-                        path_filename(&path)
-                    ));
-                }
-                Ok(_) => self.staged_files.push(path),
-                Err(err) => {
-                    self.attachment_error =
-                        Some(format!("Erro ao ler {}: {err}", path_filename(&path)));
-                }
-            }
+        self.attachment_error = stage_paths_into(&mut self.staged_files, paths);
+    }
+
+    pub fn add_external_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let regular_files = filter_regular_files(paths);
+        if regular_files.is_empty() {
+            return;
         }
+        let access = self.composer_access(cx);
+        if !access.can_send || !access.can_attach {
+            self.attachment_error =
+                Some("Sem permissão para enviar arquivos neste canal.".to_string());
+            cx.notify();
+            return;
+        }
+        self.stage_paths(regular_files);
+        cx.notify();
     }
 
     fn try_paste_clipboard_image(&mut self, item: &ClipboardItem, can_attach: bool) -> bool {
@@ -1583,5 +1606,54 @@ impl Render for MessageInputView {
                         .child(text),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_regular_files_ignores_directories_and_missing_paths() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("zerovc-drop-test-{ts}"));
+        let sub_dir = root.join("nested-dir");
+        let file_path = root.join("sample.txt");
+        let missing_path = root.join("missing.txt");
+
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&file_path, b"hello").unwrap();
+
+        let filtered = filter_regular_files(&[sub_dir.clone(), file_path.clone(), missing_path]);
+        assert_eq!(filtered, vec![file_path]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stage_paths_into_enforces_max_staged_files_limit() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("zerovc-stage-test-{ts}"));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut paths = Vec::new();
+        for i in 0..=MAX_STAGED_FILES {
+            let p = root.join(format!("file-{i}.txt"));
+            std::fs::write(&p, b"ok").unwrap();
+            paths.push(p);
+        }
+
+        let mut staged = Vec::new();
+        let err = stage_paths_into(&mut staged, paths);
+        assert_eq!(staged.len(), MAX_STAGED_FILES);
+        assert!(err.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

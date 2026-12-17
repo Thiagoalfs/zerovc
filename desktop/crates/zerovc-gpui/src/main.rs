@@ -1,9 +1,11 @@
 #![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
 
 mod assets;
+mod autostart;
 mod bridge;
 mod dropdown;
 mod modals;
+mod notifications;
 pub mod permissions;
 mod theme;
 mod tray;
@@ -168,19 +170,7 @@ fn main() {
         start_background_monitor(media.event_sender(), monitor_state);
     }
 
-    let core_for_hydrate = Arc::clone(&core);
-    rt_handle.spawn(async move {
-        if core_for_hydrate.vault().has_token().await {
-            if let Err(err) = core_for_hydrate.hydrate().await {
-                tracing::warn!("Failed to restore session on startup: {err}");
-                if matches!(err, zerovc_core::api::ApiError::Http { status: 401, .. }) {
-                    if let Err(vault_err) = core_for_hydrate.vault().set_token(None).await {
-                        tracing::warn!("Failed to clear stale auth token: {vault_err}");
-                    }
-                }
-            }
-        }
-    });
+    let has_saved_token = rt.block_on(core.vault().has_token());
 
     let update_task =
         rt_handle.spawn(async { updater::check_for_update(env!("CARGO_PKG_VERSION")).await });
@@ -210,6 +200,7 @@ fn main() {
                 Arc::clone(&core),
                 Arc::clone(&media),
                 rt_handle.clone(),
+                has_saved_token,
                 cx,
             )
         });

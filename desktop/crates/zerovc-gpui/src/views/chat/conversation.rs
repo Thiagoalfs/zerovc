@@ -27,7 +27,7 @@ use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
 use crate::theme::{
     avatar_circle, handle_text_input_key_with_clipboard, icon_circle_button, resolve_media_url,
-    svg_icon, svg_icon_button, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
+    svg_icon, svg_icon_button, SmoothScroller, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
 };
 use crate::views::sidebar::MemberList;
 
@@ -528,7 +528,11 @@ pub struct ConversationView {
     member_list: Entity<MemberList>,
     composer: Entity<MessageInputView>,
     picker: Entity<EmojiGifPickerView>,
-    scroll_handle: ScrollHandle,
+    list_state: gpui::ListState,
+    list_active_key: Option<String>,
+    list_msg_ids: Vec<String>,
+    list_total_items: usize,
+    smooth_scroll: SmoothScroller,
     last_user_id: Option<String>,
     active_key: Option<String>,
     fetched_history: HashMap<String, Vec<Message>>,
@@ -664,7 +668,11 @@ impl ConversationView {
             member_list,
             composer,
             picker,
-            scroll_handle: ScrollHandle::new(),
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(1200.0)).measure_all(),
+            list_active_key: None,
+            list_msg_ids: Vec::new(),
+            list_total_items: 0,
+            smooth_scroll: SmoothScroller::default(),
             last_user_id: None,
             active_key: None,
             fetched_history: HashMap::new(),
@@ -826,26 +834,105 @@ impl ConversationView {
         self._typing_prune_task = Some(task);
     }
 
+    fn scroll_to_bottom(&mut self) {
+        self.smooth_scroll.cancel();
+        let count = self.list_state.item_count();
+        self.list_state.scroll_to(gpui::ListOffset {
+            item_ix: count,
+            offset_in_item: px(0.0),
+        });
+    }
+
+    fn sync_list_state(&mut self, key: &str, messages: &[Message], pending_count: usize) {
+        // Index 0 = top banner (loading/beginning), 1..=messages.len() = messages, rest = pending.
+        let total_items = 1 + messages.len() + pending_count;
+        let next_ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        if self.list_active_key.as_deref() != Some(key) {
+            self.list_active_key = Some(key.to_string());
+            self.list_msg_ids = next_ids;
+            self.list_total_items = total_items;
+            self.smooth_scroll.cancel();
+            self.list_state.reset(total_items);
+            return;
+        }
+
+        if total_items == self.list_total_items && next_ids == self.list_msg_ids {
+            return;
+        }
+
+        let prepended = self
+            .list_msg_ids
+            .first()
+            .and_then(|old_first| next_ids.iter().position(|id| id == old_first))
+            .unwrap_or(0);
+
+        if prepended > 0 {
+            self.list_state.splice(1..1, prepended);
+            let shifted_total = self.list_total_items + prepended;
+            if total_items > shifted_total {
+                self.list_state
+                    .splice(shifted_total..shifted_total, total_items - shifted_total);
+            } else if total_items < shifted_total {
+                self.list_state.splice(total_items..shifted_total, 0);
+            }
+        } else if next_ids.len() + 1 == self.list_msg_ids.len() {
+            // Single message deleted: splice out its exact row so remaining measured heights stay aligned.
+            if let Some(del_ix) = self
+                .list_msg_ids
+                .iter()
+                .enumerate()
+                .position(|(i, id)| next_ids.get(i) != Some(id))
+            {
+                self.list_state.splice(1 + del_ix..1 + del_ix + 1, 0);
+                let after_del = self.list_total_items - 1;
+                if total_items > after_del {
+                    self.list_state
+                        .splice(after_del..after_del, total_items - after_del);
+                } else if total_items < after_del {
+                    self.list_state.splice(total_items..after_del, 0);
+                }
+            } else {
+                self.list_state.reset(total_items);
+            }
+        } else if total_items > self.list_total_items
+            && next_ids.starts_with(&self.list_msg_ids)
+        {
+            self.list_state.splice(
+                self.list_total_items..self.list_total_items,
+                total_items - self.list_total_items,
+            );
+        } else if next_ids == self.list_msg_ids && total_items < self.list_total_items {
+            self.list_state.splice(total_items..self.list_total_items, 0);
+        } else {
+            self.list_state.reset(total_items);
+        }
+
+        self.list_msg_ids = next_ids;
+        self.list_total_items = total_items;
+    }
+
     fn is_near_bottom(&self) -> bool {
-        let max_y = f32::from(self.scroll_handle.max_offset().height);
-        let cur_y = f32::from(self.scroll_handle.offset().y);
-        // `offset().y` is 0 at top and `-max_offset().height` at bottom.
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
+        let cur_y = f32::from(self.list_state.scroll_px_offset_for_scrollbar().y);
+        // `y` is 0 at top and `-max_y` at bottom.
         (max_y + cur_y).max(0.0) <= 120.0
     }
 
     fn is_near_top(&self) -> bool {
-        let max_y = f32::from(self.scroll_handle.max_offset().height);
-        let cur_y = f32::from(self.scroll_handle.offset().y);
-        // `offset().y` is 0 at top and negative as the user scrolls down.
-        max_y > 0.0 && (-cur_y) <= 80.0
+        let count = self.list_state.item_count();
+        if count <= 1 {
+            return false;
+        }
+        if self.list_state.logical_scroll_top().item_ix <= 2 {
+            return true;
+        }
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
+        let scroll_y = -f32::from(self.list_state.scroll_px_offset_for_scrollbar().y);
+        max_y > 1.0 && scroll_y <= 120.0
     }
 
     fn maybe_load_more_at_top(&mut self, cx: &mut Context<Self>) {
-        if self.loading_history
-            || self.loading_more
-            || self.pending_prepend_anchor.is_some()
-            || !self.is_near_top()
-        {
+        if self.loading_history || self.loading_more || !self.is_near_top() {
             return;
         }
         let Some(target) = self.current_target(cx) else {
@@ -868,8 +955,8 @@ impl ConversationView {
         let Some((start_mouse_y, start_scroll_y)) = self.scrollbar_drag else {
             return;
         };
-        let max_y = f32::from(self.scroll_handle.max_offset().height);
-        let view_h = f32::from(self.scroll_handle.bounds().size.height);
+        let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
+        let view_h = f32::from(self.list_state.viewport_bounds().size.height);
         if max_y <= 1.0 || view_h <= 1.0 {
             return;
         }
@@ -880,8 +967,9 @@ impl ConversationView {
         let travel = (track_h - thumb_h).max(1.0);
         let dy = mouse_y - start_mouse_y;
         let next_scroll = (start_scroll_y + dy * (max_y / travel)).clamp(0.0, max_y);
-        self.scroll_handle
-            .set_offset(gpui::point(px(0.0), px(-next_scroll)));
+        self.smooth_scroll.cancel();
+        self.list_state
+            .set_offset_from_scrollbar(gpui::point(px(0.0), px(-next_scroll)));
         self.maybe_load_more_at_top(cx);
         cx.notify();
     }
@@ -989,7 +1077,7 @@ impl ConversationView {
                 }
                 self.load_messages_for_target(t, None, cx);
             }
-            self.scroll_handle.scroll_to_bottom();
+            self.scroll_to_bottom();
         } else if let Some(ref t) = target {
             let msgs = self.collect_messages(t, cx);
             self.sync_voice_players(&msgs, cx);
@@ -998,7 +1086,7 @@ impl ConversationView {
                 let should_scroll = self.is_near_bottom();
                 self.last_message_count = count;
                 if should_scroll {
-                    self.scroll_handle.scroll_to_bottom();
+                    self.scroll_to_bottom();
                 }
             }
         }
@@ -1273,10 +1361,6 @@ impl ConversationView {
                 }
                 match res {
                     Ok(Ok((msgs, reached))) => {
-                        let prev_max_y = f32::from(view.scroll_handle.max_offset().height);
-                        let prev_scroll_y =
-                            (-f32::from(view.scroll_handle.offset().y)).clamp(0.0, prev_max_y);
-                        let dist_from_bottom = (prev_max_y - prev_scroll_y).max(0.0);
                         let had_new_older = before.is_some() && !msgs.is_empty();
 
                         if !matches!(target, ConversationTarget::Channel { .. }) {
@@ -1299,15 +1383,19 @@ impl ConversationView {
                         if is_active {
                             let all_msgs = view.collect_messages(&target, cx);
                             view.sync_voice_players(&all_msgs, cx);
+                            let pending_count = view
+                                .pending_messages
+                                .iter()
+                                .filter(|p| p.channel_id == target.raw_id())
+                                .count();
+                            view.sync_list_state(&key, &all_msgs, pending_count);
                             if before.is_none() {
                                 view.last_message_count = all_msgs.len();
                                 view.pending_prepend_anchor = None;
-                                view.scroll_handle.scroll_to_bottom();
+                                view.scroll_to_bottom();
                             } else if had_new_older {
                                 view.last_message_count = all_msgs.len();
-                                // Preserve exact pixel distance from bottom once GPUI lays out prepended items
-                                view.pending_prepend_anchor =
-                                    Some((prev_max_y, dist_from_bottom, 8));
+                                view.pending_prepend_anchor = None;
                             }
                         }
                         view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
@@ -1335,9 +1423,10 @@ impl ConversationView {
         idx: usize,
         cx: &mut Context<Self>,
     ) {
-        // Child 0 is the "load-more" button when `oldest_msg_id.is_some()`.
+        // Index 0 is the top banner; messages start at index 1.
         let scroll_idx = idx + 1;
-        self.scroll_handle.scroll_to_item(scroll_idx);
+        self.smooth_scroll.cancel();
+        self.list_state.scroll_to_reveal_item(scroll_idx);
         self.highlighted_message_id = Some(target_id.clone());
         self._highlight_clear_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -2192,7 +2281,7 @@ impl ConversationView {
                         }
                         view.status_notice = None;
                         view.bridge.update(cx, |b, cx| b.refresh_snapshot(cx));
-                        view.scroll_handle.scroll_to_bottom();
+                        view.scroll_to_bottom();
                     }
                     Ok(Err(err)) => {
                         if let Some(pending) = view
@@ -2276,7 +2365,7 @@ impl ConversationView {
             status: PendingSendStatus::Sending,
             payload: payload.clone(),
         });
-        self.scroll_handle.scroll_to_bottom();
+        self.scroll_to_bottom();
         cx.notify();
         self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
     }
@@ -2309,7 +2398,7 @@ impl ConversationView {
             status: PendingSendStatus::Uploading { progress_pct: None },
             payload: payload.clone(),
         });
-        self.scroll_handle.scroll_to_bottom();
+        self.scroll_to_bottom();
         cx.notify();
         self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
     }
@@ -2342,7 +2431,7 @@ impl ConversationView {
             status: PendingSendStatus::Uploading { progress_pct: None },
             payload: payload.clone(),
         });
-        self.scroll_handle.scroll_to_bottom();
+        self.scroll_to_bottom();
         cx.notify();
         self.spawn_pending_send(local_id, target, payload, reply_to_id, cx);
     }
@@ -2457,7 +2546,17 @@ impl ConversationView {
                             .await
                     }
                 }
-                ConversationTarget::DmGroup { .. } => Ok(()),
+                ConversationTarget::DmGroup { group_id } => {
+                    if already_reacted {
+                        core.api()
+                            .remove_dm_group_reaction(&group_id, &message_id, &emoji)
+                            .await
+                    } else {
+                        core.api()
+                            .add_dm_group_reaction(&group_id, &message_id, &emoji)
+                            .await
+                    }
+                }
             }
             .map_err(|e| e.to_string())
         });
@@ -3556,27 +3655,7 @@ impl Render for ConversationView {
         let is_at_beginning = self.reached_beginning.contains(&target.key())
             || (!self.loading_history && messages.is_empty());
         let typing_names = self.resolve_typing_names(&target, cx);
-
-        if let Some((prev_max_y, dist_from_bottom, retries)) = self.pending_prepend_anchor {
-            let cur_max_y = f32::from(self.scroll_handle.max_offset().height);
-            if cur_max_y > prev_max_y + 1.0 {
-                let target_scroll_y = (cur_max_y - dist_from_bottom).clamp(0.0, cur_max_y);
-                self.scroll_handle
-                    .set_offset(gpui::point(px(0.0), px(-target_scroll_y)));
-                self.pending_prepend_anchor = None;
-            } else if retries > 0 {
-                self.pending_prepend_anchor = Some((prev_max_y, dist_from_bottom, retries - 1));
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(16))
-                        .await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-            } else {
-                self.pending_prepend_anchor = None;
-            }
-        }
+        self.pending_prepend_anchor = None;
 
         if self.pending_focus_inline_edit {
             self.pending_focus_inline_edit = false;
@@ -3909,7 +3988,7 @@ impl Render for ConversationView {
             });
         }
         let show_members_btn = !matches!(target, ConversationTarget::Dm { .. });
-        let reactions_enabled = !matches!(target, ConversationTarget::DmGroup { .. });
+        let reactions_enabled = true;
         let can_pin = !matches!(target, ConversationTarget::Channel { .. }) || can_manage_messages;
         let view_entity = cx.entity().clone();
         let search_focused = self.search_focus.is_focused(window);
@@ -3923,138 +4002,29 @@ impl Render for ConversationView {
             })
         };
 
-        // Build message list elements
-        let mut msg_elements = Vec::with_capacity(messages.len());
-        let mut prev_msg: Option<&Message> = None;
-        for (msg, (cached_blocks, preview_urls, cached_header_ts, cached_gutter_ts)) in
-            messages.iter().zip(cached_per_msg.into_iter())
-        {
-            let grouped = prev_msg.is_some_and(|prev| {
-                !prev.author_id.is_empty()
-                    && prev.author_id == msg.author_id
-                    && msg.reply_to.is_none()
-                    && super::time::is_within_grouping_window(
-                        &prev.created_at,
-                        &msg.created_at,
-                        300,
-                    )
-            });
-            prev_msg = Some(msg);
-
-            let voice_players: Vec<(String, Entity<VoiceNotePlayerView>)> = msg
-                .attachments
-                .iter()
-                .filter_map(|att| {
-                    self.voice_players
-                        .get(&att.url)
-                        .map(|e| (att.url.clone(), e.clone()))
-                })
-                .collect();
-
-            let mut video_players: Vec<(String, Entity<VideoPlayerView>)> = Vec::new();
-            for att in &msg.attachments {
-                if MessageItemView::is_video_attachment(att) {
-                    let key = if parse_e2ee_attachment(&att.url).is_some() {
-                        att.url.clone()
-                    } else {
-                        resolve_media_url(&base_url, &att.url)
-                    };
-                    if let Some(e) = self.video_players.get(&key) {
-                        video_players.push((key, e.clone()));
-                    }
-                }
-            }
-            if let Some(ref blocks) = cached_blocks {
-                for block in blocks.iter() {
-                    if let MessageBlock::Paragraph(segments) = block {
-                        for seg in segments {
-                            if let InlineSegment::InlineAttachmentUrl(raw_url) = seg {
-                                if classify_gif_or_video_url(raw_url)
-                                    == Some(MediaUrlKind::DirectVideo)
-                                {
-                                    let resolved = resolve_media_url(&base_url, raw_url);
-                                    if let Some(e) = self.video_players.get(&resolved) {
-                                        if !video_players.iter().any(|(k, _)| k == &resolved) {
-                                            video_players.push((resolved, e.clone()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            let is_speaking = speaking_ids.iter().any(|id| id == &msg.author_id);
-            let is_own = !current_user_id.is_empty() && msg.author_id == current_user_id;
-            let can_delete = is_own || can_manage_messages;
-            let author_role_color = mention_ctx
-                .users_by_key
-                .get(&msg.author_id.to_ascii_lowercase())
-                .and_then(|u| u.role_color);
-            let reply_author_role_color = msg.reply_to.as_ref().and_then(|r| {
-                mention_ctx
-                    .users_by_key
-                    .get(&r.author.id.to_ascii_lowercase())
-                    .and_then(|u| u.role_color)
-            });
-            let is_highlighted = self.highlighted_message_id.as_deref() == Some(msg.id.as_str());
-            let revealed_spoilers: HashSet<usize> = self
-                .revealed_spoilers
-                .iter()
-                .filter(|(mid, _)| mid == &msg.id)
-                .map(|(_, sid)| *sid)
-                .collect();
-            let link_previews: Vec<LinkPreview> = preview_urls
-                .into_iter()
-                .filter_map(|u| link_previews_snapshot.get(&u).and_then(|opt| opt.clone()))
-                .collect();
-
-            let inline_edit = self
-                .editing_message
-                .as_ref()
-                .filter(|(eid, _)| eid == &msg.id)
-                .map(|(_, draft)| InlineEditProps {
-                    draft: draft.clone(),
-                    focus_handle: self.inline_edit_focus.clone(),
-                    is_focused: self.inline_edit_focus.is_focused(window),
-                });
-            let show_quick_react =
-                self.quick_react_message_id.as_deref() == Some(msg.id.as_str());
-            let is_hovered = self.hovered_message_id.as_deref() == Some(msg.id.as_str());
-
-            msg_elements.push(MessageItemView {
-                message: msg.clone(),
-                current_user_id: current_user_id.clone(),
-                base_url: base_url.clone(),
-                custom_emojis: Rc::clone(&custom_emojis),
-                mention_ctx: Rc::clone(&mention_ctx),
-                author_role_color,
-                reply_author_role_color,
-                censor_usernames,
-                is_highlighted,
-                revealed_spoilers,
-                link_previews,
-                favorite_gif_urls: Rc::clone(&favorite_gif_urls),
-                key_request_feedback: key_request_feedback.get(&msg.id).cloned(),
-                can_pin,
-                can_delete,
-                is_speaking,
-                grouped_with_prev: grouped,
-                compact_density,
-                reactions_enabled,
-                show_quick_react,
-                is_hovered,
-                cached_blocks,
-                cached_header_ts: Some(cached_header_ts),
-                cached_gutter_ts: Some(cached_gutter_ts),
-                inline_edit,
-                voice_players,
-                video_players,
-                text_selection: Rc::clone(&self.text_selection),
-                on_action: Rc::clone(&on_action),
-            });
-        }
+        // Capture shared read-only state for the virtualized `gpui::list` closure so ONLY
+        // visible messages construct `MessageItemView`s on each frame.
+        let messages_rc = Rc::new(messages);
+        let cached_per_msg_rc = Rc::new(cached_per_msg);
+        let voice_players_map = Rc::new(self.voice_players.clone());
+        let video_players_map = Rc::new(self.video_players.clone());
+        let speaking_ids_rc = Rc::new(speaking_ids);
+        let revealed_spoilers_rc = Rc::new(self.revealed_spoilers.clone());
+        let link_previews_rc = Rc::new(link_previews_snapshot);
+        let key_request_feedback_rc = Rc::new(key_request_feedback);
+        let highlighted_message_id_rc = self.highlighted_message_id.clone();
+        let quick_react_message_id_rc = self.quick_react_message_id.clone();
+        let hovered_message_id_rc = self.hovered_message_id.clone();
+        let editing_message_rc = self.editing_message.clone();
+        let inline_edit_focus_rc = self.inline_edit_focus.clone();
+        let inline_edit_is_focused = self.inline_edit_focus.is_focused(window);
+        let text_selection_rc = Rc::clone(&self.text_selection);
+        let base_url_for_list = base_url.clone();
+        let current_user_id_for_list = current_user_id.clone();
+        let custom_emojis_for_list = Rc::clone(&custom_emojis);
+        let mention_ctx_for_list = Rc::clone(&mention_ctx);
+        let favorite_gif_urls_for_list = Rc::clone(&favorite_gif_urls);
+        let on_action_for_list = Rc::clone(&on_action);
 
         let current_channel_id = target.raw_id();
         let pending_author_name = current_user_opt
@@ -4261,7 +4231,7 @@ impl Render for ConversationView {
             })
             .collect();
 
-        let _has_messages = !messages.is_empty();
+        let _has_messages = !messages_rc.is_empty();
         let palette = crate::theme::active_palette();
         let is_guild_view = matches!(target, ConversationTarget::Channel { .. });
         let is_dm_group_view = matches!(target, ConversationTarget::DmGroup { .. });
@@ -4278,6 +4248,7 @@ impl Render for ConversationView {
             Vec::new()
         };
 
+        let brand = palette.brand;
         let mut chat_column = div()
             .relative()
             .flex_1()
@@ -4286,6 +4257,18 @@ impl Render for ConversationView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style
+                    .border_2()
+                    .border_color(rgba((brand << 8) | 0xcc))
+                    .bg(rgba((brand << 8) | 0x18))
+            })
+            .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, window, cx| {
+                this.composer.update(cx, |composer, cx| {
+                    composer.add_external_paths(paths.paths(), cx);
+                    composer.focus(window);
+                });
+            }))
             // Compact DM / Group calling banner ("Chamando...")
             .when(is_dm_calling, |el| {
                 el.child(
@@ -4658,8 +4641,249 @@ impl Render for ConversationView {
                         ),
                 )
             })
-            // 4. Scrollable Message List
-            .child(
+                    // 4. Virtualized Scrollable Message List
+            .child({
+                self.sync_list_state(&key, &messages_rc, pending_elements.len());
+                let loading_more_flag = self.loading_more;
+                let loading_history_flag = self.loading_history;
+                let is_channel_target = matches!(target, ConversationTarget::Channel { .. });
+                let pending_slots: Rc<RefCell<Vec<Option<gpui::AnyElement>>>> = Rc::new(
+                    RefCell::new(pending_elements.into_iter().map(Some).collect()),
+                );
+                let msg_count = messages_rc.len();
+                let list_state_clone = self.list_state.clone();
+
+                let list_el = gpui::list(list_state_clone, move |ix, _window, _cx| {
+                    if ix == 0 {
+                        if loading_more_flag {
+                            return div()
+                                .px(px(16.0))
+                                .py(px(10.0))
+                                .flex()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
+                                .child("Carregando mensagens anteriores...")
+                                .into_any_element();
+                        }
+                        if loading_history_flag
+                            && msg_count == 0
+                            && pending_slots.borrow().is_empty()
+                        {
+                            return div()
+                                .py(px(32.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
+                                .child("Carregando mensagens...")
+                                .into_any_element();
+                        }
+                        if is_at_beginning && !loading_history_flag {
+                            let clean_name = chat_name_for_banner.trim_start_matches('#').trim();
+                            let display_name = if is_channel_target {
+                                format!("#{clean_name}")
+                            } else {
+                                clean_name.to_string()
+                            };
+                            let subtitle = if is_channel_target {
+                                format!("Esse é o começo do chat #{clean_name}.")
+                            } else {
+                                format!("Esse é o começo do chat {clean_name}.")
+                            };
+                            return div()
+                                .px(px(20.0))
+                                .pt(px(20.0))
+                                .pb(px(16.0))
+                                .mb(px(8.0))
+                                .border_b_1()
+                                .border_color(rgba(crate::theme::active_palette().border_subtle))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .size(px(52.0))
+                                        .rounded_full()
+                                        .bg(rgb(crate::theme::active_palette().bg_elevated))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg_icon(
+                                            if is_channel_target {
+                                                "icons/hash.svg"
+                                            } else {
+                                                "icons/message-square.svg"
+                                            },
+                                            24.0,
+                                            rgb(crate::theme::active_palette().text_primary),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(crate::theme::active_palette().text_primary))
+                                        .child(display_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(rgb(crate::theme::active_palette().text_muted))
+                                        .child(subtitle),
+                                )
+                                .into_any_element();
+                        }
+                        return div().h(px(12.0)).into_any_element();
+                    }
+
+                    let msg_idx = ix - 1;
+                    if msg_idx < msg_count {
+                        let msg = &messages_rc[msg_idx];
+                        let (cached_blocks, preview_urls, cached_header_ts, cached_gutter_ts) =
+                            &cached_per_msg_rc[msg_idx];
+                        let grouped = msg_idx > 0 && {
+                            let prev = &messages_rc[msg_idx - 1];
+                            !prev.author_id.is_empty()
+                                && prev.author_id == msg.author_id
+                                && msg.reply_to.is_none()
+                                && super::time::is_within_grouping_window(
+                                    &prev.created_at,
+                                    &msg.created_at,
+                                    300,
+                                )
+                        };
+
+                        let voice_players: Vec<(String, Entity<VoiceNotePlayerView>)> = msg
+                            .attachments
+                            .iter()
+                            .filter_map(|att| {
+                                voice_players_map
+                                    .get(&att.url)
+                                    .map(|e| (att.url.clone(), e.clone()))
+                            })
+                            .collect();
+
+                        let mut video_players: Vec<(String, Entity<VideoPlayerView>)> = Vec::new();
+                        for att in &msg.attachments {
+                            if MessageItemView::is_video_attachment(att) {
+                                let vkey = if parse_e2ee_attachment(&att.url).is_some() {
+                                    att.url.clone()
+                                } else {
+                                    resolve_media_url(&base_url_for_list, &att.url)
+                                };
+                                if let Some(e) = video_players_map.get(&vkey) {
+                                    video_players.push((vkey, e.clone()));
+                                }
+                            }
+                        }
+                        if let Some(ref blocks) = cached_blocks {
+                            for block in blocks.iter() {
+                                if let MessageBlock::Paragraph(segments) = block {
+                                    for seg in segments {
+                                        if let InlineSegment::InlineAttachmentUrl(raw_url) = seg {
+                                            if classify_gif_or_video_url(raw_url)
+                                                == Some(MediaUrlKind::DirectVideo)
+                                            {
+                                                let resolved =
+                                                    resolve_media_url(&base_url_for_list, raw_url);
+                                                if let Some(e) = video_players_map.get(&resolved) {
+                                                    if !video_players
+                                                        .iter()
+                                                        .any(|(k, _)| k == &resolved)
+                                                    {
+                                                        video_players.push((resolved, e.clone()));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let is_speaking = speaking_ids_rc.iter().any(|id| id == &msg.author_id);
+                        let is_own = !current_user_id_for_list.is_empty()
+                            && msg.author_id == current_user_id_for_list;
+                        let can_delete = is_own || can_manage_messages;
+                        let author_role_color = mention_ctx_for_list
+                            .users_by_key
+                            .get(&msg.author_id.to_ascii_lowercase())
+                            .and_then(|u| u.role_color);
+                        let reply_author_role_color = msg.reply_to.as_ref().and_then(|r| {
+                            mention_ctx_for_list
+                                .users_by_key
+                                .get(&r.author.id.to_ascii_lowercase())
+                                .and_then(|u| u.role_color)
+                        });
+                        let is_highlighted =
+                            highlighted_message_id_rc.as_deref() == Some(msg.id.as_str());
+                        let revealed_spoilers: HashSet<usize> = revealed_spoilers_rc
+                            .iter()
+                            .filter(|(mid, _)| mid == &msg.id)
+                            .map(|(_, sid)| *sid)
+                            .collect();
+                        let link_previews: Vec<LinkPreview> = preview_urls
+                            .iter()
+                            .filter_map(|u| link_previews_rc.get(u).and_then(|opt| opt.clone()))
+                            .collect();
+                        let inline_edit = editing_message_rc
+                            .as_ref()
+                            .filter(|(eid, _)| eid == &msg.id)
+                            .map(|(_, draft)| InlineEditProps {
+                                draft: draft.clone(),
+                                focus_handle: inline_edit_focus_rc.clone(),
+                                is_focused: inline_edit_is_focused,
+                            });
+                        let show_quick_react =
+                            quick_react_message_id_rc.as_deref() == Some(msg.id.as_str());
+                        let is_hovered =
+                            hovered_message_id_rc.as_deref() == Some(msg.id.as_str());
+
+                        let item = MessageItemView {
+                            message: msg.clone(),
+                            current_user_id: current_user_id_for_list.clone(),
+                            base_url: base_url_for_list.clone(),
+                            custom_emojis: Rc::clone(&custom_emojis_for_list),
+                            mention_ctx: Rc::clone(&mention_ctx_for_list),
+                            author_role_color,
+                            reply_author_role_color,
+                            censor_usernames,
+                            is_highlighted,
+                            revealed_spoilers,
+                            link_previews,
+                            favorite_gif_urls: Rc::clone(&favorite_gif_urls_for_list),
+                            key_request_feedback: key_request_feedback_rc.get(&msg.id).cloned(),
+                            can_pin,
+                            can_delete,
+                            is_speaking,
+                            grouped_with_prev: grouped,
+                            compact_density,
+                            reactions_enabled,
+                            show_quick_react,
+                            is_hovered,
+                            cached_blocks: cached_blocks.clone(),
+                            cached_header_ts: Some(cached_header_ts.clone()),
+                            cached_gutter_ts: Some(cached_gutter_ts.clone()),
+                            inline_edit,
+                            voice_players,
+                            video_players,
+                            text_selection: Rc::clone(&text_selection_rc),
+                            on_action: Rc::clone(&on_action_for_list),
+                        };
+                        return item.into_any_element();
+                    }
+
+                    let pending_idx = msg_idx - msg_count;
+                    pending_slots
+                        .borrow_mut()
+                        .get_mut(pending_idx)
+                        .and_then(|slot| slot.take())
+                        .unwrap_or_else(|| div().into_any_element())
+                })
+                .size_full();
+
                 div()
                     .relative()
                     .flex_1()
@@ -4670,18 +4894,20 @@ impl Render for ConversationView {
                         div()
                             .id("conversation-messages-scroll")
                             .track_focus(&self.messages_focus)
-                            .track_scroll(&self.scroll_handle)
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
-                                this.maybe_load_more_at_top(cx);
-                                cx.notify();
+                            .size_full()
+                            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                                SmoothScroller::handle_list_wheel(
+                                    this,
+                                    ev,
+                                    window,
+                                    cx,
+                                    |s| &mut s.smooth_scroll,
+                                    |s| &s.list_state,
+                                    Some(Self::maybe_load_more_at_top),
+                                );
                             }))
-                            .py(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                                 let is_copy = (ev.keystroke.modifiers.control
                                     || ev.keystroke.modifiers.platform)
@@ -4717,101 +4943,12 @@ impl Render for ConversationView {
                                     this.text_selection.borrow_mut().dragging = false;
                                 }),
                             )
-                            .child({
-                                if self.loading_more {
-                                    div()
-                                        .px(px(16.0))
-                                        .py(px(10.0))
-                                        .flex()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(rgb(crate::theme::active_palette().text_muted))
-                                        .child("Carregando mensagens anteriores...")
-                                } else if is_at_beginning && !self.loading_history {
-                                    let is_channel =
-                                        matches!(target, ConversationTarget::Channel { .. });
-                                    let clean_name = chat_name_for_banner
-                                        .trim_start_matches('#')
-                                        .trim();
-                                    let display_name = if is_channel {
-                                        format!("#{clean_name}")
-                                    } else {
-                                        clean_name.to_string()
-                                    };
-                                    let subtitle = if is_channel {
-                                        format!("Esse é o começo do chat #{clean_name}.")
-                                    } else {
-                                        format!("Esse é o começo do chat {clean_name}.")
-                                    };
-                                    div()
-                                        .px(px(20.0))
-                                        .pt(px(20.0))
-                                        .pb(px(16.0))
-                                        .mb(px(8.0))
-                                        .border_b_1()
-                                        .border_color(rgba(crate::theme::active_palette().border_subtle))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .size(px(52.0))
-                                                .rounded_full()
-                                                .bg(rgb(crate::theme::active_palette().bg_elevated))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(svg_icon(
-                                                    if is_channel {
-                                                        "icons/hash.svg"
-                                                    } else {
-                                                        "icons/message-square.svg"
-                                                    },
-                                                    24.0,
-                                                    rgb(crate::theme::active_palette().text_primary),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xl()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(crate::theme::active_palette().text_primary))
-                                                .child(display_name),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(rgb(crate::theme::active_palette().text_muted))
-                                                .child(subtitle),
-                                        )
-                                } else {
-                                    div().h(px(0.0))
-                                }
-                            })
-                            .when(
-                                self.loading_history
-                                    && msg_elements.is_empty()
-                                    && pending_elements.is_empty(),
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .py(px(32.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(rgb(crate::theme::active_palette().text_muted))
-                                            .child("Carregando mensagens..."),
-                                    )
-                                },
-                            )
-                            .children(msg_elements)
-                            .children(pending_elements),
+                            .child(list_el),
                     )
                     .when_some(
                         {
-                            let max_y = f32::from(self.scroll_handle.max_offset().height);
-                            let view_h = f32::from(self.scroll_handle.bounds().size.height);
+                            let max_y = f32::from(self.list_state.max_offset_for_scrollbar().height);
+                            let view_h = f32::from(self.list_state.viewport_bounds().size.height);
                             if max_y <= 1.0 || view_h <= 1.0 {
                                 None
                             } else {
@@ -4819,10 +4956,13 @@ impl Render for ConversationView {
                                 let track_h = (view_h - pad * 2.0).max(1.0);
                                 let content_h = view_h + max_y;
                                 let thumb_h = ((view_h / content_h) * track_h).clamp(28.0, track_h);
-                                let scroll_y =
-                                    (-f32::from(self.scroll_handle.offset().y)).clamp(0.0, max_y);
+                                let scroll_y = (-f32::from(
+                                    self.list_state.scroll_px_offset_for_scrollbar().y,
+                                ))
+                                .clamp(0.0, max_y);
                                 let thumb_y = pad + (scroll_y / max_y) * (track_h - thumb_h);
-                                let origin_y = f32::from(self.scroll_handle.bounds().origin.y);
+                                let origin_y =
+                                    f32::from(self.list_state.viewport_bounds().origin.y);
                                 let is_active =
                                     self.scrollbar_drag.is_some() || self.scrollbar_hovered;
                                 Some(
@@ -4842,6 +4982,8 @@ impl Render for ConversationView {
                                             MouseButton::Left,
                                             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                                 cx.stop_propagation();
+                                                this.smooth_scroll.cancel();
+                                                this.list_state.scrollbar_drag_started();
                                                 let mouse_y = f32::from(ev.position.y);
                                                 let rel_y = mouse_y - origin_y;
                                                 let start_scroll = if rel_y >= thumb_y
@@ -4854,10 +4996,9 @@ impl Render for ConversationView {
                                                         / travel)
                                                         .clamp(0.0, 1.0);
                                                     let target_y = ratio * max_y;
-                                                    this.scroll_handle.set_offset(gpui::point(
-                                                        px(0.0),
-                                                        px(-target_y),
-                                                    ));
+                                                    this.list_state.set_offset_from_scrollbar(
+                                                        gpui::point(px(0.0), px(-target_y)),
+                                                    );
                                                     this.maybe_load_more_at_top(cx);
                                                     target_y
                                                 };
@@ -4883,8 +5024,8 @@ impl Render for ConversationView {
                             }
                         },
                         |el, sb| el.child(sb),
-                    ),
-            )
+                    )
+            })
             // 5. TypingIndicator
             .child(render_typing_indicator(&typing_names))
             // 6. Floating EmojiGifPickerView popover + click-outside backdrop
@@ -5564,6 +5705,7 @@ impl Render for ConversationView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     if this.scrollbar_drag.take().is_some() {
+                        this.list_state.scrollbar_drag_ended();
                         cx.notify();
                     }
                     if this.member_resizer_drag.take().is_some() {

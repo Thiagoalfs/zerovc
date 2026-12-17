@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.0.1"
 edition = "2021"
 authors = ["ZeroVC"]
 
@@ -29,10 +29,15 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 # Workaround: gpui 0.2.2 -> zed-async-tar 0.5.0-zed pulls xattr 0.2.3 which fails on Linux with libc 0.2.191 (missing ENOATTR).
 xattr = { path = "crates/xattr-shim" }
 
+# Keep line-level backtraces for workspace crates while stripping heavy DWARF debuginfo from dependencies.
+[profile.dev]
+debug = "line-tables-only"
+
 # GPUI, Taffy, cosmic-text, blade-graphics, and image decoding run 15-30x slower at opt-level=0.
 # Optimize dependencies in dev builds while keeping workspace crates fast to recompile.
 [profile.dev.package."*"]
 opt-level = 2
+debug = 0
 
 # Optimize zerovc-media pixel/audio loops (BGRA->I420, I420->RGBA, RNNoise) in dev builds too.
 [profile.dev.package.zerovc-media]

@@ -27,7 +27,8 @@ use crate::permissions::{
 use crate::theme::{
     avatar_accent, avatar_circle, avatar_uri_for_size, initials_for, pill_badge,
     render_interactive_vertical_scrollbar, resolve_media_url, status_color, status_label, svg_icon,
-    svg_icon_button, ThemePalette, VerticalScrollbarState, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
+    svg_icon_button, SmoothScroller, ThemePalette, VerticalScrollbarState, DND_RED, IDLE_YELLOW,
+    SPEAKING_GREEN,
 };
 
 // ============================================================================
@@ -264,6 +265,8 @@ pub struct ServerList {
     guild_positions: Vec<String>,
     hydrated_user_id: Option<String>,
     drag_over: Option<ServerDropTarget>,
+    scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScroller,
     _sync_task: Option<Task<()>>,
     _sub: Subscription,
 }
@@ -280,6 +283,8 @@ impl ServerList {
             guild_positions: Vec::new(),
             hydrated_user_id: None,
             drag_over: None,
+            scroll_handle: ScrollHandle::new(),
+            smooth_scroll: SmoothScroller::default(),
             _sync_task: None,
             _sub: sub,
         };
@@ -432,9 +437,10 @@ impl Render for ServerList {
 
         let mut list = div()
             .id("server-list-scroll")
+            .track_scroll(&self.scroll_handle)
             .w(px(72.0))
             .h_full()
-            .bg(rgb(palette.bg_darkest))
+            .bg(rgb(palette.bg_darker))
             .border_r_1()
             .border_color(rgba(palette.border_subtle))
             .py(px(12.0))
@@ -444,6 +450,17 @@ impl Render for ServerList {
             .gap(px(8.0))
             .pb(px(76.0))
             .overflow_y_scroll()
+            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                SmoothScroller::handle_wheel(
+                    this,
+                    ev,
+                    window,
+                    cx,
+                    |s| &mut s.smooth_scroll,
+                    |s| &s.scroll_handle,
+                    None,
+                );
+            }))
             .on_drop(cx.listener(|this, dragged: &DraggedGuild, _, cx| {
                 this.commit_drop(&dragged.guild_id, ServerDropTarget::Root, cx);
             }))
@@ -1286,6 +1303,7 @@ pub struct ChannelList {
     collapsed_categories: HashSet<String>,
     show_guild_menu: bool,
     scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScroller,
     scrollbar_state: VerticalScrollbarState,
     drag_over: Option<ChannelDropTarget>,
     _sub: Subscription,
@@ -1303,6 +1321,7 @@ impl ChannelList {
             collapsed_categories: HashSet::new(),
             show_guild_menu: false,
             scroll_handle: ScrollHandle::new(),
+            smooth_scroll: SmoothScroller::default(),
             scrollbar_state: VerticalScrollbarState::default(),
             drag_over: None,
             _sub: sub,
@@ -1638,7 +1657,17 @@ impl Render for ChannelList {
             .min_h_0()
             .pb(px(76.0))
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                SmoothScroller::handle_wheel(
+                    this,
+                    ev,
+                    window,
+                    cx,
+                    |s| &mut s.smooth_scroll,
+                    |s| &s.scroll_handle,
+                    None,
+                );
+            }))
             .when(can_manage_ch, |el| {
                 el.on_drop(cx.listener(|this, dragged: &DraggedChannel, _, cx| {
                     this.commit_channel_drop(dragged, ChannelDropTarget::Root { top: false }, cx);
@@ -2070,6 +2099,7 @@ impl Render for ChannelList {
                         .scrollbar_state
                         .apply_drag(&this.scroll_handle, f32::from(ev.position.y))
                 {
+                    this.smooth_scroll.cancel();
                     cx.notify();
                 }
             }))
@@ -2625,6 +2655,7 @@ impl UnifiedDmItem {
 pub struct DMChannelList {
     bridge: Entity<AppBridge>,
     scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScroller,
     scrollbar_state: VerticalScrollbarState,
     _sub: Subscription,
 }
@@ -2635,6 +2666,7 @@ impl DMChannelList {
         Self {
             bridge,
             scroll_handle: ScrollHandle::new(),
+            smooth_scroll: SmoothScroller::default(),
             scrollbar_state: VerticalScrollbarState::default(),
             _sub: sub,
         }
@@ -2764,7 +2796,17 @@ impl Render for DMChannelList {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                SmoothScroller::handle_wheel(
+                    this,
+                    ev,
+                    window,
+                    cx,
+                    |s| &mut s.smooth_scroll,
+                    |s| &s.scroll_handle,
+                    None,
+                );
+            }))
             .p(px(8.0))
             .pb(px(76.0))
             .flex()
@@ -3142,6 +3184,7 @@ impl Render for DMChannelList {
                         .scrollbar_state
                         .apply_drag(&this.scroll_handle, f32::from(ev.position.y))
                 {
+                    this.smooth_scroll.cancel();
                     cx.notify();
                 }
             }))
@@ -3185,6 +3228,7 @@ impl Render for DMChannelList {
 pub struct MemberList {
     bridge: Entity<AppBridge>,
     scroll_handle: ScrollHandle,
+    smooth_scroll: SmoothScroller,
     scrollbar_state: VerticalScrollbarState,
     _sub: Subscription,
 }
@@ -3195,6 +3239,7 @@ impl MemberList {
         Self {
             bridge,
             scroll_handle: ScrollHandle::new(),
+            smooth_scroll: SmoothScroller::default(),
             scrollbar_state: VerticalScrollbarState::default(),
             _sub: sub,
         }
@@ -3347,7 +3392,17 @@ impl MemberList {
             .px(px(10.0))
             .py(px(14.0))
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                SmoothScroller::handle_wheel(
+                    this,
+                    ev,
+                    window,
+                    cx,
+                    |s| &mut s.smooth_scroll,
+                    |s| &s.scroll_handle,
+                    None,
+                );
+            }))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -3392,6 +3447,7 @@ impl MemberList {
                         .scrollbar_state
                         .apply_drag(&this.scroll_handle, f32::from(ev.position.y))
                 {
+                    this.smooth_scroll.cancel();
                     cx.notify();
                 }
             }))
@@ -3559,7 +3615,17 @@ impl Render for MemberList {
             .px(px(10.0))
             .py(px(14.0))
             .overflow_y_scroll()
-            .on_scroll_wheel(cx.listener(|_, _, _, cx| cx.notify()))
+            .on_scroll_wheel(cx.listener(|this, ev, window, cx| {
+                SmoothScroller::handle_wheel(
+                    this,
+                    ev,
+                    window,
+                    cx,
+                    |s| &mut s.smooth_scroll,
+                    |s| &s.scroll_handle,
+                    None,
+                );
+            }))
             .flex()
             .flex_col()
             .gap(px(4.0));
@@ -3682,6 +3748,7 @@ impl Render for MemberList {
                         .scrollbar_state
                         .apply_drag(&this.scroll_handle, f32::from(ev.position.y))
                 {
+                    this.smooth_scroll.cancel();
                     cx.notify();
                 }
             }))

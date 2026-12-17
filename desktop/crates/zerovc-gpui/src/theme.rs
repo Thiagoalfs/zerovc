@@ -669,6 +669,305 @@ impl VerticalScrollbarState {
     }
 }
 
+/// Frame-rate independent smooth vertical scroller for GPUI `ScrollHandle` containers.
+/// Intercepts discrete mouse-wheel ticks (cancelling GPUI's instant jump) and eases
+/// exponentially toward the target offset using `cx.on_next_frame`.
+#[derive(Debug, Default)]
+pub struct SmoothScroller {
+    target_y: f32,
+    current_y: f32,
+    remaining_list_dy: f32,
+    animating: bool,
+    last_frame: Option<std::time::Instant>,
+}
+
+impl SmoothScroller {
+    pub fn cancel(&mut self) {
+        self.animating = false;
+        self.remaining_list_dy = 0.0;
+        self.last_frame = None;
+    }
+
+    pub fn step_list(&mut self, dt_secs: f32) -> (f32, bool) {
+        let alpha = 1.0 - (-16.0 * dt_secs.clamp(0.001, 0.05)).exp();
+        let step = self.remaining_list_dy * alpha;
+        self.remaining_list_dy -= step;
+        if self.remaining_list_dy.abs() < 0.5 {
+            let final_step = step + self.remaining_list_dy;
+            self.remaining_list_dy = 0.0;
+            self.animating = false;
+            self.last_frame = None;
+            (final_step, false)
+        } else {
+            (step, true)
+        }
+    }
+
+    pub fn handle_list_wheel<V: 'static>(
+        this: &mut V,
+        event: &gpui::ScrollWheelEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+        scroller_mut: fn(&mut V) -> &mut SmoothScroller,
+        list_ref: fn(&V) -> &gpui::ListState,
+        on_step: Option<fn(&mut V, &mut Context<V>)>,
+    ) {
+        // Must match GPUI List::paint's px(20.0) line height so undoing the instant jump is exact.
+        let delta_y = f32::from(event.delta.pixel_delta(px(20.0)).y);
+        if delta_y.abs() < 0.01 {
+            return;
+        }
+
+        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) && delta_y.abs() < 24.0 {
+            scroller_mut(this).cancel();
+            if let Some(cb) = on_step {
+                cb(this, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Undo GPUI List::paint's instant scroll (which moved by -delta_y), clamped to valid bounds
+        // so scroll_by never overshoots past item_count when List::paint already clamped at bottom/top.
+        let list = list_ref(this);
+        let max_y = f32::from(list.max_offset_for_scrollbar().height).max(0.0);
+        let cur_y = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).clamp(0.0, max_y);
+        let clamped_undo = delta_y.clamp(-cur_y, max_y - cur_y);
+        if clamped_undo.abs() > 0.01 {
+            list.scroll_by(px(clamped_undo));
+        }
+
+        let should_schedule = {
+            let scroller = scroller_mut(this);
+            scroller.remaining_list_dy += -delta_y;
+            if scroller.remaining_list_dy.abs() < 0.5 {
+                scroller.remaining_list_dy = 0.0;
+                scroller.animating = false;
+                scroller.last_frame = None;
+                false
+            } else {
+                let was_animating = scroller.animating;
+                scroller.animating = true;
+                if !was_animating {
+                    scroller.last_frame = Some(std::time::Instant::now());
+                }
+                !was_animating
+            }
+        };
+
+        if let Some(cb) = on_step {
+            cb(this, cx);
+        }
+        cx.notify();
+
+        if should_schedule {
+            Self::schedule_list_frame(window, cx, scroller_mut, list_ref, on_step);
+        }
+    }
+
+    fn schedule_list_frame<V: 'static>(
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+        scroller_mut: fn(&mut V) -> &mut SmoothScroller,
+        list_ref: fn(&V) -> &gpui::ListState,
+        on_step: Option<fn(&mut V, &mut Context<V>)>,
+    ) {
+        cx.on_next_frame(window, move |this, window, cx| {
+            let (step_dy, keep_going) = {
+                let scroller = scroller_mut(this);
+                if !scroller.animating {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let dt = scroller
+                    .last_frame
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(1.0 / 60.0);
+                scroller.last_frame = Some(now);
+                scroller.step_list(dt)
+            };
+
+            if step_dy.abs() > 0.001 {
+                let list = list_ref(this);
+                let max_y = f32::from(list.max_offset_for_scrollbar().height).max(0.0);
+                let cur_y = (-f32::from(list.scroll_px_offset_for_scrollbar().y)).clamp(0.0, max_y);
+                let clamped_step = step_dy.clamp(-cur_y, max_y - cur_y);
+                if clamped_step.abs() > 0.001 {
+                    list.scroll_by(px(clamped_step));
+                } else {
+                    scroller_mut(this).cancel();
+                    if let Some(cb) = on_step {
+                        cb(this, cx);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+            if let Some(cb) = on_step {
+                cb(this, cx);
+            }
+            cx.notify();
+
+            if keep_going {
+                Self::schedule_list_frame(window, cx, scroller_mut, list_ref, on_step);
+            }
+        });
+    }
+
+    pub fn step(&mut self, dt_secs: f32, max_y: f32) -> (f32, bool) {
+        let clamped_max = max_y.max(0.0);
+        self.target_y = self.target_y.clamp(-clamped_max, 0.0);
+        self.current_y = self.current_y.clamp(-clamped_max, 0.0);
+        // Exponential ease-out (~16/s -> crisp ~140ms settle across 60–240Hz displays).
+        let alpha = 1.0 - (-16.0 * dt_secs.clamp(0.001, 0.05)).exp();
+        self.current_y += (self.target_y - self.current_y) * alpha;
+        if (self.target_y - self.current_y).abs() < 0.5 {
+            self.current_y = self.target_y;
+            self.animating = false;
+            self.last_frame = None;
+            (self.current_y, false)
+        } else {
+            (self.current_y, true)
+        }
+    }
+
+    pub fn handle_wheel<V: 'static>(
+        this: &mut V,
+        event: &gpui::ScrollWheelEvent,
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+        scroller_mut: fn(&mut V) -> &mut SmoothScroller,
+        handle_ref: fn(&V) -> &ScrollHandle,
+        on_step: Option<fn(&mut V, &mut Context<V>)>,
+    ) {
+        let max_y = f32::from(handle_ref(this).max_offset().height).max(0.0);
+        if max_y <= 0.5 {
+            scroller_mut(this).cancel();
+            return;
+        }
+
+        let delta_y = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        if delta_y.abs() < 0.01 {
+            return;
+        }
+
+        // Precision trackpads already emit small per-frame pixel deltas; leave them direct.
+        if matches!(event.delta, gpui::ScrollDelta::Pixels(_)) && delta_y.abs() < 24.0 {
+            scroller_mut(this).cancel();
+            if let Some(cb) = on_step {
+                cb(this, cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // GPUI's built-in `overflow_y_scroll` listener runs in reverse Bubble order right
+        // before `.on_scroll_wheel`, so `offset().y` already includes `delta_y`.
+        let cur_offset = handle_ref(this).offset();
+        let after_y = f32::from(cur_offset.y);
+        let should_schedule = {
+            let scroller = scroller_mut(this);
+            if !scroller.animating {
+                let before_y = (after_y - delta_y).clamp(-max_y, 0.0);
+                scroller.current_y = before_y;
+                scroller.target_y = (before_y + delta_y).clamp(-max_y, 0.0);
+            } else {
+                scroller.target_y = (scroller.target_y + delta_y).clamp(-max_y, 0.0);
+            }
+
+            if (scroller.target_y - scroller.current_y).abs() < 0.5 {
+                scroller.current_y = scroller.target_y;
+                scroller.animating = false;
+                scroller.last_frame = None;
+                false
+            } else {
+                let was_animating = scroller.animating;
+                scroller.animating = true;
+                if !was_animating {
+                    scroller.last_frame = Some(std::time::Instant::now());
+                }
+                !was_animating
+            }
+        };
+
+        let restored_y = scroller_mut(this).current_y;
+        handle_ref(this).set_offset(gpui::point(cur_offset.x, px(restored_y)));
+        if let Some(cb) = on_step {
+            cb(this, cx);
+        }
+        cx.notify();
+
+        if should_schedule {
+            Self::schedule_frame(window, cx, scroller_mut, handle_ref, on_step);
+        }
+    }
+
+    fn schedule_frame<V: 'static>(
+        window: &mut gpui::Window,
+        cx: &mut Context<V>,
+        scroller_mut: fn(&mut V) -> &mut SmoothScroller,
+        handle_ref: fn(&V) -> &ScrollHandle,
+        on_step: Option<fn(&mut V, &mut Context<V>)>,
+    ) {
+        cx.on_next_frame(window, move |this, window, cx| {
+            let max_y = f32::from(handle_ref(this).max_offset().height).max(0.0);
+            let (next_y, keep_going) = {
+                let scroller = scroller_mut(this);
+                if !scroller.animating {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let dt = scroller
+                    .last_frame
+                    .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                    .unwrap_or(1.0 / 60.0);
+                scroller.last_frame = Some(now);
+                scroller.step(dt, max_y)
+            };
+
+            let cur_x = handle_ref(this).offset().x;
+            handle_ref(this).set_offset(gpui::point(cur_x, px(next_y)));
+            if let Some(cb) = on_step {
+                cb(this, cx);
+            }
+            cx.notify();
+
+            if keep_going {
+                Self::schedule_frame(window, cx, scroller_mut, handle_ref, on_step);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod smooth_scroll_tests {
+    use super::SmoothScroller;
+
+    #[test]
+    fn smooth_scroller_converges_and_clamps() {
+        let mut s = SmoothScroller {
+            target_y: -300.0,
+            current_y: 0.0,
+            remaining_list_dy: 0.0,
+            animating: true,
+            last_frame: None,
+        };
+        let mut frames = 0;
+        let mut last_y = 0.0;
+        while s.animating && frames < 120 {
+            let (y, keep) = s.step(1.0 / 60.0, 200.0);
+            assert!(y <= last_y);
+            assert!(y >= -200.0);
+            last_y = y;
+            frames += 1;
+            assert_eq!(keep, s.animating);
+        }
+        assert!(!s.animating);
+        assert!((last_y - (-200.0)).abs() < 0.01);
+        assert!(frames > 5 && frames < 60);
+    }
+}
+
 /// Interactive vertical scrollbar supporting click-to-jump and click-and-drag scrolling.
 /// Views using this should forward `on_mouse_move` (`state.apply_drag`) and `on_mouse_up` (`state.end_drag`)
 /// on their root container so dragging remains smooth even if the cursor leaves the 12px track.

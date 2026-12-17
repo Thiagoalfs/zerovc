@@ -156,12 +156,29 @@ func (h *FriendHandler) SendRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 2b. Check if forward friendship already exists
+	var existingStatus string
+	forwardQuery := `SELECT status FROM friendships WHERE user_id = $1 AND friend_id = $2`
+	err = h.db.Pool.QueryRow(r.Context(), forwardQuery, userID, target.ID).Scan(&existingStatus)
+	if err == nil {
+		if existingStatus == "accepted" {
+			http.Error(w, `{"error":"you are already friends with this user"}`, http.StatusBadRequest)
+			return
+		} else if existingStatus == "pending" {
+			http.Error(w, `{"error":"friend request already sent"}`, http.StatusBadRequest)
+			return
+		} else if existingStatus == "blocked" {
+			http.Error(w, `{"error":"não é possível enviar solicitação para este usuário"}`, http.StatusForbidden)
+			return
+		}
+	}
+
 	// 3. Insert friendship request
 	var friendship models.Friendship
 	insertQuery := `
 		INSERT INTO friendships (user_id, friend_id, status)
 		VALUES ($1, $2, 'pending')
-		ON CONFLICT (user_id, friend_id) DO UPDATE SET status = 'pending', updated_at = CURRENT_TIMESTAMP
+		ON CONFLICT (user_id, friend_id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP WHERE friendships.status = 'pending'
 		RETURNING id, user_id, friend_id, status, created_at, updated_at
 	`
 	err = h.db.Pool.QueryRow(r.Context(), insertQuery, userID, target.ID).Scan(

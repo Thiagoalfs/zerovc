@@ -149,7 +149,7 @@ func (h *UploadHandler) handleUpload(w http.ResponseWriter, r *http.Request, fol
 	maxSize := int64(20 << 20) // 20 MB padrão
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxSize)
-	if err := r.ParseMultipartForm(maxSize); err != nil {
+	if err := r.ParseMultipartForm(2 << 20); err != nil {
 		http.Error(w, `{"error":"O limite de arquivos é 20MB"}`, http.StatusRequestEntityTooLarge)
 		return
 	}

@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -122,6 +123,10 @@ func (h *RoleHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
 		req.Name = "Novo Cargo"
 	}
+	if strings.EqualFold(strings.TrimSpace(req.Name), "@everyone") {
+		http.Error(w, `{"error":"não é possível criar um cargo com o nome @everyone"}`, http.StatusBadRequest)
+		return
+	}
 	if req.Color == "" {
 		req.Color = "#5865F2"
 	}
@@ -138,13 +143,22 @@ func (h *RoleHandler) Create(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var newPos int
+	if err := h.db.Pool.QueryRow(r.Context(), "SELECT COALESCE(MAX(position), 0) + 1 FROM guild_roles WHERE guild_id = $1 AND name != '@everyone'", guildID).Scan(&newPos); err != nil {
+		http.Error(w, `{"error":"failed to compute role position"}`, http.StatusInternalServerError)
+		return
+	}
+	if !actorCtx.IsOwner && newPos <= actorCtx.MaxPos {
+		newPos = actorCtx.MaxPos + 1
+	}
+
 	var role models.Role
 	query := `
-		INSERT INTO guild_roles (guild_id, name, color, permissions, hoist, mentionable)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO guild_roles (guild_id, name, color, position, permissions, hoist, mentionable)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING id, guild_id, name, color, position, permissions, COALESCE(hoist, false), COALESCE(mentionable, false), created_at
 	`
-	err = h.db.Pool.QueryRow(r.Context(), query, guildID, req.Name, req.Color, req.Permissions, req.Hoist, req.Mentionable).Scan(
+	err = h.db.Pool.QueryRow(r.Context(), query, guildID, req.Name, req.Color, newPos, req.Permissions, req.Hoist, req.Mentionable).Scan(
 		&role.ID, &role.GuildID, &role.Name, &role.Color, &role.Position, &role.Permissions, &role.Hoist, &role.Mentionable, &role.CreatedAt,
 	)
 	if err != nil {
@@ -216,6 +230,9 @@ func (h *RoleHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Position = nil
+	} else if req.Name != nil && strings.EqualFold(strings.TrimSpace(*req.Name), "@everyone") {
+		http.Error(w, `{"error":"não é possível renomear um cargo para @everyone"}`, http.StatusBadRequest)
+		return
 	}
 
 	// If updating permissions, cannot grant PermAdministrator or unheld permissions if not owner/admin

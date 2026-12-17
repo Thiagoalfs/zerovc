@@ -309,6 +309,7 @@ pub struct SettingsModal {
 
     // Keybinds
     keybinds: HashMap<&'static str, String>,
+    ptt_enabled: bool,
     recording_shortcut: Option<&'static str>,
     keybinds_feedback: Option<String>,
 
@@ -353,12 +354,13 @@ impl Focusable for SettingsModal {
 
 impl SettingsModal {
     pub fn new(bridge: Entity<AppBridge>, cx: &mut Context<Self>) -> Self {
-        let (user_opt, core, streamer_cfg) = {
+        let (user_opt, core, streamer_cfg, ptt_enabled) = {
             let b = bridge.read(cx);
             (
                 b.snapshot.current_user.clone(),
                 Arc::clone(&b.core),
                 b.streamer_cfg.clone(),
+                b.ptt_enabled || b.snapshot.settings.input_mode == "ptt",
             )
         };
 
@@ -443,6 +445,7 @@ impl SettingsModal {
             game_name_focus: cx.focus_handle(),
             game_exe_focus: cx.focus_handle(),
             keybinds,
+            ptt_enabled,
             recording_shortcut: None,
             keybinds_feedback: None,
             current_device_id,
@@ -803,6 +806,20 @@ impl SettingsModal {
                 }
             });
         }));
+    }
+
+    fn set_ptt_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ptt_enabled = enabled;
+        self.bridge.update(cx, |b, cx| {
+            b.set_ptt_enabled(enabled, cx);
+        });
+        let mut next = self.current_settings(cx);
+        let target_mode = if enabled { "ptt" } else { "activity" };
+        if next.input_mode != target_mode {
+            next.input_mode = target_mode.to_string();
+            self.persist_settings(next, true, cx);
+        }
+        cx.notify();
     }
 
     fn load_sessions(&mut self, cx: &mut Context<Self>) {
@@ -1233,6 +1250,7 @@ impl SettingsModal {
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -2303,6 +2321,10 @@ impl SettingsModal {
                 &[(false, "Detecção de Voz (VAD)"), (true, "Push-to-Talk (PTT)")],
                 is_ptt,
                 |this, ptt, cx| {
+                    this.ptt_enabled = ptt;
+                    this.bridge.update(cx, |b, cx| {
+                        b.set_ptt_enabled(ptt, cx);
+                    });
                     let mut next = this.current_settings(cx);
                     next.input_mode = if ptt { "ptt" } else { "activity" }.to_string();
                     this.persist_settings(next, true, cx);
@@ -3270,6 +3292,7 @@ impl SettingsModal {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -3348,7 +3371,18 @@ impl SettingsModal {
                     .text_color(rgb(crate::theme::active_palette().text_muted))
                     .text_xs()
                     .child("Clique em um atalho para gravar uma nova combinação de teclas. Pressione Esc para cancelar a gravação."),
-            );
+            )
+            .child(Self::toggle_row(
+                "toggle-ptt-enabled",
+                "Ativar Push-to-Talk (PTT)",
+                "Mantém o microfone mutado até você pressionar e segurar a tecla PTT com o aplicativo em foco.",
+                self.ptt_enabled,
+                |this, cx| {
+                    let next = !this.ptt_enabled;
+                    this.set_ptt_enabled(next, cx);
+                },
+                cx,
+            ));
 
         if let Some(msg) = &self.keybinds_feedback {
             col = col.child(
@@ -3463,6 +3497,7 @@ impl SettingsModal {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -3515,6 +3550,9 @@ impl SettingsModal {
                 |this, cx| {
                     let mut next = this.current_settings(cx);
                     next.auto_start = !next.auto_start;
+                    if let Err(err) = crate::autostart::set_auto_start(next.auto_start) {
+                        tracing::warn!("Failed to update auto_start: {err}");
+                    }
                     this.persist_settings(next, false, cx);
                 },
                 cx,

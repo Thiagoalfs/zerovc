@@ -1449,6 +1449,39 @@ impl ApiClient {
         .await
     }
 
+    pub async fn add_dm_group_reaction(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(group_id)?;
+        let mid = encode_path_segment(message_id)?;
+        self.request_empty(
+            Method::POST,
+            &format!("/dm/groups/{gid}/messages/{mid}/reactions"),
+            Some(&json!({ "emoji": emoji })),
+        )
+        .await
+    }
+
+    pub async fn remove_dm_group_reaction(
+        &self,
+        group_id: &str,
+        message_id: &str,
+        emoji: &str,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(group_id)?;
+        let mid = encode_path_segment(message_id)?;
+        let encoded = encode_path_segment(emoji)?;
+        self.request_empty::<()>(
+            Method::DELETE,
+            &format!("/dm/groups/{gid}/messages/{mid}/reactions/{encoded}"),
+            None,
+        )
+        .await
+    }
+
     pub async fn toggle_dm_group_pin(
         &self,
         group_id: &str,

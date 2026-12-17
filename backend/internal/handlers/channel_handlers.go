@@ -695,17 +695,20 @@ func (h *ChannelHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 
 	var oldChannelID *uuid.UUID
 	var oldGuildID *uuid.UUID
+	var oldIsPrivate bool
 	var currChID uuid.UUID
 	var currGldID uuid.UUID
+	var currIsPrivate bool
 	errOld := h.db.Pool.QueryRow(r.Context(), `
-		SELECT vs.channel_id, c.guild_id
+		SELECT vs.channel_id, c.guild_id, c.is_private
 		FROM voice_sessions vs
 		JOIN channels c ON c.id = vs.channel_id
 		WHERE vs.user_id = $1
-	`, userID).Scan(&currChID, &currGldID)
+	`, userID).Scan(&currChID, &currGldID, &currIsPrivate)
 	if errOld == nil && currChID != channelID {
 		oldChannelID = &currChID
 		oldGuildID = &currGldID
+		oldIsPrivate = currIsPrivate
 	}
 
 	preserveServerState := oldGuildID != nil && *oldGuildID == guildID
@@ -744,7 +747,7 @@ func (h *ChannelHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if oldChannelID != nil && oldGuildID != nil {
-		h.hub.BroadcastToGuild(*oldGuildID, models.WSEvent{
+		broadcastChannelEvent(r.Context(), h.db, h.hub, *oldGuildID, *oldChannelID, oldIsPrivate, models.WSEvent{
 			Type: models.EventVoiceStateUpdate,
 			Data: map[string]any{
 				"action":     "leave",
@@ -754,7 +757,7 @@ func (h *ChannelHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, isPrivate, models.WSEvent{
 		Type: models.EventVoiceStateUpdate,
 		Data: map[string]any{
 			"action":  "join",
@@ -793,7 +796,8 @@ func (h *ChannelHandler) LeaveVoice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var guildID uuid.UUID
-	h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", channelID).Scan(&guildID)
+	var isPrivate bool
+	h.db.Pool.QueryRow(r.Context(), "SELECT guild_id, is_private FROM channels WHERE id = $1", channelID).Scan(&guildID, &isPrivate)
 
 	tag, err := h.db.Pool.Exec(r.Context(), "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id = $2", userID, channelID)
 	if err != nil {
@@ -802,7 +806,7 @@ func (h *ChannelHandler) LeaveVoice(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if tag.RowsAffected() > 0 && guildID != uuid.Nil {
-		h.hub.BroadcastToGuild(guildID, models.WSEvent{
+		broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, isPrivate, models.WSEvent{
 			Type: models.EventVoiceStateUpdate,
 			Data: map[string]any{
 				"action":     "leave",
@@ -843,7 +847,8 @@ func (h *ChannelHandler) UpdateVoiceState(w http.ResponseWriter, r *http.Request
 	}
 
 	var guildID uuid.UUID
-	h.db.Pool.QueryRow(r.Context(), "SELECT guild_id FROM channels WHERE id = $1", channelID).Scan(&guildID)
+	var isPrivate bool
+	h.db.Pool.QueryRow(r.Context(), "SELECT guild_id, is_private FROM channels WHERE id = $1", channelID).Scan(&guildID, &isPrivate)
 
 	var serverMuted, serverDeafened bool
 	if err := h.db.Pool.QueryRow(r.Context(), `
@@ -911,7 +916,7 @@ func (h *ChannelHandler) UpdateVoiceState(w http.ResponseWriter, r *http.Request
 	`, session.UserID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.BannerURL, &u.Bio, &u.Status, &u.CustomStatus)
 	session.User = u
 
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, isPrivate, models.WSEvent{
 		Type: models.EventVoiceStateUpdate,
 		Data: map[string]any{
 			"action":  "update",
@@ -953,12 +958,13 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 
 	var guildID uuid.UUID
 	var ownerID uuid.UUID
+	var srcPrivate bool
 	err = h.db.Pool.QueryRow(r.Context(), `
-		SELECT c.guild_id, g.owner_id 
+		SELECT c.guild_id, g.owner_id, c.is_private
 		FROM channels c 
 		JOIN guilds g ON g.id = c.guild_id 
 		WHERE c.id = $1
-	`, channelID).Scan(&guildID, &ownerID)
+	`, channelID).Scan(&guildID, &ownerID, &srcPrivate)
 	if err != nil {
 		http.Error(w, `{"error":"channel or guild not found"}`, http.StatusNotFound)
 		return
@@ -1050,29 +1056,18 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 			return
 		}
 
-		if isPrivate {
-			if !actorCtx.HasAdmin && !actorCtx.IsOwner {
-				actorHasAccess, err := canUserAccessChannel(r.Context(), h.db, guildID, targetChannelID, adminID)
-				if err != nil || !actorHasAccess {
-					http.Error(w, `{"error":"forbidden: você não tem acesso ao canal privado de destino"}`, http.StatusForbidden)
-					return
-				}
-			}
-
-			var hasAccess bool
-			privateCheckQuery := `
-				SELECT EXISTS(
-					SELECT 1 FROM guilds WHERE id = $1 AND owner_id = $2
-					UNION
-					SELECT 1 FROM channel_role_access cra
-					INNER JOIN guild_member_roles gmr ON gmr.role_id = cra.role_id
-					WHERE cra.channel_id = $3 AND gmr.guild_id = $1 AND gmr.user_id = $2
-				)
-			`
-			if err := h.db.Pool.QueryRow(r.Context(), privateCheckQuery, guildID, targetUserID, targetChannelID).Scan(&hasAccess); err != nil || !hasAccess {
-				http.Error(w, `{"error":"o membro não tem acesso a esse canal privado"}`, http.StatusForbidden)
+		if !actorCtx.HasAdmin && !actorCtx.IsOwner {
+			actorHasAccess, err := canUserAccessChannel(r.Context(), h.db, guildID, targetChannelID, adminID)
+			if err != nil || !actorHasAccess {
+				http.Error(w, `{"error":"forbidden: você não tem acesso ao canal de destino"}`, http.StatusForbidden)
 				return
 			}
+		}
+
+		targetHasAccess, err := canUserAccessChannel(r.Context(), h.db, guildID, targetChannelID, targetUserID)
+		if err != nil || !targetHasAccess {
+			http.Error(w, `{"error":"o membro não tem acesso a esse canal de destino"}`, http.StatusForbidden)
+			return
 		}
 
 		updateQuery := `
@@ -1097,7 +1092,7 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 		`, session.UserID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.BannerURL, &u.Bio, &u.Status, &u.CustomStatus)
 		session.User = u
 
-		h.hub.BroadcastToGuild(guildID, models.WSEvent{
+		moveEvent := models.WSEvent{
 			Type: models.EventVoiceStateUpdate,
 			Data: map[string]any{
 				"action":            "move",
@@ -1108,7 +1103,12 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 				"forced":            true,
 				"guild_id":          guildID,
 			},
-		})
+		}
+		if !channelHasViewRestrictions(r.Context(), h.db, guildID, channelID, srcPrivate) && !channelHasViewRestrictions(r.Context(), h.db, guildID, targetChannelID, isPrivate) {
+			h.hub.BroadcastToGuild(guildID, moveEvent)
+		} else {
+			broadcastVoiceMoveEvent(r.Context(), h.db, h.hub, guildID, channelID, targetChannelID, targetUserID, session, moveEvent)
+		}
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(session)
@@ -1117,7 +1117,7 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 
 	if req.Disconnect != nil && *req.Disconnect {
 		h.db.Pool.Exec(r.Context(), "DELETE FROM voice_sessions WHERE user_id = $1 AND channel_id = $2", targetUserID, channelID)
-		h.hub.BroadcastToGuild(guildID, models.WSEvent{
+		broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, srcPrivate, models.WSEvent{
 			Type: models.EventVoiceStateUpdate,
 			Data: map[string]any{
 				"action":     "leave",
@@ -1154,7 +1154,7 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 	`, session.UserID).Scan(&u.ID, &u.Username, &u.DisplayName, &u.AvatarURL, &u.BannerURL, &u.Bio, &u.Status, &u.CustomStatus)
 	session.User = u
 
-	h.hub.BroadcastToGuild(guildID, models.WSEvent{
+	broadcastChannelEvent(r.Context(), h.db, h.hub, guildID, channelID, srcPrivate, models.WSEvent{
 		Type: models.EventVoiceStateUpdate,
 		Data: map[string]any{
 			"action":  "update",
@@ -1165,6 +1165,77 @@ func (h *ChannelHandler) AdminUpdateVoiceState(w http.ResponseWriter, r *http.Re
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(session)
+}
+
+func broadcastVoiceMoveEvent(ctx context.Context, db *database.DB, hub *gateway.Hub, guildID, srcChannelID, targetChannelID, targetUserID uuid.UUID, session models.VoiceSession, moveEvent models.WSEvent) {
+	if hub == nil {
+		return
+	}
+	srcAllowed, errSrc := GetPrivateChannelAllowedUserIDs(ctx, db, guildID, srcChannelID)
+	targetAllowed, errTarget := GetPrivateChannelAllowedUserIDs(ctx, db, guildID, targetChannelID)
+	if errSrc != nil || errTarget != nil {
+		hub.BroadcastToUsers([]uuid.UUID{targetUserID}, moveEvent)
+		return
+	}
+
+	srcSet := make(map[uuid.UUID]struct{}, len(srcAllowed))
+	for _, uid := range srcAllowed {
+		srcSet[uid] = struct{}{}
+	}
+	targetSet := make(map[uuid.UUID]struct{}, len(targetAllowed))
+	for _, uid := range targetAllowed {
+		targetSet[uid] = struct{}{}
+	}
+
+	var moveUsers, srcOnlyUsers, targetOnlyUsers []uuid.UUID
+	moveSeen := make(map[uuid.UUID]struct{})
+	for _, uid := range targetAllowed {
+		if uid == targetUserID {
+			moveUsers = append(moveUsers, uid)
+			moveSeen[uid] = struct{}{}
+			continue
+		}
+		if _, inSrc := srcSet[uid]; inSrc {
+			moveUsers = append(moveUsers, uid)
+			moveSeen[uid] = struct{}{}
+		} else {
+			targetOnlyUsers = append(targetOnlyUsers, uid)
+		}
+	}
+	if _, ok := moveSeen[targetUserID]; !ok {
+		moveUsers = append(moveUsers, targetUserID)
+	}
+	for _, uid := range srcAllowed {
+		if uid == targetUserID {
+			continue
+		}
+		if _, inTarget := targetSet[uid]; !inTarget {
+			srcOnlyUsers = append(srcOnlyUsers, uid)
+		}
+	}
+
+	if len(moveUsers) > 0 {
+		hub.BroadcastToUsers(moveUsers, moveEvent)
+	}
+	if len(srcOnlyUsers) > 0 {
+		hub.BroadcastToUsers(srcOnlyUsers, models.WSEvent{
+			Type: models.EventVoiceStateUpdate,
+			Data: map[string]any{
+				"action":     "leave",
+				"channel_id": srcChannelID,
+				"user_id":    targetUserID,
+			},
+		})
+	}
+	if len(targetOnlyUsers) > 0 {
+		hub.BroadcastToUsers(targetOnlyUsers, models.WSEvent{
+			Type: models.EventVoiceStateUpdate,
+			Data: map[string]any{
+				"action":  "join",
+				"session": session,
+			},
+		})
+	}
 }
 
 type SetPermissionOverwriteRequest struct {

@@ -303,11 +303,7 @@ impl MediaBridge {
             tokio::spawn(async move {
                 let t_mic = Instant::now();
                 let src = NativeAudioSource::new(
-                    AudioSourceOptions {
-                        echo_cancellation: mic_cfg.echo_cancellation,
-                        noise_suppression: mic_cfg.mode == "webrtc" && mic_cfg.noise_suppression,
-                        auto_gain_control: mic_cfg.auto_gain_control,
-                    },
+                    mic_audio_source_options(&mic_cfg),
                     TARGET_SAMPLE_RATE,
                     1,
                     200,
@@ -734,12 +730,7 @@ impl MediaBridge {
 
         if let Some((room, audio_config, input_device_id)) = lazy_start {
             let src = NativeAudioSource::new(
-                AudioSourceOptions {
-                    echo_cancellation: audio_config.echo_cancellation,
-                    noise_suppression: audio_config.mode == "webrtc"
-                        && audio_config.noise_suppression,
-                    auto_gain_control: audio_config.auto_gain_control,
-                },
+                mic_audio_source_options(&audio_config),
                 TARGET_SAMPLE_RATE,
                 1,
                 200,
@@ -1815,6 +1806,14 @@ async fn emit_participants_snapshot(
     let _ = ev_tx.send(MediaEvent::ParticipantsChanged(list));
 }
 
+fn mic_audio_source_options(cfg: &AudioInputConfig) -> AudioSourceOptions {
+    AudioSourceOptions {
+        echo_cancellation: cfg.echo_cancellation,
+        noise_suppression: cfg.mode == "webrtc" && cfg.noise_suppression,
+        auto_gain_control: cfg.auto_gain_control,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1842,5 +1841,28 @@ mod tests {
         assert_eq!(opts.ratchet_window_size, 16);
         assert_eq!(opts.failure_tolerance, -1);
         assert_eq!(opts.key_ring_size, 16);
+    }
+
+    #[test]
+    fn test_mic_audio_source_options() {
+        let mut cfg = AudioInputConfig::default();
+        let opts = mic_audio_source_options(&cfg);
+        assert!(opts.echo_cancellation);
+        assert!(opts.auto_gain_control);
+        assert!(!opts.noise_suppression);
+
+        cfg.mode = "webrtc".to_string();
+        let webrtc_opts = mic_audio_source_options(&cfg);
+        assert!(webrtc_opts.noise_suppression);
+        assert!(webrtc_opts.echo_cancellation);
+        assert!(webrtc_opts.auto_gain_control);
+
+        cfg.echo_cancellation = false;
+        cfg.auto_gain_control = false;
+        cfg.noise_suppression = false;
+        let disabled = mic_audio_source_options(&cfg);
+        assert!(!disabled.echo_cancellation);
+        assert!(!disabled.auto_gain_control);
+        assert!(!disabled.noise_suppression);
     }
 }

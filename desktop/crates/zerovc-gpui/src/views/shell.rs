@@ -2,8 +2,9 @@
 use gpui::FontFallbacks;
 use gpui::{
     div, px, rgb, rgba, AnyElement, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window,
 };
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
@@ -29,6 +30,8 @@ use crate::views::sidebar::{ChannelList, DMChannelList, MemberList, ServerList, 
 use crate::views::titlebar::TitleBar;
 use crate::views::voice::{IncomingCallOverlay, VoiceFloatingPiP, VoiceStageView};
 
+const KEYBIND_PTT_KEY: &str = "zerovc_ptt_key";
+const KEYBIND_PTT_DEFAULT: &str = "Space";
 const KEYBIND_MUTE_KEY: &str = "zerovc_keybind_mute";
 const KEYBIND_MUTE_DEFAULT: &str = "Control+Shift+M";
 const KEYBIND_DEAFEN_KEY: &str = "zerovc_keybind_deafen";
@@ -43,8 +46,8 @@ enum VoiceKeybindAction {
     OpenScreenShare,
 }
 
-fn format_keystroke_combo(ev: &KeyDownEvent) -> Option<String> {
-    let key = ev.keystroke.key.as_str();
+fn format_keystroke_combo(keystroke: &Keystroke) -> Option<String> {
+    let key = keystroke.key.as_str();
     let lower = key.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
@@ -68,7 +71,7 @@ fn format_keystroke_combo(ev: &KeyDownEvent) -> Option<String> {
     }
 
     let mut parts: Vec<String> = Vec::new();
-    let mods = &ev.keystroke.modifiers;
+    let mods = &keystroke.modifiers;
     if mods.control || mods.platform {
         parts.push("Control".to_string());
     }
@@ -93,6 +96,35 @@ fn format_keystroke_combo(ev: &KeyDownEvent) -> Option<String> {
 
     parts.push(normalized_key);
     Some(parts.join("+"))
+}
+
+fn ptt_release_matches(keystroke: &Keystroke, ptt_kb_norm: &str) -> bool {
+    if let Some(combo) = format_keystroke_combo(keystroke) {
+        if normalize_combo(&combo) == ptt_kb_norm {
+            return true;
+        }
+    }
+    let lower = keystroke.key.to_ascii_lowercase();
+    let released_key = if lower == "space" || keystroke.key == " " {
+        "space".to_string()
+    } else {
+        lower
+    };
+    let base_key = ptt_kb_norm.rsplit('+').next().unwrap_or(ptt_kb_norm);
+    if released_key == base_key {
+        return true;
+    }
+    let is_ctrl_rel = matches!(
+        released_key.as_str(),
+        "control" | "lcontrol" | "rcontrol" | "platform"
+    );
+    let is_shift_rel = matches!(released_key.as_str(), "shift" | "lshift" | "rshift");
+    let is_alt_rel = matches!(released_key.as_str(), "alt" | "lalt" | "ralt");
+    ptt_kb_norm.split('+').any(|part| {
+        (part == "control" && is_ctrl_rel)
+            || (part == "shift" && is_shift_rel)
+            || (part == "alt" && is_alt_rel)
+    })
 }
 
 fn normalize_combo(combo: &str) -> String {
@@ -477,16 +509,34 @@ impl MainShell {
             )
     }
 
+    // shortcut: keybinds and PTT are in-app (window-focused) because Wayland restricts global X11 keyboard grabs without an XDG GlobalShortcuts portal.
     fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let Some(pressed) = format_keystroke_combo(&ev.keystroke) else {
+            return;
+        };
+        let pressed_norm = normalize_combo(&pressed);
+
+        if !ev.is_held {
+            let should_activate_ptt = {
+                let b = self.bridge.read(cx);
+                if b.is_voice_connected() && b.ptt_enabled {
+                    let ptt_kb =
+                        normalize_combo(&read_keybind(b, KEYBIND_PTT_KEY, KEYBIND_PTT_DEFAULT));
+                    pressed_norm == ptt_kb
+                } else {
+                    false
+                }
+            };
+            if should_activate_ptt {
+                self.bridge.update(cx, |b, cx| b.set_ptt_active(true, cx));
+                return;
+            }
+        }
+
         let mods = &ev.keystroke.modifiers;
         if !(mods.control || mods.alt || mods.shift || mods.platform) {
             return;
         }
-
-        let Some(pressed) = format_keystroke_combo(ev) else {
-            return;
-        };
-        let pressed_norm = normalize_combo(&pressed);
 
         let action = {
             let b = self.bridge.read(cx);
@@ -527,6 +577,22 @@ impl MainShell {
                 VoiceKeybindAction::ToggleDeafen => b.toggle_deafen(cx),
                 VoiceKeybindAction::OpenScreenShare => b.open_modal(ActiveModal::ScreenShare, cx),
             });
+        }
+    }
+
+    fn handle_key_up(&mut self, ev: &KeyUpEvent, cx: &mut Context<Self>) {
+        let should_release_ptt = {
+            let b = self.bridge.read(cx);
+            if b.ptt_active && b.is_voice_connected() {
+                let ptt_kb =
+                    normalize_combo(&read_keybind(b, KEYBIND_PTT_KEY, KEYBIND_PTT_DEFAULT));
+                ptt_release_matches(&ev.keystroke, &ptt_kb)
+            } else {
+                false
+            }
+        };
+        if should_release_ptt {
+            self.bridge.update(cx, |b, cx| b.set_ptt_active(false, cx));
         }
     }
 
@@ -707,6 +773,8 @@ impl Render for MainShell {
         let (
             palette,
             is_authenticated,
+            is_restoring_session,
+            restore_session_error,
             ws_connected,
             active_view,
             has_selected_guild,
@@ -722,6 +790,8 @@ impl Render for MainShell {
             (
                 b.palette(),
                 b.snapshot.current_user.is_some(),
+                b.is_restoring_session,
+                b.restore_session_error.clone(),
                 b.snapshot.ws_connected,
                 b.active_view.clone(),
                 b.selected_guild_id.is_some(),
@@ -742,6 +812,135 @@ impl Render for MainShell {
         };
 
         if !is_authenticated {
+            if is_restoring_session {
+                return div()
+                    .size_full()
+                    .bg(rgb(palette.bg_darkest))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.titlebar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .w(px(52.0))
+                                    .h(px(52.0))
+                                    .rounded(px(14.0))
+                                    .bg(rgb(palette.brand))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(rgb(palette.text_primary))
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("Z"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(palette.text_secondary))
+                                    .text_sm()
+                                    .child("Restaurando sessão..."),
+                            ),
+                    )
+                    .into_any_element();
+            }
+
+            if let Some(err_msg) = restore_session_error {
+                let bridge_retry = self.bridge.clone();
+                let bridge_reset = self.bridge.clone();
+                return div()
+                    .size_full()
+                    .bg(rgb(palette.bg_darkest))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(self.titlebar.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(420.0))
+                                    .p(px(28.0))
+                                    .rounded(px(12.0))
+                                    .bg(rgb(palette.bg_dark))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(palette.text_primary))
+                                            .text_lg()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child("Não foi possível reconectar"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(rgb(palette.text_muted))
+                                            .text_xs()
+                                            .child(err_msg),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("retry-restore-session-btn")
+                                            .w_full()
+                                            .h(px(40.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(palette.brand))
+                                            .hover(|s| s.bg(rgb(palette.brand_hover)))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(palette.text_primary))
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_click(move |_, _, cx| {
+                                                bridge_retry.update(cx, |b, cx| {
+                                                    b.retry_restore_session(cx);
+                                                });
+                                            })
+                                            .child("Tentar novamente"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reset-saved-session-btn")
+                                            .w_full()
+                                            .h(px(38.0))
+                                            .rounded(px(8.0))
+                                            .bg(rgb(palette.bg_darker))
+                                            .border_1()
+                                            .border_color(rgba(palette.border_subtle))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(rgb(palette.text_secondary))
+                                            .text_sm()
+                                            .on_click(move |_, _, cx| {
+                                                bridge_reset.update(cx, |b, cx| {
+                                                    b.reset_saved_session(cx);
+                                                });
+                                            })
+                                            .child("Entrar com outra conta"),
+                                    ),
+                            ),
+                    )
+                    .into_any_element();
+            }
+
             return div()
                 .size_full()
                 .bg(rgb(palette.bg_darkest))
@@ -888,6 +1087,9 @@ impl Render for MainShell {
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 this.handle_key_down(ev, cx);
+            }))
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                this.handle_key_up(ev, cx);
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 let Some((target, start_x, start_w)) = this.resizer_drag else {

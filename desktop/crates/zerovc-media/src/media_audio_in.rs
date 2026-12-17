@@ -15,6 +15,10 @@ pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const FRAME_SAMPLES: usize = DenoiseState::FRAME_SIZE; // 480 samples = 10ms @ 48kHz
 const FRAME_DURATION_MS: u64 = 10;
 const VAD_EMIT_INTERVAL_FRAMES: u32 = 3; // ~30ms UI meter cadence
+const AGC_TARGET_RMS: f32 = 0.125_892_54; // ~ -18 dBFS
+const AGC_MIN_GAIN: f32 = 0.25;
+const AGC_MAX_GAIN: f32 = 4.0;
+const AGC_MIN_ACTIVITY_RMS: f32 = 0.002; // ~ -54 dBFS floor to avoid boosting silence
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,6 +32,7 @@ pub struct AudioInputConfig {
     pub vad_sensitivity: f32,
     /// Hangover duration in milliseconds after speech ends
     pub vad_hangover: u64,
+    // shortcut: hardware/WebRTC AEC is delegated to AudioSourceOptions (no local far-end loopback DSP in cpal yet).
     pub echo_cancellation: bool,
     pub noise_suppression: bool,
     pub auto_gain_control: bool,
@@ -67,6 +72,19 @@ pub fn normalize_input_volume(volume: f32) -> f32 {
         return 1.0;
     }
     (volume / 100.0).clamp(0.0, 2.0)
+}
+
+/// Transparent below 0.85, smooth tanh knee into [-1.0, 1.0] above 0.85.
+#[inline]
+fn soft_clip(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let excess = (ax - 0.85) / 0.15;
+        let shaped = 0.85 + 0.15 * excess.tanh();
+        shaped.copysign(x).clamp(-1.0, 1.0)
+    }
 }
 
 /// 2nd-order Butterworth HighPass biquad filter (Direct Form II Transposed).
@@ -175,7 +193,7 @@ impl LinearResampler {
 }
 
 /// Stateful 48kHz mono DSP pipeline:
-/// HighPass (85Hz, Q=0.707) -> RNNoise (`nnnoiseless`) -> VAD Gate (hysteresis + hangover) -> Gain -> i16.
+/// HighPass (85Hz, Q=0.707) -> RNNoise (`nnnoiseless`) -> AGC -> VAD Gate (hysteresis + hangover) -> Gain -> i16.
 pub struct AudioDspPipeline {
     highpass: BiquadHighPass,
     denoise: Box<DenoiseState<'static>>,
@@ -183,6 +201,8 @@ pub struct AudioDspPipeline {
     is_gate_open: bool,
     ms_since_speech: u64,
     current_gate_gain: f32,
+    agc_rms: f32,
+    agc_gain: f32,
     open_alpha: f32,
     close_alpha: f32,
     rnnoise_in: [f32; FRAME_SAMPLES],
@@ -200,11 +220,41 @@ impl AudioDspPipeline {
             is_gate_open: false,
             ms_since_speech: 0,
             current_gate_gain: 0.0,
+            agc_rms: AGC_TARGET_RMS,
+            agc_gain: 1.0,
             open_alpha,
             close_alpha,
             rnnoise_in: [0.0; FRAME_SAMPLES],
             rnnoise_out: [0.0; FRAME_SAMPLES],
         }
+    }
+
+    fn update_agc_gain(&mut self, frame_rms: f32, enabled: bool) -> (f32, f32) {
+        if !enabled {
+            self.agc_gain = 1.0;
+            self.agc_rms = AGC_TARGET_RMS;
+            return (1.0, 1.0);
+        }
+        let prev_gain = self.agc_gain;
+        if frame_rms >= AGC_MIN_ACTIVITY_RMS {
+            let rms_alpha = if frame_rms > self.agc_rms { 0.25 } else { 0.08 };
+            self.agc_rms += (frame_rms - self.agc_rms) * rms_alpha;
+
+            let desired_gain =
+                (AGC_TARGET_RMS / self.agc_rms.max(1e-5)).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
+            // Attenuate fast on loud spikes, boost smoothly on quiet speech.
+            let gain_alpha = if desired_gain < self.agc_gain {
+                0.25
+            } else {
+                0.08
+            };
+            self.agc_gain += (desired_gain - self.agc_gain) * gain_alpha;
+            self.agc_gain = self.agc_gain.clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
+        } else {
+            // Relax toward unity during silence so background noise is not pumped up.
+            self.agc_gain += (1.0 - self.agc_gain) * 0.02;
+        }
+        (prev_gain, self.agc_gain)
     }
 
     /// Process exactly 480 mono 48kHz samples into `out_i16` and return the current `VadStatePayload`.
@@ -220,6 +270,8 @@ impl AudioDspPipeline {
             out_i16.fill(0);
             self.is_gate_open = false;
             self.current_gate_gain = 0.0;
+            self.agc_gain = 1.0;
+            self.agc_rms = AGC_TARGET_RMS;
             return VadStatePayload {
                 is_speaking: false,
                 volume: 0.0,
@@ -264,6 +316,8 @@ impl AudioDspPipeline {
         let meter_pct = (rms_db + 100.0).clamp(0.0, 100.0);
 
         let vol_gain = normalize_input_volume(volume_override.unwrap_or(config.volume));
+        let (agc_start, agc_end) = self.update_agc_gain(rms, config.auto_gain_control);
+        let agc_step = (agc_end - agc_start) / FRAME_SAMPLES as f32;
 
         if config.mode != "rnnoise_silero" {
             let is_speaking = rms_db > -52.0;
@@ -271,7 +325,8 @@ impl AudioDspPipeline {
             self.current_gate_gain = 1.0;
 
             for i in 0..FRAME_SAMPLES {
-                let scaled = (work[i] * vol_gain).clamp(-1.0, 1.0);
+                let agc_g = agc_start + agc_step * i as f32;
+                let scaled = soft_clip(work[i] * agc_g * vol_gain);
                 out_i16[i] = (scaled * 32767.0) as i16;
             }
 
@@ -328,7 +383,8 @@ impl AudioDspPipeline {
 
         for i in 0..FRAME_SAMPLES {
             self.current_gate_gain += (target_gate_gain - self.current_gate_gain) * alpha;
-            let scaled = (work[i] * self.current_gate_gain * vol_gain).clamp(-1.0, 1.0);
+            let agc_g = agc_start + agc_step * i as f32;
+            let scaled = soft_clip(work[i] * agc_g * self.current_gate_gain * vol_gain);
             out_i16[i] = (scaled * 32767.0) as i16;
         }
 
@@ -729,6 +785,7 @@ mod tests {
         let cfg = AudioInputConfig {
             mode: "none".to_string(),
             noise_suppression: false,
+            auto_gain_control: false,
             volume: 50.0,
             ..Default::default()
         };
@@ -751,5 +808,56 @@ mod tests {
         assert!(!st.is_speaking);
         assert!(!st.gate_open);
         assert!(out_muted.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn auto_gain_control_boosts_quiet_and_attenuates_loud_sine() {
+        let cfg = AudioInputConfig {
+            mode: "none".to_string(),
+            noise_suppression: false,
+            auto_gain_control: true,
+            volume: 100.0,
+            ..Default::default()
+        };
+
+        let make_sine = |amp: f32, frame_idx: usize| -> [f32; FRAME_SAMPLES] {
+            let mut buf = [0.0_f32; FRAME_SAMPLES];
+            let base = frame_idx * FRAME_SAMPLES;
+            for (i, s) in buf.iter_mut().enumerate() {
+                *s = amp * (2.0 * PI * 440.0 * (base + i) as f32 / 48_000.0).sin();
+            }
+            buf
+        };
+
+        // Quiet sine (amp 0.02 -> ~ -37 dBFS) should be boosted toward ~ -18 dBFS
+        let mut dsp_quiet = AudioDspPipeline::new();
+        let mut quiet_out = [0_i16; FRAME_SAMPLES];
+        for f in 0..50 {
+            let frame = make_sine(0.02, f);
+            dsp_quiet.process_frame(&frame, &cfg, None, false, &mut quiet_out);
+        }
+        let quiet_in_rms = 0.02 / 2.0_f32.sqrt();
+        let quiet_out_f32: Vec<f32> = quiet_out.iter().map(|&s| s as f32 / 32767.0).collect();
+        let quiet_out_rms = rms(&quiet_out_f32);
+        assert!(
+            quiet_out_rms > quiet_in_rms * 2.5,
+            "Expected AGC to boost quiet sine (>2.5x), in_rms={quiet_in_rms}, out_rms={quiet_out_rms}"
+        );
+
+        // Loud sine (amp 0.85 -> ~ -4.4 dBFS) should be attenuated toward ~ -18 dBFS without clipping
+        let mut dsp_loud = AudioDspPipeline::new();
+        let mut loud_out = [0_i16; FRAME_SAMPLES];
+        for f in 0..50 {
+            let frame = make_sine(0.85, f);
+            dsp_loud.process_frame(&frame, &cfg, None, false, &mut loud_out);
+        }
+        let loud_in_rms = 0.85 / 2.0_f32.sqrt();
+        let loud_out_f32: Vec<f32> = loud_out.iter().map(|&s| s as f32 / 32767.0).collect();
+        let loud_out_rms = rms(&loud_out_f32);
+        assert!(
+            loud_out_rms < loud_in_rms * 0.5,
+            "Expected AGC to attenuate loud sine (<0.5x), in_rms={loud_in_rms}, out_rms={loud_out_rms}"
+        );
+        assert!(loud_out.iter().all(|&s| s.abs() < i16::MAX));
     }
 }

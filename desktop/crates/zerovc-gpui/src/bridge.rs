@@ -20,6 +20,7 @@ use crate::theme::ThemePalette;
 use crate::tray::{TrayController, TrayVoiceState};
 
 pub const STREAMER_SETTINGS_KEY: &str = "zerovc_streamer_mode_settings";
+pub const PTT_ENABLED_KEY: &str = "zerovc_ptt_enabled";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamerModeConfig {
@@ -143,6 +144,13 @@ enum BridgeSignal {
     BlockedUsers(Vec<User>),
     RefreshFriendsRequested,
     PlaySound(zerovc_media::NotificationSound),
+    DesktopNotification {
+        title: String,
+        body: String,
+    },
+    SessionRestoreFinished {
+        error: Option<String>,
+    },
 }
 
 pub struct AppBridge {
@@ -163,12 +171,16 @@ pub struct AppBridge {
     pub update_error: Option<String>,
     pub update_status: Option<String>,
     pub is_loading_auth: bool,
+    pub is_restoring_session: bool,
+    pub restore_session_error: Option<String>,
     pub auth_error: Option<String>,
     pub voice_error: Option<String>,
     pub selected_guild_id: Option<String>,
     pub streamer_apps: Vec<String>,
     pub streamer_dismissed: bool,
     pub streamer_cfg: StreamerModeConfig,
+    pub ptt_enabled: bool,
+    pub ptt_active: bool,
     pub detected_activity: Option<DetectedActivity>,
     pub game_icon_cache: HashMap<String, Option<String>>,
     game_icon_inflight: HashSet<String>,
@@ -208,6 +220,7 @@ impl AppBridge {
         core: Arc<CoreEngine>,
         media: Arc<MediaBridge>,
         rt: tokio::runtime::Handle,
+        has_saved_token: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<BridgeSignal>();
@@ -219,6 +232,8 @@ impl AppBridge {
         let tx_media = tx.clone();
 
         rt.spawn(async move {
+            // Subscribe BEFORE reading initial snapshot so startup hydration events are never missed.
+            let mut core_rx = core_for_events.subscribe();
             let base = core_for_events.api().base_url().await;
             if tx_core.send(BridgeSignal::BaseUrl(base)).is_err() {
                 return;
@@ -234,7 +249,6 @@ impl AppBridge {
                 return;
             }
 
-            let mut core_rx = core_for_events.subscribe();
             loop {
                 match core_rx.recv().await {
                     Ok(ev) => {
@@ -242,6 +256,7 @@ impl AppBridge {
                         let is_friend_updated = matches!(ev, CoreEvent::FriendUpdated);
                         let snap = core_for_events.snapshot().await;
                         let sound_to_play = sound_for_core_event(&ev, &snap);
+                        let desktop_notif = desktop_notification_for_core_event(&ev, &snap);
                         if tx_core
                             .send(BridgeSignal::Snapshot {
                                 snap,
@@ -253,6 +268,9 @@ impl AppBridge {
                         }
                         if let Some(snd) = sound_to_play {
                             let _ = tx_core.send(BridgeSignal::PlaySound(snd));
+                        }
+                        if let Some((title, body)) = desktop_notif {
+                            let _ = tx_core.send(BridgeSignal::DesktopNotification { title, body });
                         }
                         // Only trigger friend refresh on FriendUpdated (never on Hydrated) to avoid loops.
                         if is_friend_updated
@@ -303,6 +321,28 @@ impl AppBridge {
             }
         });
 
+        if has_saved_token {
+            let core_for_restore = Arc::clone(&core);
+            let tx_restore = tx.clone();
+            rt.spawn(async move {
+                let error = match core_for_restore.hydrate().await {
+                    Ok(()) => None,
+                    Err(err) => {
+                        tracing::warn!("Failed to restore session on startup: {err}");
+                        if matches!(err, zerovc_core::api::ApiError::Http { status: 401, .. }) {
+                            if let Err(vault_err) = core_for_restore.vault().set_token(None).await {
+                                tracing::warn!("Failed to clear stale auth token: {vault_err}");
+                            }
+                            None
+                        } else {
+                            Some(err.to_string())
+                        }
+                    }
+                };
+                let _ = tx_restore.send(BridgeSignal::SessionRestoreFinished { error });
+            });
+        }
+
         cx.spawn(async move |this, cx| {
             while let Some(signal) = rx.recv().await {
                 let should_refresh_friends = matches!(signal, BridgeSignal::RefreshFriendsRequested);
@@ -321,6 +361,10 @@ impl AppBridge {
                                 if clear_friends_override {
                                     bridge.friends_override = None;
                                 }
+                                if snap.current_user.is_some() {
+                                    bridge.is_restoring_session = false;
+                                    bridge.restore_session_error = None;
+                                }
                                 bridge.apply_snapshot(snap);
                                 if let Some(det) = bridge.detected_activity.clone() {
                                     bridge.handle_detected_activity(Some(det), cx);
@@ -335,6 +379,13 @@ impl AppBridge {
                             BridgeSignal::RefreshFriendsRequested => {}
                             BridgeSignal::PlaySound(sound) => {
                                 bridge.play_sound(sound);
+                            }
+                            BridgeSignal::DesktopNotification { title, body } => {
+                                bridge.maybe_send_desktop_notification(&title, &body);
+                            }
+                            BridgeSignal::SessionRestoreFinished { error } => {
+                                bridge.is_restoring_session = false;
+                                bridge.restore_session_error = error;
                             }
                         }
                         if should_refresh_friends {
@@ -357,6 +408,13 @@ impl AppBridge {
             .flatten()
             .map(|v| StreamerModeConfig::from_value(&v))
             .unwrap_or_default();
+        let ptt_enabled = core
+            .store()
+            .get_setting(PTT_ENABLED_KEY)
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let bridge = Self {
             core,
@@ -376,12 +434,16 @@ impl AppBridge {
             update_error: None,
             update_status: None,
             is_loading_auth: false,
+            is_restoring_session: has_saved_token,
+            restore_session_error: None,
             auth_error: None,
             voice_error: None,
             selected_guild_id: None,
             streamer_apps: Vec::new(),
             streamer_dismissed: false,
             streamer_cfg,
+            ptt_enabled,
+            ptt_active: false,
             detected_activity: None,
             game_icon_cache: HashMap::new(),
             game_icon_inflight: HashSet::new(),
@@ -779,6 +841,24 @@ impl AppBridge {
             Some(raw_dev.to_string())
         };
         self.sound_player.play(sound, s.sound_volume, device_id);
+    }
+
+    pub fn maybe_send_desktop_notification(&self, title: &str, body: &str) {
+        if !self.snapshot.settings.notifications_desktop {
+            return;
+        }
+        let is_dnd = self
+            .snapshot
+            .current_user
+            .as_ref()
+            .is_some_and(|u| u.status == zerovc_core::types::UserStatus::Dnd);
+        if is_dnd {
+            return;
+        }
+        if self.is_streamer_mode() && self.streamer_cfg.disable_notifications {
+            return;
+        }
+        crate::notifications::send_desktop_notification(title, body);
     }
 
     pub fn ensure_game_icon_resolved(&mut self, game_name: &str, cx: &mut Context<Self>) {
@@ -1336,8 +1416,8 @@ impl AppBridge {
                             .delete_channel_message(&channel_id, &message_id)
                             .await
                             .map_err(|e| e.to_string())?;
-                        let _ = core.load_channel_messages(&channel_id, 50, None).await;
                     }
+                    core.remove_local_message(&channel_id, &message_id).await;
                     Ok::<_, String>(())
                 });
                 cx.spawn(async move |this, cx| match task.await {
@@ -1350,6 +1430,57 @@ impl AppBridge {
                 .detach();
             }
         }
+    }
+
+    pub fn retry_restore_session(&mut self, cx: &mut Context<Self>) {
+        if self.is_restoring_session {
+            return;
+        }
+        self.is_restoring_session = true;
+        self.restore_session_error = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            match core.hydrate().await {
+                Ok(()) => Ok(()),
+                Err(err) => {
+                    if matches!(err, zerovc_core::api::ApiError::Http { status: 401, .. }) {
+                        let _ = core.vault().set_token(None).await;
+                        Ok(())
+                    } else {
+                        Err(err.to_string())
+                    }
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_restoring_session = false;
+                match res {
+                    Ok(Ok(())) => bridge.restore_session_error = None,
+                    Ok(Err(err)) => bridge.restore_session_error = Some(err),
+                    Err(join_err) => {
+                        bridge.restore_session_error =
+                            Some(format!("Erro ao restaurar sessão: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reset_saved_session(&mut self, cx: &mut Context<Self>) {
+        self.is_restoring_session = false;
+        self.restore_session_error = None;
+        let core = Arc::clone(&self.core);
+        self.rt.spawn(async move {
+            let _ = core.vault().set_token(None).await;
+        });
+        cx.notify();
     }
 
     pub fn login_with_browser(&mut self, mode: Option<&'static str>, cx: &mut Context<Self>) {
@@ -1474,12 +1605,13 @@ impl AppBridge {
                 Some(settings.audio_output_device_id.clone())
             };
 
+            let e2ee_enabled = join_resp.e2ee_enabled.unwrap_or(false);
             if let Err(err) = media
                 .connect(
                     join_resp.livekit_url,
                     join_resp.token,
                     !is_muted,
-                    join_resp.e2ee_enabled.unwrap_or(false),
+                    e2ee_enabled,
                     audio_cfg,
                     in_dev,
                     out_dev,
@@ -1497,6 +1629,16 @@ impl AppBridge {
                 }
                 core.rollback_voice_join(&channel_id).await;
                 return Ok::<bool, String>(false);
+            }
+
+            if e2ee_enabled {
+                if let Some((key_bytes, epoch)) = core.derive_e2ee_call_key(&channel_id) {
+                    use base64::Engine as _;
+                    let key_b64 = base64::engine::general_purpose::STANDARD.encode(&key_bytes);
+                    if let Err(err) = media.set_e2ee_key(key_b64, Some(epoch as i32)).await {
+                        tracing::warn!("set_e2ee_key failed: {err}");
+                    }
+                }
             }
 
             if is_deafened {
@@ -1518,7 +1660,11 @@ impl AppBridge {
                     Ok(Ok(true)) => {
                         bridge.voice_error = None;
                         bridge.voice_joined_at = Some(std::time::Instant::now());
+                        bridge.ptt_active = false;
                         bridge.play_sound(zerovc_media::NotificationSound::JoinVoice);
+                        if bridge.ptt_enabled && !bridge.snapshot.voice_muted {
+                            bridge.apply_ptt_mute(true, cx);
+                        }
                     }
                     Ok(Ok(false)) => {}
                     Ok(Err(err)) => {
@@ -1553,6 +1699,7 @@ impl AppBridge {
         self.voice_connecting_channel_id = None;
         self.voice_fullscreen = false;
         self.voice_joined_at = None;
+        self.ptt_active = false;
         self.active_screen_sharers.clear();
         let dm_call_room_id = self.active_dm_call_room_id.take();
         if was_connected {
@@ -1653,6 +1800,57 @@ impl AppBridge {
         } else {
             zerovc_media::NotificationSound::Undeafen
         });
+        self.sync_tray_voice_state();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let _ = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.refresh_snapshot(cx);
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_ptt_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.ptt_enabled = enabled;
+        if !enabled {
+            self.ptt_active = false;
+        } else if self.is_voice_connected() && !self.snapshot.voice_muted {
+            self.apply_ptt_mute(true, cx);
+        }
+        let core = Arc::clone(&self.core);
+        self.rt.spawn(async move {
+            let _ = core.store().set_setting(PTT_ENABLED_KEY, &Value::Bool(enabled));
+        });
+        cx.notify();
+    }
+
+    pub fn set_ptt_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !self.is_voice_connected() {
+            self.ptt_active = false;
+            return;
+        }
+        if active && (!self.ptt_enabled || self.snapshot.voice_deafened) {
+            return;
+        }
+        if self.ptt_active == active {
+            return;
+        }
+        self.ptt_active = active;
+        self.apply_ptt_mute(!active, cx);
+    }
+
+    fn apply_ptt_mute(&mut self, next_muted: bool, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        let media = Arc::clone(&self.media);
+        let task = self.rt.spawn(async move {
+            let _ = media.set_muted(next_muted).await;
+            let _ = core
+                .update_voice_state(Some(next_muted), None, None)
+                .await;
+        });
+        self.snapshot.voice_muted = next_muted;
         self.sync_tray_voice_state();
         cx.notify();
 
@@ -2458,6 +2656,104 @@ impl AppBridge {
     }
 }
 
+fn is_message_mention(message: &Message, me: &User) -> bool {
+    let lower = message.content.to_ascii_lowercase();
+    let my_mention_id = format!("<@{}>", me.id);
+    let my_at_name = format!("@{}", me.username.to_ascii_lowercase());
+    lower.contains("@everyone")
+        || lower.contains("@here")
+        || message.content.contains(&my_mention_id)
+        || (!me.username.is_empty() && lower.contains(&my_at_name))
+}
+
+fn sender_display_name(user: &User) -> &str {
+    user.display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| user.username.trim())
+}
+
+fn truncate_notification_preview(content: &str, has_attachments: bool) -> String {
+    const MAX_PREVIEW_CHARS: usize = 120;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return if has_attachments {
+            "[Anexo]".to_string()
+        } else {
+            "Nova mensagem".to_string()
+        };
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn desktop_notification_for_core_event(
+    ev: &CoreEvent,
+    snap: &CoreSnapshot,
+) -> Option<(String, String)> {
+    let me = snap.current_user.as_ref()?;
+    let my_id = me.id.as_str();
+
+    match ev {
+        CoreEvent::MessageReceived { channel_id, message } => {
+            if message.author_id == my_id || !is_message_mention(message, me) {
+                return None;
+            }
+            let author = sender_display_name(&message.author);
+            let channel_name = snap
+                .guilds
+                .iter()
+                .flat_map(|g| g.channels.iter())
+                .find(|c| c.id == *channel_id)
+                .map(|c| c.name.as_str());
+            let title = match (author.is_empty(), channel_name) {
+                (false, Some(ch)) => format!("{author} em #{ch}"),
+                (false, None) => format!("{author} mencionou você"),
+                (true, Some(ch)) => format!("Menção em #{ch}"),
+                (true, None) => "Nova menção".to_string(),
+            };
+            let preview =
+                truncate_notification_preview(&message.content, !message.attachments.is_empty());
+            Some((title, preview))
+        }
+        CoreEvent::DmMessageReceived { message, .. } => {
+            if message.author_id == my_id {
+                return None;
+            }
+            let author = sender_display_name(&message.author);
+            let title = if author.is_empty() {
+                "Nova mensagem direta".to_string()
+            } else {
+                format!("DM de {author}")
+            };
+            let preview =
+                truncate_notification_preview(&message.content, !message.attachments.is_empty());
+            Some((title, preview))
+        }
+        CoreEvent::GroupMessageReceived { message, .. } => {
+            if message.author_id == my_id {
+                return None;
+            }
+            let author = sender_display_name(&message.author);
+            let title = if author.is_empty() {
+                "Nova mensagem em grupo".to_string()
+            } else {
+                format!("{author} (Grupo)")
+            };
+            let preview =
+                truncate_notification_preview(&message.content, !message.attachments.is_empty());
+            Some((title, preview))
+        }
+        _ => None,
+    }
+}
+
 fn sound_for_core_event(
     ev: &CoreEvent,
     snap: &CoreSnapshot,
@@ -2471,14 +2767,7 @@ fn sound_for_core_event(
             if message.author_id == my_id {
                 return None;
             }
-            let lower = message.content.to_ascii_lowercase();
-            let my_mention_id = format!("<@{my_id}>");
-            let my_at_name = format!("@{}", me.username.to_ascii_lowercase());
-            let is_mention = lower.contains("@everyone")
-                || lower.contains("@here")
-                || message.content.contains(&my_mention_id)
-                || (!me.username.is_empty() && lower.contains(&my_at_name));
-            Some(if is_mention {
+            Some(if is_message_mention(message, me) {
                 NotificationSound::Mention
             } else {
                 NotificationSound::Message
@@ -2511,5 +2800,24 @@ fn sound_for_core_event(
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_notification_preview;
+
+    #[test]
+    fn notification_preview_truncates_utf8_safely() {
+        let short = truncate_notification_preview("  olá mundo  ", false);
+        assert_eq!(short, "olá mundo");
+
+        let long_emoji = "😀".repeat(130);
+        let truncated = truncate_notification_preview(&long_emoji, false);
+        assert_eq!(truncated.chars().count(), 121);
+        assert!(truncated.ends_with('…'));
+
+        assert_eq!(truncate_notification_preview("   ", true), "[Anexo]");
+        assert_eq!(truncate_notification_preview("", false), "Nova mensagem");
     }
 }

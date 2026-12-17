@@ -98,9 +98,10 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 	db.execMigration(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS max_uses INT DEFAULT 0")
 	db.execMigration(ctx, "ALTER TABLE guild_invites ADD COLUMN IF NOT EXISTS expires_at TIMESTAMP WITH TIME ZONE")
 
-	// Ensure all usernames are lowercase and create unique index on LOWER(username)
+	// Ensure all usernames and emails are lowercase and create unique index on LOWER(username)
 	db.execMigration(ctx, "UPDATE users SET username = LOWER(username) WHERE username != LOWER(username)")
 	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))")
+	db.execMigration(ctx, "UPDATE users SET email = LOWER(email) WHERE email != LOWER(email)")
 
 	// Ensure email_verified column exists
 	db.execMigration(ctx, "ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN DEFAULT FALSE")
@@ -146,7 +147,32 @@ func (db *DB) AutoMigrate(ctx context.Context) error {
 		)
 	`)
 	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id)")
-	db.execMigration(ctx, "CREATE INDEX IF NOT EXISTS idx_user_sessions_token_hash ON user_sessions (token_hash)")
+	// Deduplicate any existing token_hash rows (keeping newest) and replace non-unique index if present
+	db.execMigration(ctx, `
+		DELETE FROM user_sessions a
+		USING (
+			SELECT id, ROW_NUMBER() OVER (PARTITION BY token_hash ORDER BY last_active_at DESC, created_at DESC, id DESC) AS rn
+			FROM user_sessions
+		) b
+		WHERE a.id = b.id AND b.rn > 1
+	`)
+	db.execMigration(ctx, `
+		DO $$
+		BEGIN
+			IF EXISTS (
+				SELECT 1
+				FROM pg_class c
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				JOIN pg_index i ON i.indexrelid = c.oid
+				WHERE n.nspname = current_schema()
+				  AND c.relname = 'idx_user_sessions_token_hash'
+				  AND NOT i.indisunique
+			) THEN
+				EXECUTE 'DROP INDEX IF EXISTS idx_user_sessions_token_hash';
+			END IF;
+		END $$;
+	`)
+	db.execMigration(ctx, "CREATE UNIQUE INDEX IF NOT EXISTS idx_user_sessions_token_hash ON user_sessions (token_hash)")
 	// Ensure all dm_groups have a valid owner who is a member of that group
 	db.execMigration(ctx, `
 		UPDATE dm_groups g

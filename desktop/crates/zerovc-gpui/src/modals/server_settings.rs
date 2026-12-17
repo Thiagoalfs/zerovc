@@ -2220,6 +2220,7 @@ impl ServerSettingsModal {
 
         let left_col = div()
             .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -3245,6 +3246,7 @@ impl ServerSettingsModal {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -3290,6 +3292,7 @@ impl ServerSettingsModal {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
@@ -3401,6 +3404,7 @@ impl ServerSettingsModal {
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))

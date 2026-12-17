@@ -1958,6 +1958,7 @@ func (h *E2EEHandler) verifyAndResolveConversationType(ctx context.Context, conv
 	return "", false
 }
 
+// shortcut: plaintext room-key bridge kept until desktop GPUI client supports Olm to-device key exchange; remove e2ee_room_keys once GPUI migrates
 // SaveRoomKey handles POST /api/e2ee/room-keys
 func (h *E2EEHandler) SaveRoomKey(w http.ResponseWriter, r *http.Request) {
 	userID, ok := auth.GetUserIDFromContext(r.Context())
@@ -2002,9 +2003,7 @@ func (h *E2EEHandler) SaveRoomKey(w http.ResponseWriter, r *http.Request) {
 	query := `
 		INSERT INTO e2ee_room_keys (conversation_type, conversation_id, session_id, session_key, sender_device_id, epoch, created_by)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
-		ON CONFLICT (conversation_id, session_id) DO UPDATE SET
-			session_key = EXCLUDED.session_key,
-			epoch = GREATEST(e2ee_room_keys.epoch, EXCLUDED.epoch)
+		ON CONFLICT (conversation_id, session_id) DO NOTHING
 	`
 	_, err := h.db.Pool.Exec(ctx, query, req.ConversationType, req.ConversationID, req.SessionID, req.SessionKey, req.SenderDeviceID, req.Epoch, userID)
 	if err != nil {
@@ -2052,9 +2051,7 @@ func (h *E2EEHandler) SaveRoomKeysBatch(w http.ResponseWriter, r *http.Request) 
 		query := `
 			INSERT INTO e2ee_room_keys (conversation_type, conversation_id, session_id, session_key, sender_device_id, epoch, created_by)
 			VALUES ($1, $2, $3, $4, $5, $6, $7)
-			ON CONFLICT (conversation_id, session_id) DO UPDATE SET
-				session_key = EXCLUDED.session_key,
-				epoch = GREATEST(e2ee_room_keys.epoch, EXCLUDED.epoch)
+			ON CONFLICT (conversation_id, session_id) DO NOTHING
 		`
 		if _, err := h.db.Pool.Exec(ctx, query, resolvedType, k.ConversationID, k.SessionID, k.SessionKey, k.SenderDeviceID, k.Epoch, userID); err == nil {
 			savedCount++
@@ -2077,27 +2074,59 @@ func (h *E2EEHandler) GetMyRoomKeys(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	// Resolve accessible guild channels using canonical canUserAccessChannel (handles overwrites & private channels)
+	// Resolve accessible guild channels in memory (batch load guilds, roles, and overwrites)
 	accessibleChannelIDs := make([]uuid.UUID, 0)
-	chRows, chErr := h.db.Pool.Query(ctx, `
-		SELECT c.id, c.guild_id
-		FROM channels c
-		INNER JOIN guild_members gm ON gm.guild_id = c.guild_id
+	var guildIDs []uuid.UUID
+	ownerByGuild := make(map[uuid.UUID]uuid.UUID)
+	if gRows, gErr := h.db.Pool.Query(ctx, `
+		SELECT g.id, g.owner_id
+		FROM guilds g
+		INNER JOIN guild_members gm ON gm.guild_id = g.id
 		WHERE gm.user_id = $1
-	`, userID)
-	if chErr == nil {
-		type chPair struct{ id, guildID uuid.UUID }
-		var pairs []chPair
-		for chRows.Next() {
-			var p chPair
-			if chRows.Scan(&p.id, &p.guildID) == nil {
-				pairs = append(pairs, p)
+	`, userID); gErr == nil {
+		for gRows.Next() {
+			var gID, ownerID uuid.UUID
+			if gRows.Scan(&gID, &ownerID) == nil {
+				guildIDs = append(guildIDs, gID)
+				ownerByGuild[gID] = ownerID
 			}
 		}
-		chRows.Close()
-		for _, p := range pairs {
-			if canAccess, err := canUserAccessChannel(ctx, h.db, p.guildID, p.id, userID); err == nil && canAccess {
-				accessibleChannelIDs = append(accessibleChannelIDs, p.id)
+		gRows.Close()
+	}
+
+	if len(guildIDs) > 0 {
+		rolesByGuild, userRolesByGuild, rolesErr := loadGuildsUserRoles(ctx, h.db, guildIDs, userID)
+		roleAccess, overwrites, owErr := loadChannelAccessAndOverwrites(ctx, h.db, guildIDs)
+		if rolesErr == nil && owErr == nil {
+			if chRows, chErr := h.db.Pool.Query(ctx, `
+				SELECT id, guild_id, is_private, category_id
+				FROM channels
+				WHERE guild_id = ANY($1)
+			`, guildIDs); chErr == nil {
+				for chRows.Next() {
+					var chID, guildID uuid.UUID
+					var isPrivate bool
+					var catID *uuid.UUID
+					if chRows.Scan(&chID, &guildID, &isPrivate, &catID) != nil {
+						continue
+					}
+					roleIdx := rolesByGuild[guildID]
+					if roleIdx == nil {
+						roleIdx = &guildRoleIndex{}
+					}
+					var catOW map[uuid.UUID]roleOverwrite
+					if catID != nil {
+						catOW = overwrites[*catID]
+					}
+					if canUserViewChannelInMemory(
+						userID, ownerByGuild[guildID], roleIdx.EveryoneRoleID, roleIdx.EveryonePerms,
+						userRolesByGuild[guildID], roleIdx.RolePerms, isPrivate,
+						roleAccess[chID], catOW, overwrites[chID],
+					) {
+						accessibleChannelIDs = append(accessibleChannelIDs, chID)
+					}
+				}
+				chRows.Close()
 			}
 		}
 	}
@@ -2116,7 +2145,7 @@ func (h *E2EEHandler) GetMyRoomKeys(w http.ResponseWriter, r *http.Request) {
 		) OR (
 			rk.conversation_type = 'channel' AND rk.conversation_id = ANY($2)
 		)
-		ORDER BY rk.created_at ASC
+		ORDER BY rk.created_at DESC
 		LIMIT 500
 	`
 

@@ -117,8 +117,12 @@ impl WsEvent {
             "DM_MESSAGE_CREATE" => parse_or_unknown(event_type, data, Self::DmMessageCreate),
             "DM_MESSAGE_UPDATE" => parse_or_unknown(event_type, data, Self::DmMessageUpdate),
             "DM_MESSAGE_DELETE" => Self::DmMessageDelete(data),
-            "DM_REACTION_ADD" => Self::DmReactionAdd(data),
-            "DM_REACTION_REMOVE" => Self::DmReactionRemove(data),
+            "DM_REACTION_ADD" | "GROUP_REACTION_ADD" | "DM_GROUP_REACTION_ADD" => {
+                Self::DmReactionAdd(data)
+            }
+            "DM_REACTION_REMOVE" | "GROUP_REACTION_REMOVE" | "DM_GROUP_REACTION_REMOVE" => {
+                Self::DmReactionRemove(data)
+            }
             "GROUP_MESSAGE_CREATE" => parse_or_unknown(event_type, data, Self::GroupMessageCreate),
             "GROUP_MESSAGE_UPDATE" => parse_or_unknown(event_type, data, Self::GroupMessageUpdate),
             "GROUP_MESSAGE_DELETE" => Self::GroupMessageDelete(data),
@@ -423,4 +427,29 @@ fn backoff_delay(attempts: u32) -> Duration {
         250
     };
     Duration::from_millis(base_ms + jitter_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_group_reaction_ws_events() {
+        let add = WsEvent::parse_line(
+            r#"{"type":"GROUP_REACTION_ADD","data":{"message_id":"m1","group_id":"g1","user_id":"u1","emoji":"🔥"}}"#,
+        );
+        match add {
+            Some(WsEvent::DmReactionAdd(data)) => {
+                assert_eq!(data.get("group_id").and_then(|v| v.as_str()), Some("g1"));
+                assert_eq!(data.get("message_id").and_then(|v| v.as_str()), Some("m1"));
+                assert_eq!(data.get("emoji").and_then(|v| v.as_str()), Some("🔥"));
+            }
+            other => panic!("expected DmReactionAdd, got {other:?}"),
+        }
+
+        let remove = WsEvent::parse_line(
+            r#"{"type":"GROUP_REACTION_REMOVE","data":{"message_id":"m1","group_id":"g1","user_id":"u1","emoji":"🔥"}}"#,
+        );
+        assert!(matches!(remove, Some(WsEvent::DmReactionRemove(_))));
+    }
 }

@@ -16,6 +16,11 @@ import (
 	"github.com/zerovc/zerovc/backend/internal/voice"
 )
 
+const (
+	eventGroupReactionAdd    models.WSEventType = "GROUP_REACTION_ADD"
+	eventGroupReactionRemove models.WSEventType = "GROUP_REACTION_REMOVE"
+)
+
 type DMGroupHandler struct {
 	db      *database.DB
 	hub     *gateway.Hub
@@ -708,6 +713,7 @@ func (h *DMGroupHandler) ListMessages(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	messages := scanDMGroupMessages(rows)
+	attachDMGroupReactions(r.Context(), h.db, messages)
 	reverseSlice(messages)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -732,6 +738,7 @@ func scanDMGroupMessages(rows pgx.Rows) []models.DMGroupMessage {
 		msg.Author.ID = msg.AuthorID
 		msg.Attachments, msg.Embeds = unmarshalAttachmentsAndEmbeds(attachBytes, embedsBytes)
 		msg.Invoker = buildOptionalUserPublic(invID, invUsername, invDisplayName, invAvatar)
+		msg.Reactions = make([]models.MessageReaction, 0)
 		messages = append(messages, msg)
 	}
 	return messages
@@ -1256,9 +1263,212 @@ func (h *DMGroupHandler) ListPinned(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	messages := scanDMGroupMessages(rows)
+	attachDMGroupReactions(r.Context(), h.db, messages)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(messages)
+}
+
+type dmGroupReactionRow struct {
+	messageID uuid.UUID
+	emoji     string
+	userID    uuid.UUID
+}
+
+func groupReactionsByMessageID(rows []dmGroupReactionRow) map[uuid.UUID][]models.MessageReaction {
+	rxMap := make(map[uuid.UUID]map[string][]uuid.UUID)
+	orderMap := make(map[uuid.UUID][]string)
+	for _, row := range rows {
+		if row.emoji == "" {
+			continue
+		}
+		if rxMap[row.messageID] == nil {
+			rxMap[row.messageID] = make(map[string][]uuid.UUID)
+		}
+		if _, exists := rxMap[row.messageID][row.emoji]; !exists {
+			orderMap[row.messageID] = append(orderMap[row.messageID], row.emoji)
+		}
+		rxMap[row.messageID][row.emoji] = append(rxMap[row.messageID][row.emoji], row.userID)
+	}
+
+	result := make(map[uuid.UUID][]models.MessageReaction, len(rxMap))
+	for mID, emojis := range rxMap {
+		order := orderMap[mID]
+		list := make([]models.MessageReaction, 0, len(order))
+		for _, em := range order {
+			uids := emojis[em]
+			list = append(list, models.MessageReaction{
+				Emoji:   em,
+				Count:   len(uids),
+				UserIDs: uids,
+			})
+		}
+		result[mID] = list
+	}
+	return result
+}
+
+func attachDMGroupReactions(ctx context.Context, db *database.DB, messages []models.DMGroupMessage) {
+	if len(messages) == 0 || db == nil || db.Pool == nil {
+		return
+	}
+	msgIDs := make([]uuid.UUID, 0, len(messages))
+	for i := range messages {
+		msgIDs = append(msgIDs, messages[i].ID)
+	}
+
+	rows, err := db.Pool.Query(ctx, `
+		SELECT dm_group_message_id, emoji, user_id
+		FROM message_reactions
+		WHERE dm_group_message_id = ANY($1) AND emoji IS NOT NULL
+	`, msgIDs)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	var collected []dmGroupReactionRow
+	for rows.Next() {
+		var row dmGroupReactionRow
+		if rows.Scan(&row.messageID, &row.emoji, &row.userID) == nil {
+			collected = append(collected, row)
+		}
+	}
+
+	if rxByMsg := groupReactionsByMessageID(collected); len(rxByMsg) > 0 {
+		for i := range messages {
+			if rx, ok := rxByMsg[messages[i].ID]; ok {
+				messages[i].Reactions = rx
+			}
+		}
+	}
+}
+
+func (h *DMGroupHandler) verifyDMGroupMessageAccess(ctx context.Context, w http.ResponseWriter, groupID, messageID, userID uuid.UUID) bool {
+	var isMember bool
+	if err := h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_group_members WHERE group_id = $1 AND user_id = $2)", groupID, userID).Scan(&isMember); err != nil || !isMember {
+		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+		return false
+	}
+	var msgExists bool
+	if err := h.db.Pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM dm_group_messages WHERE id = $1 AND group_id = $2)", messageID, groupID).Scan(&msgExists); err != nil || !msgExists {
+		http.Error(w, `{"error":"message not found"}`, http.StatusNotFound)
+		return false
+	}
+	return true
+}
+
+func (h *DMGroupHandler) broadcastGroupEvent(ctx context.Context, groupID uuid.UUID, eventType models.WSEventType, data any) {
+	if h.hub == nil {
+		return
+	}
+	members := h.getGroupMembers(ctx, groupID)
+	event := models.WSEvent{Type: eventType, Data: data}
+	for _, m := range members {
+		h.hub.SendToUser(m.ID, event)
+	}
+}
+
+// AddReaction handles POST /api/dm/groups/{id}/messages/{messageID}/reactions
+func (h *DMGroupHandler) AddReaction(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserIDFromContext(r.Context())
+	if !ok {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+
+	groupID, err1 := uuid.Parse(chi.URLParam(r, "id"))
+	messageID, err2 := uuid.Parse(chi.URLParam(r, "messageID"))
+	if err1 != nil || err2 != nil {
+		http.Error(w, `{"error":"invalid id"}`, http.StatusBadRequest)
+		return
+	}
+
+	var req ReactionRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, `{"error":"invalid request"}`, http.StatusBadRequest)
+		return
+	}
+	if len(req.Emoji) == 0 && (req.E2EECiphertext == nil || *req.E2EECiphertext == "") {
+		http.Error(w, `{"error":"emoji or e2ee_ciphertext is required"}`, http.StatusBadRequest)
+		return
+	}
+	if len(req.Emoji) > 128 {
+		http.Error(w, `{"error":"o emoji especificado excede o tamanho máximo de 128 caracteres"}`, http.StatusBadRequest)
+		return
+	}
+
+	if !h.verifyDMGroupMessageAccess(r.Context(), w, groupID, messageID, userID) {
+		return
+	}
+
+	_, err := h.db.Pool.Exec(r.Context(), `
+		INSERT INTO message_reactions (dm_group_message_id, user_id, emoji, e2ee_ciphertext)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT DO NOTHING
+	`, messageID, userID, req.Emoji, req.E2EECiphertext)
+	if err != nil {
+		http.Error(w, `{"error":"failed to add reaction"}`, http.StatusInternalServerError)
+		return
+	}
+
+	eventData := map[string]any{
+		"message_id": messageID,
+		"group_id":   groupID,
+		"user_id":    userID,
+		"emoji":      req.Emoji,
+	}
+	if req.E2EECiphertext != nil {
+		eventData["e2ee_ciphertext"] = *req.E2EECiphertext
+	}
+	h.broadcastGroupEvent(r.Context(), groupID, eventGroupReactionAdd, eventData)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"success": true, "emoji": req.Emoji})
+}
+
+// RemoveReaction handles DELETE /api/dm/groups/{id}/messages/{messageID}/reactions/{emoji}
+func (h *DMGroupHandler) RemoveReaction(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserIDFromContext(r.Context())
+	if !ok {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+
+	groupID, err1 := uuid.Parse(chi.URLParam(r, "id"))
+	messageID, err2 := uuid.Parse(chi.URLParam(r, "messageID"))
+	emoji := chi.URLParam(r, "emoji")
+	if err1 != nil || err2 != nil || emoji == "" {
+		http.Error(w, `{"error":"invalid id or emoji"}`, http.StatusBadRequest)
+		return
+	}
+	if len(emoji) > 128 {
+		http.Error(w, `{"error":"emoji inválido"}`, http.StatusBadRequest)
+		return
+	}
+
+	if !h.verifyDMGroupMessageAccess(r.Context(), w, groupID, messageID, userID) {
+		return
+	}
+
+	_, err := h.db.Pool.Exec(r.Context(), `
+		DELETE FROM message_reactions
+		WHERE dm_group_message_id = $1 AND user_id = $2 AND emoji = $3
+	`, messageID, userID, emoji)
+	if err != nil {
+		http.Error(w, `{"error":"failed to remove reaction"}`, http.StatusInternalServerError)
+		return
+	}
+
+	h.broadcastGroupEvent(r.Context(), groupID, eventGroupReactionRemove, map[string]any{
+		"message_id": messageID,
+		"group_id":   groupID,
+		"user_id":    userID,
+		"emoji":      emoji,
+	})
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"success": true})
 }
 
 func (h *DMGroupHandler) TogglePin(w http.ResponseWriter, r *http.Request) {
