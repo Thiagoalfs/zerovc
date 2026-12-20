@@ -211,8 +211,13 @@ jobs:
           workspaces: desktop
           cache-on-failure: true
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo binstall -y cargo-ndk || cargo install cargo-ndk --locked
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
