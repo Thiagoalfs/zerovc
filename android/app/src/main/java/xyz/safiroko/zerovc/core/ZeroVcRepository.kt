@@ -462,12 +462,12 @@ class ZeroVcRepository private constructor(context: Context) {
 
         fun formatError(err: Throwable): String {
             return when (err) {
-                is FfiException.Http -> err.message
-                is FfiException.Storage -> err.message
-                is FfiException.Runtime -> err.message
-                is FfiException.E2ee -> err.message
-                is FfiException.Network -> err.message
-                is FfiException.Callback -> err.message
+                is FfiException.Http -> err.detail
+                is FfiException.Storage -> err.detail
+                is FfiException.Runtime -> err.detail
+                is FfiException.E2ee -> err.detail
+                is FfiException.Network -> err.detail
+                is FfiException.Callback -> err.detail
                 else -> err.message ?: "Erro inesperado."
             }
         }

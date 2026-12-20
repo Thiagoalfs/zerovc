@@ -27,23 +27,23 @@ uniffi::setup_scaffolding!();
 
 #[derive(Debug, Error, uniffi::Error)]
 pub enum FfiError {
-    #[error("HTTP {status}: {message}")]
+    #[error("HTTP {status}: {detail}")]
     Http {
         status: u16,
-        message: String,
+        detail: String,
         requires_2fa: bool,
         upgrade_required: bool,
     },
-    #[error("Storage error: {message}")]
-    Storage { message: String },
-    #[error("Runtime error: {message}")]
-    Runtime { message: String },
-    #[error("E2EE error: {message}")]
-    E2ee { message: String },
-    #[error("Network error: {message}")]
-    Network { message: String },
-    #[error("Callback error: {message}")]
-    Callback { message: String },
+    #[error("Storage error: {detail}")]
+    Storage { detail: String },
+    #[error("Runtime error: {detail}")]
+    Runtime { detail: String },
+    #[error("E2EE error: {detail}")]
+    E2ee { detail: String },
+    #[error("Network error: {detail}")]
+    Network { detail: String },
+    #[error("Callback error: {detail}")]
+    Callback { detail: String },
 }
 
 impl From<ApiError> for FfiError {
@@ -57,21 +57,21 @@ impl From<ApiError> for FfiError {
                 ..
             } => Self::Http {
                 status,
-                message,
+                detail: message,
                 requires_2fa,
                 upgrade_required,
             },
             ApiError::InvalidPathSegment => Self::Http {
                 status: 400,
-                message: "Invalid path segment".to_string(),
+                detail: "Invalid path segment".to_string(),
                 requires_2fa: false,
                 upgrade_required: false,
             },
             ApiError::Network(e) => Self::Network {
-                message: e.to_string(),
+                detail: e.to_string(),
             },
             ApiError::Json(e) => Self::Runtime {
-                message: e.to_string(),
+                detail: e.to_string(),
             },
         }
     }
@@ -80,7 +80,7 @@ impl From<ApiError> for FfiError {
 impl From<uniffi::UnexpectedUniFFICallbackError> for FfiError {
     fn from(err: uniffi::UnexpectedUniFFICallbackError) -> Self {
         Self::Callback {
-            message: err.reason,
+            detail: err.reason,
         }
     }
 }
@@ -423,17 +423,17 @@ impl ZeroVcClient {
             .thread_name("zerovc-ffi")
             .build()
             .map_err(|e| FfiError::Runtime {
-                message: format!("Failed to initialize tokio runtime: {e}"),
+                detail: format!("Failed to initialize tokio runtime: {e}"),
             })?;
 
         let dir = PathBuf::from(&data_dir);
         std::fs::create_dir_all(&dir).map_err(|e| FfiError::Storage {
-            message: format!("Failed to create data_dir '{data_dir}': {e}"),
+            detail: format!("Failed to create data_dir '{data_dir}': {e}"),
         })?;
 
         let vault = TokenVault::with_secret_store(Arc::new(SecretStoreAdapter(secret_store)));
         let store = LocalStore::open(&dir.join("zerovc.db")).map_err(|e| FfiError::Storage {
-            message: format!("Failed to open SQLite store: {e}"),
+            detail: format!("Failed to open SQLite store: {e}"),
         })?;
 
         let normalized_url = {
@@ -447,7 +447,7 @@ impl ZeroVcClient {
 
         let engine = Arc::new(
             CoreEngine::from_parts(vault, store, normalized_url).map_err(|e| FfiError::Storage {
-                message: e,
+                detail: e,
             })?,
         );
 
@@ -568,7 +568,7 @@ impl ZeroVcClient {
     pub fn logout(&self) -> Result<(), FfiError> {
         self.rt
             .block_on(self.engine.logout())
-            .map_err(|e| FfiError::Runtime { message: e })
+            .map_err(|e| FfiError::Runtime { detail: e })
     }
 
     // ---- Session & Data ----
@@ -669,20 +669,20 @@ impl ZeroVcClient {
             let (ciphertext, iv, salt) = extract_backup_envelope(&backup_val)
                 .filter(|(ct, iv, _)| !ct.is_empty() && !iv.is_empty())
                 .ok_or_else(|| FfiError::E2ee {
-                    message: "Nenhum backup de chaves encontrado na sua conta.".to_string(),
+                    detail: "Nenhum backup de chaves encontrado na sua conta.".to_string(),
                 })?;
 
             let rk = Zeroizing::new(recovery_key);
             let sessions = tokio::task::spawn_blocking(move || {
                 decrypt_backup_with_recovery_key(&ciphertext, &iv, &salt, &rk).map_err(|_| {
                     FfiError::E2ee {
-                        message: "Chave de recuperação incorreta ou backup corrompido.".to_string(),
+                        detail: "Chave de recuperação incorreta ou backup corrompido.".to_string(),
                     }
                 })
             })
             .await
             .map_err(|e| FfiError::Runtime {
-                message: format!("Backup decrypt task failed: {e}"),
+                detail: format!("Backup decrypt task failed: {e}"),
             })??;
 
             let mut count = 0u32;
@@ -769,7 +769,7 @@ impl ZeroVcClient {
                 .user_agent(format!("ZeroVC-Android/{current_version}"))
                 .build()
                 .map_err(|e| FfiError::Network {
-                    message: e.to_string(),
+                    detail: e.to_string(),
                 })?;
 
             let resp = client
@@ -777,13 +777,13 @@ impl ZeroVcClient {
                 .send()
                 .await
                 .map_err(|e| FfiError::Network {
-                    message: e.to_string(),
+                    detail: e.to_string(),
                 })?;
 
             if !resp.status().is_success() {
                 return Err(FfiError::Http {
                     status: resp.status().as_u16(),
-                    message: format!("HTTP {} ao consultar atualizações", resp.status()),
+                    detail: format!("HTTP {} ao consultar atualizações", resp.status()),
                     requires_2fa: false,
                     upgrade_required: false,
                 });
@@ -791,12 +791,12 @@ impl ZeroVcClient {
 
             let manifest: UpdateManifest =
                 resp.json().await.map_err(|e| FfiError::Runtime {
-                    message: format!("Manifesto latest.json inválido: {e}"),
+                    detail: format!("Manifesto latest.json inválido: {e}"),
                 })?;
 
             let update =
                 check_manifest_for_platform(&manifest, &current_version, "android-arm64")
-                    .or_else(|e| Err(FfiError::Runtime { message: e }))?
+                    .or_else(|e| Err(FfiError::Runtime { detail: e }))?
                     .or_else(|| {
                         check_manifest_for_platform(&manifest, &current_version, "android")
                             .ok()

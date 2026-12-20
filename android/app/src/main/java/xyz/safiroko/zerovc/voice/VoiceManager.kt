@@ -105,17 +105,14 @@ class VoiceManager(
     private fun buildRoomOptions(conn: FfiVoiceConnection): RoomOptions {
         val keyB64 = conn.e2eeKeyBase64
         if (conn.e2eeEnabled && !keyB64.isNullOrBlank()) {
-            val rawKey = runCatching { Base64.decode(keyB64, Base64.DEFAULT) }.getOrNull()
-            if (rawKey != null && rawKey.isNotEmpty()) {
-                val keyProvider = BaseKeyProvider(isSharedKey = true)
-                keyProvider.setSharedKey(rawKey, keyIndex = 0)
-                val e2eeOptions = E2EEOptions(keyProvider = keyProvider)
-                return RoomOptions(
-                    adaptiveStream = true,
-                    dynacast = true,
-                    e2eeOptions = e2eeOptions
-                )
-            }
+            val keyProvider = BaseKeyProvider()
+            keyProvider.setSharedKey(key = keyB64, keyIndex = 0)
+            val e2eeOptions = E2EEOptions(keyProvider = keyProvider)
+            return RoomOptions(
+                adaptiveStream = true,
+                dynacast = true,
+                e2eeOptions = e2eeOptions
+            )
         }
         return RoomOptions(
             adaptiveStream = true,
