@@ -231,6 +231,11 @@ jobs:
           SDKMANAGER=$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
+      - name: Install host dependencies for uniffi-bindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libdbus-1-dev pkg-config
+
       - name: Build zerovc-ffi (arm64-v8a & armeabi-v7a) & Generate Kotlin Bindings
         working-directory: desktop
         run: |
