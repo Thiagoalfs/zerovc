@@ -12,12 +12,13 @@ fun readDesktopCargoVersion(): String {
     if (!cargoFile.exists()) return "2.0.1"
     val regex = Regex("""^\s*version\s*=\s*"([^"]+)"\s*$""")
     var inWorkspacePackage = false
-    cargoFile.forEachLine { line ->
+    for (line in cargoFile.readLines()) {
         val trimmed = line.trim()
         if (trimmed.startsWith("[")) {
             inWorkspacePackage = trimmed == "[workspace.package]"
         } else if (inWorkspacePackage) {
-            regex.find(trimmed)?.let { match ->
+            val match = regex.find(trimmed)
+            if (match != null) {
                 return match.groupValues[1]
             }
         }
