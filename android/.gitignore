@@ -1,0 +1,20 @@
+# Ignora artefatos nativos compilados, builds e chaves locais
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
+*.hprof
+
+# Bibliotecas nativas geradas por build-rust.sh
+app/src/main/jniLibs/**/*.so
+app/src/main/jniLibs/*.so
+
+# Assinatura release local (nunca commitar)
+keystore.properties
+*.jks
+*.keystore

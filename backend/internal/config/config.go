@@ -22,21 +22,3 @@ func AppURL() string {
 func IsProduction() bool {
 	return strings.TrimSpace(os.Getenv("APP_ENV")) == "production"
 }
-
-// IsTurnstileSecretConfigured reports whether a non-placeholder Turnstile secret key is set.
-func IsTurnstileSecretConfigured(secretKey string) bool {
-	s := strings.TrimSpace(secretKey)
-	return s != "" &&
-		s != "sua_turnstile_secret_key_aqui" &&
-		s != "your_turnstile_secret_key_here" &&
-		!strings.HasPrefix(s, "sua_") &&
-		!strings.HasPrefix(s, "your_")
-}
-
-// IsTurnstileSiteKeyConfigured reports whether a non-placeholder Turnstile site key is set.
-func IsTurnstileSiteKeyConfigured(siteKey string) bool {
-	s := strings.TrimSpace(siteKey)
-	return s != "" &&
-		s != "sua_turnstile_site_key_aqui" &&
-		!strings.HasPrefix(s, "sua_")
-}

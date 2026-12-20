@@ -3,28 +3,78 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
 pub const APP_IDENTIFIER: &str = "xyz.safiroko.zerovc";
+#[cfg(not(target_os = "android"))]
 const KEYRING_SERVICE: &str = APP_IDENTIFIER;
+#[cfg(not(target_os = "android"))]
 const KEYRING_ACCOUNT: &str = "auth-token";
 
+/// Abstraction for platform-specific secure token storage (OS keyring on desktop,
+/// Android Keystore / EncryptedSharedPreferences via UniFFI on Android).
+pub trait SecretStore: Send + Sync {
+    fn load(&self) -> Option<String>;
+    fn save(&self, token: Option<&str>) -> Result<(), String>;
+}
+
 /// Returns the default OS app data directory matching Tauri's `app_data_dir` (`xyz.safiroko.zerovc`).
+#[cfg(not(target_os = "android"))]
 pub fn default_app_data_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_IDENTIFIER)
 }
 
+#[cfg(not(target_os = "android"))]
+struct KeyringSecretStore;
+
+#[cfg(not(target_os = "android"))]
+impl SecretStore for KeyringSecretStore {
+    fn load(&self) -> Option<String> {
+        load_keyring_token()
+    }
+
+    fn save(&self, token: Option<&str>) -> Result<(), String> {
+        save_keyring_token(token)
+    }
+}
+
+fn normalize_token(token: Option<String>) -> Option<String> {
+    token
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty() && t != "cookie_session")
+}
+
 #[derive(Clone)]
 pub struct TokenVault {
     token: Arc<RwLock<Option<String>>>,
     fallback_path: Arc<RwLock<Option<PathBuf>>>,
+    secret_store: Option<Arc<dyn SecretStore>>,
     write_lock: Arc<Mutex<()>>,
 }
 
 impl TokenVault {
     pub fn new() -> Self {
+        #[cfg(not(target_os = "android"))]
+        {
+            Self::with_secret_store(Arc::new(KeyringSecretStore))
+        }
+        #[cfg(target_os = "android")]
+        {
+            Self {
+                token: Arc::new(RwLock::new(None)),
+                fallback_path: Arc::new(RwLock::new(None)),
+                secret_store: None,
+                write_lock: Arc::new(Mutex::new(())),
+            }
+        }
+    }
+
+    /// Creates a `TokenVault` backed by a custom `SecretStore` (e.g. Android Keystore via UniFFI).
+    pub fn with_secret_store(store: Arc<dyn SecretStore>) -> Self {
+        let initial = normalize_token(store.load());
         Self {
-            token: Arc::new(RwLock::new(load_keyring_token())),
+            token: Arc::new(RwLock::new(initial)),
             fallback_path: Arc::new(RwLock::new(None)),
+            secret_store: Some(store),
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -37,7 +87,7 @@ impl TokenVault {
         self.token.read().await.is_some()
     }
 
-    /// Configures the fallback token file path in `app_data_dir` and loads it if keyring had no token.
+    /// Configures the fallback token file path in `app_data_dir` and loads it if the secret store had no token.
     pub async fn init_storage(&self, app_data_dir: PathBuf) {
         let _write_guard = self.write_lock.lock().await;
         let path = app_data_dir.join("auth_token");
@@ -60,17 +110,11 @@ impl TokenVault {
         }
     }
 
-    /// Updates the stored JWT in memory and OS keyring (or owner-only fallback file).
+    /// Updates the stored JWT in memory and the configured secret store (or owner-only fallback file).
     pub async fn set_token(&self, token: Option<String>) -> Result<(), String> {
-        self.set_token_inner(token, true).await
-    }
-
-    async fn set_token_inner(&self, token: Option<String>, use_keyring: bool) -> Result<(), String> {
         let _write_guard = self.write_lock.lock().await;
 
-        let normalized = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty() && t != "cookie_session");
+        let normalized = normalize_token(token);
 
         {
             let mut guard = self.token.write().await;
@@ -78,8 +122,9 @@ impl TokenVault {
         }
 
         let fallback = self.fallback_path.read().await.clone();
+        let store = self.secret_store.clone();
         tokio::task::spawn_blocking(move || {
-            persist_token_blocking(normalized.as_deref(), fallback.as_deref(), use_keyring)
+            persist_token_blocking(normalized.as_deref(), fallback.as_deref(), store.as_deref())
         })
         .await
         .map_err(|e| format!("Token persistence task failed: {e}"))?
@@ -95,14 +140,13 @@ impl Default for TokenVault {
 fn persist_token_blocking(
     normalized: Option<&str>,
     fallback: Option<&Path>,
-    use_keyring: bool,
+    store: Option<&dyn SecretStore>,
 ) -> Result<(), String> {
     match normalized {
         Some(t) => {
-            let keyring_res = if use_keyring {
-                save_keyring_token(Some(t))
-            } else {
-                Err("keyring disabled".to_string())
+            let store_res = match store {
+                Some(s) => s.save(Some(t)),
+                None => Err("secret store not configured".to_string()),
             };
             // Always persist to the owner-only (0600) fallback file as well when configured,
             // because Linux Secret Service / OS keyrings can be ephemeral or locked on cold boot.
@@ -110,33 +154,32 @@ fn persist_token_blocking(
                 Some(path) => write_fallback_token(path, t),
                 None => Err("fallback path not configured".to_string()),
             };
-            match (keyring_res, file_res) {
+            match (store_res, file_res) {
                 (Ok(()), Ok(())) => Ok(()),
                 (Ok(()), Err(fb_err)) => {
-                    tracing::warn!("Keyring saved token, but fallback file write failed: {fb_err}");
+                    tracing::warn!("SecretStore saved token, but fallback file write failed: {fb_err}");
                     Ok(())
                 }
-                (Err(keyring_err), Ok(())) => {
-                    tracing::warn!("Keyring unavailable ({keyring_err}); persisted token to fallback file");
+                (Err(store_err), Ok(())) => {
+                    tracing::warn!("SecretStore unavailable ({store_err}); persisted token to fallback file");
                     Ok(())
                 }
-                (Err(keyring_err), Err(fb_err)) => {
-                    Err(format!("{keyring_err}; fallback failed: {fb_err}"))
+                (Err(store_err), Err(fb_err)) => {
+                    Err(format!("{store_err}; fallback failed: {fb_err}"))
                 }
             }
         }
         None => {
-            let keyring_res = if use_keyring {
-                save_keyring_token(None)
-            } else {
-                Ok(())
+            let store_res = match store {
+                Some(s) => s.save(None),
+                None => Ok(()),
             };
             if let Some(path) = fallback {
                 delete_fallback_token(path)?;
             }
-            if let Err(e) = keyring_res {
+            if let Err(e) = store_res {
                 if fallback.is_some() {
-                    tracing::warn!("Keyring delete warning ({e})");
+                    tracing::warn!("SecretStore delete warning ({e})");
                 } else {
                     return Err(e);
                 }
@@ -146,6 +189,7 @@ fn persist_token_blocking(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn load_keyring_token() -> Option<String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT).ok()?;
     match entry.get_password() {
@@ -154,6 +198,7 @@ fn load_keyring_token() -> Option<String> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn save_keyring_token(token: Option<&str>) -> Result<(), String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
         .map_err(|e| format!("Keyring entry error: {e}"))?;
@@ -233,10 +278,38 @@ fn delete_fallback_token(path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    struct MemorySecretStore {
+        stored: std::sync::Mutex<Option<String>>,
+    }
+
+    impl MemorySecretStore {
+        fn new(initial: Option<&str>) -> Self {
+            Self {
+                stored: std::sync::Mutex::new(initial.map(str::to_string)),
+            }
+        }
+
+        fn current(&self) -> Option<String> {
+            self.stored.lock().unwrap().clone()
+        }
+    }
+
+    impl SecretStore for MemorySecretStore {
+        fn load(&self) -> Option<String> {
+            self.stored.lock().unwrap().clone()
+        }
+
+        fn save(&self, token: Option<&str>) -> Result<(), String> {
+            *self.stored.lock().unwrap() = token.map(str::to_string);
+            Ok(())
+        }
+    }
+
     fn test_token_vault(token: Option<&str>) -> TokenVault {
         TokenVault {
             token: Arc::new(RwLock::new(token.map(str::to_string))),
             fallback_path: Arc::new(RwLock::new(None)),
+            secret_store: None,
             write_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -292,7 +365,7 @@ mod tests {
         let vault1 = test_token_vault(None);
         vault1.init_storage(dir.clone()).await;
         vault1
-            .set_token_inner(Some("  persisted-jwt-123  ".to_string()), false)
+            .set_token(Some("  persisted-jwt-123  ".to_string()))
             .await
             .unwrap();
         assert!(token_path.exists());
@@ -301,7 +374,7 @@ mod tests {
         vault2.init_storage(dir.clone()).await;
         assert_eq!(vault2.get_token().await.as_deref(), Some("persisted-jwt-123"));
 
-        vault2.set_token_inner(None, false).await.unwrap();
+        vault2.set_token(None).await.unwrap();
         assert!(!token_path.exists());
         assert!(!vault2.has_token().await);
 
@@ -310,5 +383,30 @@ mod tests {
         assert!(!vault3.has_token().await);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_custom_secret_store() {
+        let mem = Arc::new(MemorySecretStore::new(Some("  initial-android-jwt  ")));
+        let vault = TokenVault::with_secret_store(mem.clone());
+        assert_eq!(vault.get_token().await.as_deref(), Some("initial-android-jwt"));
+
+        vault
+            .set_token(Some("updated-jwt-456".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(vault.get_token().await.as_deref(), Some("updated-jwt-456"));
+        assert_eq!(mem.current().as_deref(), Some("updated-jwt-456"));
+
+        vault
+            .set_token(Some("cookie_session".to_string()))
+            .await
+            .unwrap();
+        assert!(!vault.has_token().await);
+        assert!(mem.current().is_none());
+
+        // New vault backed by empty store should start empty.
+        let vault2 = TokenVault::with_secret_store(mem);
+        assert!(!vault2.has_token().await);
     }
 }

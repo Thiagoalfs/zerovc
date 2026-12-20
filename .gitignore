@@ -43,3 +43,14 @@ desktop/target/
 client/native/native-screenshare/target/
 client/native/bin/zerovc-screenshare
 client/native/bin/zerovc-screenshare.exe
+
+# Downloads served by backend
+backend/downloads/
+
+# Android native build artifacts and signing secrets
+android/keystore.properties
+android/*.jks
+android/app/src/main/jniLibs/
+android/.gradle/
+android/app/build/
+android/local.properties

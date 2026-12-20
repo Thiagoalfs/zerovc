@@ -2,9 +2,8 @@ mod e2ee;
 
 use crate::api::{
     ApiClient, ApiError, ChannelPositionUpdate, SendMessageRequest, ToDeviceMessage,
-    UpdateProfileRequest, UpdateVoiceStateRequest, DEFAULT_SERVER_URL,
+    UpdateProfileRequest, UpdateVoiceStateRequest,
 };
-use crate::auth::oauth;
 use crate::crypto::CallKeyManager;
 use crate::events::CoreEvent;
 use crate::storage::{LocalStore, TokenVault};
@@ -296,25 +295,6 @@ impl CoreEngine {
             handle.abort();
         }
         self.snapshot.write().await.ws_connected = false;
-    }
-
-    pub async fn login_with_browser(&self, mode: Option<&str>) -> Result<User, String> {
-        let base_url = self.api.base_url().await;
-        let server_url = if base_url.is_empty() {
-            DEFAULT_SERVER_URL.to_string()
-        } else {
-            base_url
-        };
-
-        let code = oauth::start_browser_login(&server_url, mode).await?;
-        let auth = self
-            .api
-            .exchange_desktop_code(&code)
-            .await
-            .map_err(|e| e.to_string())?;
-        self.vault.set_token(Some(auth.token)).await?;
-        self.hydrate().await.map_err(|e| e.to_string())?;
-        Ok(auth.user)
     }
 
     pub async fn logout(&self) -> Result<(), String> {

@@ -63,7 +63,7 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path release-out | Out-Null
           $binPath = (Resolve-Path "desktop\target\release\zerovc.exe").Path
-          $iconsDir = (Resolve-Path "client\src-tauri\icons").Path
+          $iconsDir = (Resolve-Path "desktop\assets\icons").Path
           $outFile = Join-Path (Resolve-Path "release-out").Path "ZeroVC-Setup.exe"
 
           & $makensis `
@@ -74,6 +74,8 @@ jobs:
             "desktop\packaging\windows\installer.nsi"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 
+      # Mantido npx @tauri-apps/cli@2 signer sign para preservar compatibilidade exata
+      # com o formato base64 da secret TAURI_SIGNING_PRIVATE_KEY usada em produção.
       - name: Sign Windows Installer (minisign)
         shell: pwsh
         env:
@@ -168,6 +170,8 @@ jobs:
           VERSION=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
           bash desktop/packaging/linux/build-packages.sh "$VERSION" release-out
 
+      # Mantido npx @tauri-apps/cli@2 signer sign para preservar compatibilidade exata
+      # com o formato base64 da secret TAURI_SIGNING_PRIVATE_KEY usada em produção.
       - name: Sign Linux Artifacts (minisign)
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -196,12 +200,19 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-          cache: 'npm'
-          cache-dependency-path: client/package-lock.json
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          cache-on-failure: true
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@cargo-ndk
 
       - name: Setup Java 21
         uses: actions/setup-java@v5
@@ -215,22 +226,45 @@ jobs:
           SDKMANAGER=$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
 
-      - name: Install dependencies
-        working-directory: client
-        run: npm ci
-
-      - name: Build Web & Sync Capacitor Android
-        working-directory: client
+      - name: Build zerovc-ffi (arm64-v8a & armeabi-v7a) & Generate Kotlin Bindings
+        working-directory: desktop
         run: |
-          npm run build
-          npx cap sync android
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o ../android/app/src/main/jniLibs build --release -p zerovc-ffi
+          cargo run -p zerovc-ffi --bin uniffi-bindgen -- generate \
+            --library target/aarch64-linux-android/release/libzerovc_ffi.so \
+            --language kotlin \
+            --out-dir ../android/app/src/main/java
+
+      - name: Configure Android Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/release-keystore.jks
+            echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/android/release-keystore.jks" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set; Gradle will fall back to debug/unsigned signing."
+          fi
 
       - name: Build Release APK
-        working-directory: client/android
+        working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleRelease
-          cp app/build/outputs/apk/release/app-release.apk ../../ZeroVC.apk
+          ./gradlew :app:assembleRelease
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk ../ZeroVC.apk
+          elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp app/build/outputs/apk/release/app-release-unsigned.apk ../ZeroVC.apk
+          else
+            echo "No release APK found!" >&2
+            exit 1
+          fi
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
@@ -238,7 +272,7 @@ jobs:
           name: ZeroVC-android
           path: ZeroVC.apk
 
-  publish-and-deploy-vps:
+  publish-release:
     needs: [release-windows, release-linux, release-android]
     runs-on: ubuntu-latest
     steps:
@@ -251,33 +285,44 @@ jobs:
           path: downloads-out
           merge-multiple: true
 
-      - name: Generate Updater latest.json (Tauri & GPUI compatible)
+      - name: Generate Updater latest.json (Desktop & Android)
         run: |
           VERSION=$(grep -m1 '^version = ' desktop/Cargo.toml | cut -d'"' -f2)
-          VERSION="$VERSION" node -e '
-            const fs = require("fs");
-            const repo = process.env.GITHUB_REPOSITORY || "Thiagoalfs/zerovc";
-            const tag = `v${process.env.VERSION}`;
-            const platforms = {};
-            if (fs.existsSync("downloads-out/ZeroVC-Setup.exe.sig")) {
+          VERSION="$VERSION" python3 -c '
+          import datetime, json, os, pathlib
+
+          repo = os.environ.get("GITHUB_REPOSITORY") or "Thiagoalfs/zerovc"
+          tag = "v" + os.environ["VERSION"]
+          out = pathlib.Path("downloads-out")
+          platforms = {}
+
+          win_sig = out / "ZeroVC-Setup.exe.sig"
+          if win_sig.exists():
               platforms["windows-x86_64"] = {
-                signature: fs.readFileSync("downloads-out/ZeroVC-Setup.exe.sig", "utf8").trim(),
-                url: `https://github.com/${repo}/releases/download/${tag}/ZeroVC-Setup.exe`
-              };
-            }
-            if (fs.existsSync("downloads-out/ZeroVC.AppImage.sig")) {
+                  "signature": win_sig.read_text(encoding="utf-8").strip(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/ZeroVC-Setup.exe",
+              }
+
+          linux_sig = out / "ZeroVC.AppImage.sig"
+          if linux_sig.exists():
               platforms["linux-x86_64"] = {
-                signature: fs.readFileSync("downloads-out/ZeroVC.AppImage.sig", "utf8").trim(),
-                url: `https://github.com/${repo}/releases/download/${tag}/ZeroVC.AppImage`
-              };
-            }
-            const manifest = {
-              version: tag,
-              notes: `ZeroVC ${tag} — Novo aplicativo nativo em Rust/GPUI`,
-              pub_date: new Date().toISOString(),
-              platforms
-            };
-            fs.writeFileSync("downloads-out/latest.json", JSON.stringify(manifest, null, 2) + "\n");
+                  "signature": linux_sig.read_text(encoding="utf-8").strip(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/ZeroVC.AppImage",
+              }
+
+          android_apk = out / "ZeroVC.apk"
+          if android_apk.exists():
+              platforms["android-arm64"] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/ZeroVC.apk",
+              }
+
+          manifest = {
+              "version": tag,
+              "notes": f"ZeroVC {tag} — Aplicativos nativos em Rust/GPUI e Kotlin/Compose",
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "platforms": platforms,
+          }
+          (out / "latest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
           '
           cat downloads-out/latest.json
 
@@ -289,33 +334,3 @@ jobs:
           TAG="v${VERSION}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
           gh release upload "$TAG" downloads-out/* --clobber
-
-      - name: Deploy Installers & Latest Metadata to VPS
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_PORT: ${{ secrets.VPS_PORT }}
-          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
-        run: |
-          if [ -z "$VPS_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$VPS_SSH_KEY" ]; then
-            echo "VPS secrets not configured; skipping VPS upload."
-            exit 0
-          fi
-          PORT="${VPS_PORT:-22}"
-          mkdir -p ~/.ssh
-          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/vps_key
-          chmod 600 ~/.ssh/vps_key
-          if [ -n "$VPS_SSH_KNOWN_HOSTS" ]; then
-            printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
-            HOST_KEY_OPT="-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-          else
-            HOST_KEY_OPT="-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$HOME/.ssh/known_hosts"
-          fi
-
-          SSH_OPTS="-i ~/.ssh/vps_key -p $PORT $HOST_KEY_OPT"
-          REPO_DIR=$(ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" 'if [ -d /root/zerovc ]; then echo /root/zerovc; else echo "$HOME/zerovc"; fi')
-          ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "mkdir -p \"$REPO_DIR/backend/web/downloads\" \"$HOME/zerovc-downloads\""
-          scp -i ~/.ssh/vps_key -P "$PORT" $HOST_KEY_OPT downloads-out/* "$VPS_USER@$VPS_HOST:$HOME/zerovc-downloads/"
-          ssh $SSH_OPTS "$VPS_USER@$VPS_HOST" "cp -f \"$HOME/zerovc-downloads/\"* \"$REPO_DIR/backend/web/downloads/\""
-          rm -f ~/.ssh/vps_key

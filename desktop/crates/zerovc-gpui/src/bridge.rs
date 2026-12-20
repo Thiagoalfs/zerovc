@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui::{ClipboardItem, Context};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
-use zerovc_core::api::{FriendsListResponse, KeyRequestPayload, DEFAULT_SERVER_URL};
+use zerovc_core::api::{ApiError, FriendsListResponse, KeyRequestPayload, LoginOutcome, DEFAULT_SERVER_URL};
 use zerovc_core::events::CoreEvent;
 use zerovc_core::state::{CoreEngine, CoreSnapshot};
 use zerovc_core::types::{
@@ -85,6 +85,18 @@ impl Default for StreamerModeConfig {
             disable_notifications: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthStep {
+    #[default]
+    Login,
+    TwoFactor,
+    Register,
+    VerifyEmail,
+    ForgotPasswordEmail,
+    ForgotPasswordCode,
+    ForgotPasswordNewPassword,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +185,12 @@ pub struct AppBridge {
     pub is_loading_auth: bool,
     pub is_restoring_session: bool,
     pub restore_session_error: Option<String>,
+    pub auth_step: AuthStep,
     pub auth_error: Option<String>,
+    pub auth_notice: Option<String>,
+    pub pending_twofa_challenge: Option<String>,
+    pub pending_email: Option<String>,
+    pub pending_reset_code: Option<String>,
     pub voice_error: Option<String>,
     pub selected_guild_id: Option<String>,
     pub streamer_apps: Vec<String>,
@@ -436,7 +453,12 @@ impl AppBridge {
             is_loading_auth: false,
             is_restoring_session: has_saved_token,
             restore_session_error: None,
+            auth_step: AuthStep::Login,
             auth_error: None,
+            auth_notice: None,
+            pending_twofa_challenge: None,
+            pending_email: None,
+            pending_reset_code: None,
             voice_error: None,
             selected_guild_id: None,
             streamer_apps: Vec::new(),
@@ -1483,32 +1505,410 @@ impl AppBridge {
         cx.notify();
     }
 
-    pub fn login_with_browser(&mut self, mode: Option<&'static str>, cx: &mut Context<Self>) {
+    pub fn set_auth_step(&mut self, step: AuthStep, cx: &mut Context<Self>) {
+        self.auth_step = step;
+        self.auth_error = None;
+        if step == AuthStep::Login {
+            self.pending_twofa_challenge = None;
+            self.pending_reset_code = None;
+        }
+        cx.notify();
+    }
+
+    pub fn login_with_credentials(
+        &mut self,
+        email: String,
+        password: String,
+        code: Option<String>,
+        twofa_challenge: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_loading_auth {
             return;
         }
         self.is_loading_auth = true;
         self.auth_error = None;
+        self.auth_notice = None;
         cx.notify();
 
         let core = Arc::clone(&self.core);
-        let task = self
-            .rt
-            .spawn(async move { core.login_with_browser(mode).await });
+        let email_for_state = email.clone();
+        let task = self.rt.spawn(async move {
+            let outcome = core
+                .api()
+                .login(
+                    &email,
+                    &password,
+                    code.as_deref(),
+                    twofa_challenge.as_deref(),
+                )
+                .await
+                .map_err(|e| format_api_error(&e))?;
+            if matches!(outcome, LoginOutcome::Authenticated(_)) {
+                core.hydrate().await.map_err(|e| format_api_error(&e))?;
+            }
+            Ok::<LoginOutcome, String>(outcome)
+        });
 
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |bridge, cx| {
                 bridge.is_loading_auth = false;
                 match res {
-                    Ok(Ok(_user)) => {
+                    Ok(Ok(LoginOutcome::Authenticated(_))) => {
                         bridge.auth_error = None;
+                        bridge.auth_notice = None;
+                        bridge.auth_step = AuthStep::Login;
+                        bridge.pending_twofa_challenge = None;
+                        bridge.pending_email = None;
+                        bridge.pending_reset_code = None;
+                    }
+                    Ok(Ok(LoginOutcome::Requires2FA { twofa_challenge })) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice = Some(
+                            "Digite o código de 6 dígitos do seu aplicativo autenticador."
+                                .to_string(),
+                        );
+                        bridge.pending_twofa_challenge = Some(twofa_challenge);
+                        bridge.pending_email = Some(email_for_state);
+                        bridge.auth_step = AuthStep::TwoFactor;
+                    }
+                    Ok(Ok(LoginOutcome::RequiresEmailVerification { email, message })) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice = Some(message);
+                        bridge.pending_email = Some(if email.trim().is_empty() {
+                            email_for_state
+                        } else {
+                            email
+                        });
+                        bridge.auth_step = AuthStep::VerifyEmail;
                     }
                     Ok(Err(err)) => {
                         bridge.auth_error = Some(err);
                     }
                     Err(join_err) => {
-                        bridge.auth_error = Some(format!("Erro interno de autenticação: {join_err}"));
+                        bridge.auth_error =
+                            Some(format!("Erro interno de autenticação: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn register_account(
+        &mut self,
+        username: String,
+        email: String,
+        password: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let email_for_state = email.clone();
+        let task = self.rt.spawn(async move {
+            let resp = core
+                .api()
+                .register(&username, &email, &password)
+                .await
+                .map_err(|e| format_api_error(&e))?;
+            if resp.requires_verification {
+                return Ok::<RegisterAction, String>(RegisterAction::VerifyEmail(
+                    resp.email.unwrap_or(email),
+                ));
+            }
+            if let Some(token) = resp.token.filter(|t| !t.trim().is_empty()) {
+                if let Some(csrf) = resp.csrf_token {
+                    core.api().set_csrf_token(Some(csrf)).await;
+                }
+                let _ = core.vault().set_token(Some(token)).await;
+                core.hydrate().await.map_err(|e| format_api_error(&e))?;
+                return Ok(RegisterAction::Authenticated);
+            }
+            Ok(RegisterAction::BackToLogin)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(RegisterAction::Authenticated)) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice = None;
+                        bridge.auth_step = AuthStep::Login;
+                        bridge.pending_email = None;
+                    }
+                    Ok(Ok(RegisterAction::VerifyEmail(target_email))) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice = Some(
+                            "Conta criada! Enviamos um código de verificação para seu e-mail."
+                                .to_string(),
+                        );
+                        bridge.pending_email = Some(if target_email.trim().is_empty() {
+                            email_for_state
+                        } else {
+                            target_email
+                        });
+                        bridge.auth_step = AuthStep::VerifyEmail;
+                    }
+                    Ok(Ok(RegisterAction::BackToLogin)) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice =
+                            Some("Conta criada! Faça login para continuar.".to_string());
+                        bridge.auth_step = AuthStep::Login;
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error = Some(format!("Erro interno ao criar conta: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn verify_email_code(
+        &mut self,
+        email: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .verify_email(&email, &code)
+                .await
+                .map_err(|e| format_api_error(&e))?;
+            core.hydrate().await.map_err(|e| format_api_error(&e))?;
+            Ok::<(), String>(())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.auth_error = None;
+                        bridge.auth_notice = None;
+                        bridge.auth_step = AuthStep::Login;
+                        bridge.pending_email = None;
+                        bridge.pending_twofa_challenge = None;
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error =
+                            Some(format!("Erro interno ao verificar e-mail: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn resend_verification_code(&mut self, email: String, cx: &mut Context<Self>) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .resend_verification(&email)
+                .await
+                .map_err(|e| format_api_error(&e))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.auth_notice =
+                            Some("Código reenviado! Verifique sua caixa de entrada.".to_string());
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error =
+                            Some(format!("Erro interno ao reenviar código: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn request_password_reset(&mut self, email: String, cx: &mut Context<Self>) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let email_for_state = email.clone();
+        let task = self.rt.spawn(async move {
+            core.api()
+                .forgot_password(&email)
+                .await
+                .map_err(|e| format_api_error(&e))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.pending_email = Some(email_for_state);
+                        bridge.pending_reset_code = None;
+                        bridge.auth_step = AuthStep::ForgotPasswordCode;
+                        bridge.auth_notice = Some(
+                            "Se o e-mail estiver cadastrado, enviamos um código de recuperação."
+                                .to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error =
+                            Some(format!("Erro interno ao solicitar recuperação: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn verify_password_reset_code(
+        &mut self,
+        email: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let email_for_state = email.clone();
+        let code_for_state = code.clone();
+        let task = self.rt.spawn(async move {
+            core.api()
+                .verify_reset_token(&email, &code)
+                .await
+                .map_err(|e| format_api_error(&e))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.pending_email = Some(email_for_state);
+                        bridge.pending_reset_code = Some(code_for_state);
+                        bridge.auth_step = AuthStep::ForgotPasswordNewPassword;
+                        bridge.auth_notice =
+                            Some("Código confirmado! Defina sua nova senha.".to_string());
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error =
+                            Some(format!("Erro interno ao validar código: {join_err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn confirm_password_reset(
+        &mut self,
+        email: String,
+        code: String,
+        new_password: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_loading_auth {
+            return;
+        }
+        self.is_loading_auth = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .reset_password(&email, &code, &new_password)
+                .await
+                .map_err(|e| format_api_error(&e))
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                bridge.is_loading_auth = false;
+                match res {
+                    Ok(Ok(())) => {
+                        bridge.pending_reset_code = None;
+                        bridge.pending_twofa_challenge = None;
+                        bridge.auth_step = AuthStep::Login;
+                        bridge.auth_error = None;
+                        bridge.auth_notice = Some(
+                            "Senha redefinida com sucesso! Faça login com a nova senha."
+                                .to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        bridge.auth_error =
+                            Some(format!("Erro interno ao redefinir senha: {join_err}"));
                     }
                 }
                 cx.notify();
@@ -1533,6 +1933,12 @@ impl AppBridge {
                 bridge.active_modal = None;
                 bridge.active_view = ActiveView::Home;
                 bridge.selected_guild_id = None;
+                bridge.auth_step = AuthStep::Login;
+                bridge.auth_error = None;
+                bridge.auth_notice = None;
+                bridge.pending_twofa_challenge = None;
+                bridge.pending_email = None;
+                bridge.pending_reset_code = None;
                 cx.notify();
             });
         })
@@ -2800,6 +3206,19 @@ fn sound_for_core_event(
             }
         }
         _ => None,
+    }
+}
+
+enum RegisterAction {
+    Authenticated,
+    VerifyEmail(String),
+    BackToLogin,
+}
+
+fn format_api_error(err: &ApiError) -> String {
+    match err {
+        ApiError::Http { message, .. } if !message.trim().is_empty() => message.clone(),
+        other => other.to_string(),
     }
 }
 

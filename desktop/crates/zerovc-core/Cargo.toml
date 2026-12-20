@@ -19,7 +19,6 @@ reqwest.workspace = true
 
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 vodozemac = "0.8"
 aes-gcm = "0.10"
 pbkdf2 = { version = "0.12", features = ["simple"] }
@@ -27,4 +26,7 @@ hkdf = "0.12"
 sha2 = "0.10"
 hmac = "0.12"
 minisign-verify = "0.3"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 dirs = "5"

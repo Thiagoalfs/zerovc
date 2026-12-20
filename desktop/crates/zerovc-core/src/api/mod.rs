@@ -46,6 +46,73 @@ pub struct AuthResponse {
     pub user: User,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterResponse {
+    #[serde(default)]
+    pub requires_verification: bool,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub csrf_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub enum LoginOutcome {
+    Authenticated(AuthResponse),
+    Requires2FA {
+        twofa_challenge: String,
+    },
+    RequiresEmailVerification {
+        email: String,
+        message: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for LoginOutcome {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = Value::deserialize(deserializer)?;
+        if val
+            .get("requires_2fa")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let twofa_challenge = val
+                .get("twofa_challenge")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            return Ok(Self::Requires2FA { twofa_challenge });
+        }
+        if val
+            .get("requires_verification")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            let email = val
+                .get("email")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let message = val
+                .get("message")
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Verifique seu e-mail para continuar.")
+                .to_string();
+            return Ok(Self::RequiresEmailVerification { email, message });
+        }
+        let auth: AuthResponse = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+        Ok(Self::Authenticated(auth))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelPositionUpdate {
     pub id: String,
@@ -572,14 +639,158 @@ impl ApiClient {
 
     // ---- Auth ----
 
-    pub async fn exchange_desktop_code(&self, code: &str) -> Result<AuthResponse, ApiError> {
+    pub async fn login(
+        &self,
+        email: &str,
+        password: &str,
+        code: Option<&str>,
+        twofa_challenge: Option<&str>,
+    ) -> Result<LoginOutcome, ApiError> {
+        let mut payload = json!({
+            "email": email,
+            "password": password,
+        });
+        if let Some(c) = code.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["code"] = json!(c);
+        }
+        if let Some(ch) = twofa_challenge.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["twofa_challenge"] = json!(ch);
+        }
+
+        let base = self.base_url.read().await.clone();
+        let url = format!("{base}/api/auth/login");
+        let headers = self.build_headers(&Method::POST, "/auth/login", None).await?;
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .header(CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await?;
+        self.capture_response_csrf(resp.headers()).await;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+
+        // Backend returns HTTP 403 with { "requires_verification": true, "email": "..." }
+        // when the user's e-mail has not been verified yet.
+        if status == StatusCode::FORBIDDEN {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if val
+                    .get("requires_verification")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    let outcome: LoginOutcome = serde_json::from_value(val)?;
+                    return Ok(outcome);
+                }
+            }
+            return Err(parse_http_error_body(status, &text));
+        }
+
+        if !status.is_success() {
+            return Err(parse_http_error_body(status, &text));
+        }
+
+        let val: Value = serde_json::from_str(&text)?;
+        if let Some(csrf) = val.get("csrf_token").and_then(|v| v.as_str()) {
+            self.set_csrf_token(Some(csrf.to_string())).await;
+        }
+        let outcome: LoginOutcome = serde_json::from_value(val)?;
+        if let LoginOutcome::Authenticated(ref auth) = outcome {
+            if let Some(csrf) = &auth.csrf_token {
+                self.set_csrf_token(Some(csrf.clone())).await;
+            }
+            let _ = self.vault.set_token(Some(auth.token.clone())).await;
+        }
+        Ok(outcome)
+    }
+
+    pub async fn register(
+        &self,
+        username: &str,
+        email: &str,
+        password: &str,
+    ) -> Result<RegisterResponse, ApiError> {
+        self.request_json(
+            Method::POST,
+            "/auth/register",
+            &json!({
+                "username": username,
+                "email": email,
+                "password": password,
+            }),
+        )
+        .await
+    }
+
+    pub async fn verify_email(&self, email: &str, code: &str) -> Result<AuthResponse, ApiError> {
         let res: AuthResponse = self
-            .request_json(Method::POST, "/auth/desktop-exchange", &json!({ "code": code }))
+            .request_json(
+                Method::POST,
+                "/auth/verify-email",
+                &json!({
+                    "email": email,
+                    "code": code,
+                }),
+            )
             .await?;
         if let Some(csrf) = &res.csrf_token {
             self.set_csrf_token(Some(csrf.clone())).await;
         }
+        if !res.token.trim().is_empty() {
+            let _ = self.vault.set_token(Some(res.token.clone())).await;
+        }
         Ok(res)
+    }
+
+    pub async fn resend_verification(&self, email: &str) -> Result<(), ApiError> {
+        self.request_empty(
+            Method::POST,
+            "/auth/resend-verification",
+            Some(&json!({ "email": email })),
+        )
+        .await
+    }
+
+    pub async fn forgot_password(&self, email: &str) -> Result<(), ApiError> {
+        self.request_empty(
+            Method::POST,
+            "/auth/forgot-password",
+            Some(&json!({ "email": email })),
+        )
+        .await
+    }
+
+    pub async fn verify_reset_token(&self, email: &str, code: &str) -> Result<(), ApiError> {
+        self.request_empty(
+            Method::POST,
+            "/auth/verify-reset-token",
+            Some(&json!({
+                "email": email,
+                "token": code,
+            })),
+        )
+        .await
+    }
+
+    pub async fn reset_password(
+        &self,
+        email: &str,
+        code: &str,
+        new_password: &str,
+    ) -> Result<(), ApiError> {
+        self.request_empty(
+            Method::POST,
+            "/auth/reset-password",
+            Some(&json!({
+                "email": email,
+                "token": code,
+                "new_password": new_password,
+            })),
+        )
+        .await
     }
 
     pub async fn me(&self) -> Result<User, ApiError> {
@@ -2014,7 +2225,6 @@ fn is_public_auth_endpoint(endpoint: &str) -> bool {
         || endpoint.starts_with("/auth/resend")
         || endpoint.starts_with("/auth/forgot")
         || endpoint.starts_with("/auth/reset")
-        || endpoint.starts_with("/auth/desktop-exchange")
 }
 
 fn encode_query(pairs: &[(&str, &str)]) -> String {
@@ -2044,13 +2254,18 @@ fn encode_path_segment(seg: &str) -> Result<String, ApiError> {
 }
 
 async fn parse_http_error(status: StatusCode, resp: reqwest::Response) -> ApiError {
+    let text = resp.text().await.unwrap_or_default();
+    parse_http_error_body(status, &text)
+}
+
+fn parse_http_error_body(status: StatusCode, text: &str) -> ApiError {
     let code = status.as_u16();
     let mut message = format!("HTTP Error {code}");
     let mut requires_2fa = code == 428;
     let upgrade_required = code == 426;
     let mut min_version = None;
 
-    if let Ok(err_json) = resp.json::<Value>().await {
+    if let Ok(err_json) = serde_json::from_str::<Value>(text) {
         if let Some(m) = err_json.get("message").and_then(|v| v.as_str()) {
             message = m.to_string();
         } else if let Some(e) = err_json.get("error").and_then(|v| v.as_str()) {
@@ -2123,5 +2338,53 @@ mod tests {
         assert_eq!(entries[0].actor.as_ref().unwrap().username, "mod");
         assert!(entries[1].target_user.is_none());
         assert!(entries[1].details.is_none());
+    }
+
+    #[test]
+    fn test_login_outcome_deserialize() {
+        let twofa_raw = r#"{
+            "requires_2fa": true,
+            "twofa_challenge": "chal_abc123"
+        }"#;
+        let twofa: LoginOutcome = serde_json::from_str(twofa_raw).unwrap();
+        match twofa {
+            LoginOutcome::Requires2FA { twofa_challenge } => {
+                assert_eq!(twofa_challenge, "chal_abc123");
+            }
+            _ => panic!("expected Requires2FA"),
+        }
+
+        let verify_raw = r#"{
+            "requires_verification": true,
+            "email": "alice@example.com"
+        }"#;
+        let verify: LoginOutcome = serde_json::from_str(verify_raw).unwrap();
+        match verify {
+            LoginOutcome::RequiresEmailVerification { email, message } => {
+                assert_eq!(email, "alice@example.com");
+                assert!(!message.is_empty());
+            }
+            _ => panic!("expected RequiresEmailVerification"),
+        }
+
+        let auth_raw = r#"{
+            "token": "jwt-xyz",
+            "csrf_token": "csrf-123",
+            "user": {
+                "id": "u1",
+                "username": "alice",
+                "email": "alice@example.com",
+                "status": "online"
+            }
+        }"#;
+        let auth: LoginOutcome = serde_json::from_str(auth_raw).unwrap();
+        match auth {
+            LoginOutcome::Authenticated(res) => {
+                assert_eq!(res.token, "jwt-xyz");
+                assert_eq!(res.csrf_token.as_deref(), Some("csrf-123"));
+                assert_eq!(res.user.username, "alice");
+            }
+            _ => panic!("expected Authenticated"),
+        }
     }
 }

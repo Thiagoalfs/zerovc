@@ -1,46 +1,45 @@
-# ZeroVC — Regras de Design, Negócio e Arquitetura para Agentes
+# ZeroVC — Regras de Arquitetura, Negócio e Desenvolvimento para Agentes
 
-Este documento define as regras obrigatórias para qualquer agente que trabalhe neste repositório. Regras complementares de estilo e deploy residem em `.agents/rules/` (`ui-modal-typography.md`, `mobile-first-design.md`, `ui-popovers-and-dropdowns.md`, `deployment-workflow.md`, `docker-coolify-deploy.md`).
-
----
-
-## 1. Design e Componentes Compartilhados
-
-- **Botões em Modais:** utilizar sempre `ModalButton` (`client/src/components/ui/modal-button.tsx`), evitando `<button>` estilizado manualmente para ações primárias, secundárias ou de erro.
-- **Tipografia e Popovers:** seguir rigorosamente as constantes de `client/src/constants/modalTypography.ts` (`.agents/rules/ui-modal-typography.md`) e os padrões de dropdown/popover de `.agents/rules/ui-popovers-and-dropdowns.md`.
-- **Overlay de Edição de Imagem:** usar `EditPencilOverlay` (`client/src/components/Common/EditPencilOverlay.tsx`) para hover de edição em avatar/ícone (`variant="center"`) e banner (`variant="top-right"`). O container pai deve ter `overflow-hidden` para recorte exato sem sobra de cantos.
-- **Crop de Imagens:** `ImageCropModal` (`client/src/components/Modals/ImageCropModal.tsx`) deve manter arraste via Pointer Events + `requestAnimationFrame` + `translate3d` (sem re-renders durante o drag) e exibir a imagem inteira ao redor do recorte com centro transparente e borda branca (`box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.6)`).
-- **Identidade Visual:** usar `ZeroVCLogo` (`client/src/components/Common/ZeroVCLogo.tsx`) e manter os ícones derivados de `client/public/app-icon.svg` sincronizados com `public/` e `electron/`.
-- **Perfil do Servidor (`ServerProfile`):** em `ServerSettingsModal`, a aba principal chama-se **Perfil do servidor** (`client/src/components/Modals/ServerSettings/ServerProfile.tsx`) em layout de 2 colunas: esquerda (`Nome do servidor`, `Ícone`, `Canal de boas-vindas`) e direita (`Identidade visual` com card estilo Discord contendo banner, ícone, nome, `Online / Membros` e data de criação).
+Este documento define as regras obrigatórias para qualquer agente que trabalhe neste repositório. Regras complementares de deploy residem em `.agents/rules/` (`deployment-workflow.md`, `docker-coolify-deploy.md`).
 
 ---
 
-## 2. Sistema de Alterações Não Salvas (Modais de Configuração)
+## 1. Arquitetura do Repositório
 
-- **Escopo obrigatório:** `ServerSettingsModal`, `ChannelSettingsModal` e campos de `ProfileModal` que interagem diretamente com o servidor (foto de perfil, banner, bio, status, recado). Preferências exclusivamente locais (`useSettingsStore`) continuam imediatas.
-- **Envio diferido:** alterações em rascunho ficam apenas em estado local (com preview local via `URL.createObjectURL` para imagens). **Requests para o servidor só podem ser disparados ao clicar em "Salvar Alterações".**
-- **Footer Flutuante & Bloqueio de Fechamento:** usar `UnsavedChangesBar` e `useUnsavedGuard` (`client/src/components/Modals/UnsavedChangesBar.tsx`).
-  - O footer aparece/desaparece na base do app com animação de slide up / slide down.
-  - Enquanto houver alterações não salvas, qualquer tentativa de fechar o modal (`ESC`, botão `X`, clique no backdrop ou voltar no mobile) deve ser **bloqueada**, disparando a animação de tremidinha (`animate-unsaved-shake`) com flash de borda vermelha no `UnsavedChangesBar` até o usuário clicar em **Salvar Alterações** ou **Reverter**.
+O ZeroVC é 100% nativo (sem versão Web, TypeScript, React, Electron, Tauri ou Capacitor):
+
+- **Backend Go (`backend/`):** API REST, WebSocket, autenticação JWT, permissões, E2EE, integração LiveKit, distribuição de downloads (`DOWNLOADS_DIR`) e arquivos estáticos (`STATIC_DIR`).
+- **Workspace Rust (`desktop/`):**
+  - `desktop/crates/zerovc-core`: lógica de domínio compartilhada, cliente HTTP/WebSocket, estado e E2EE.
+  - `desktop/crates/zerovc-media`: captura e pipeline de áudio/vídeo/screen share (LiveKit/WebRTC).
+  - `desktop/crates/zerovc-ffi`: bridge **UniFFI** expondo o core/media em Rust para o app Android (`uniffi-bindgen`).
+  - `desktop/crates/zerovc-gpui`: cliente Desktop nativo (Windows e Linux) construído em **GPUI**.
+  - Ícones e assets desktop ficam em `desktop/assets/icons/`.
+- **Android Nativo (`android/`):** aplicativo em **Kotlin / Jetpack Compose** consumindo `libzerovc_ffi.so` via bindings gerados pelo `uniffi-bindgen`.
 
 ---
 
-## 3. Regras de Negócio e Segurança
+## 2. Regras de Negócio e Segurança
 
 - **Permissões (Servidor vs. Canal):**
   - Permissões explícitas de canal/categoria (Permitir/Negar) sempre sobrescrevem a permissão geral do cargo no servidor.
   - Quando em estado neutro (`inherit`), a permissão efetiva herda da categoria (se houver) e, na ausência, do cargo no servidor.
-  - A hierarquia de cargos (não editar cargos iguais ou superiores ao maior cargo do usuário) deve ser validada tanto no frontend quanto no backend Go, incluindo filtro de audiência E2EE.
-- **Autenticação na Web (Landing & Download):**
-  - Ao acessar rotas públicas na web (`/` e `/download`), **não** executar `checkAuth()`, não chamar `/auth/me` e não conectar WebSocket automaticamente.
-  - A verificação/login de sessão na web deve ocorrer somente quando o usuário clicar para abrir o chat ou entrar (`/@me`, `/signin`, convites). No Electron e Capacitor nativos, o fluxo de entrada direta no app é mantido.
-- **Screen Share & Áudio (Linux, Windows e Web):**
-  - Durante o compartilhamento de tela, **NUNCA** permitir o broadcast/captura do áudio do próprio aplicativo ZeroVC ou da própria guia/aba do ZeroVC no navegador.
-  - Garantir exclusão da fonte própria em todas as plataformas (ex.: exclusão de processo/janela na captura WASAPI no Windows, exclusão do stream/sink do próprio app no Linux PipeWire/PulseAudio e flags de supressão/exclusão da guia atual na Web Audio/DisplayMedia API) para evitar eco e microfonia em loop.
+  - A hierarquia de cargos (não editar cargos iguais ou superiores ao maior cargo do usuário) deve ser validada tanto nos clientes nativos quanto no backend Go, incluindo filtro de audiência E2EE.
+- **Screen Share & Áudio (Linux e Windows):**
+  - Durante o compartilhamento de tela, **NUNCA** permitir o broadcast/captura do áudio do próprio aplicativo ZeroVC.
+  - Garantir exclusão da fonte própria em todas as plataformas desktop (exclusão de processo/janela na captura WASAPI no Windows e exclusão do stream/sink do próprio app no Linux PipeWire/PulseAudio) para evitar eco e microfonia em loop.
+- **Alterações Não Salvas (Configurações de Servidor, Canal e Perfil):**
+  - Alterações em rascunho nos painéis de configuração que sincronizam com o servidor devem permanecer em estado local até o usuário confirmar explicitamente o salvamento (permitindo reverter). Preferências exclusivamente locais podem ser aplicadas imediatamente.
 
 ---
 
-## 4. Controle de Versão & Build
+## 3. Validação, Build e Controle de Versão
 
-- Nunca executar `git push` automaticamente sem solicitação explícita do usuário.
-- Não rodar `npm run build` em `client/` sem necessidade, pois sobrescreve `backend/web/`.
+- **Backend Go:** `cd backend && go vet ./... && go test -race ./... && go build -v ./...`
+- **Desktop / Core Rust:** `cd desktop && cargo test -p zerovc-core -p zerovc-media -p zerovc-ffi && cargo check --workspace`
+- **Android (FFI + Kotlin):**
+  - Em `desktop/`: `cargo ndk -t arm64-v8a -o ../android/app/src/main/jniLibs build -p zerovc-ffi`
+  - Gerar bindings Kotlin: `cargo run -p zerovc-ffi --bin uniffi-bindgen -- generate --library target/aarch64-linux-android/debug/libzerovc_ffi.so --language kotlin --out-dir ../android/app/src/main/java`
+  - Em `android/`: `./gradlew :app:assembleDebug`
+- **Git:** nunca executar `git push` automaticamente sem solicitação explícita do usuário.
+- **Segredos:** nunca commitar keystores (`*.jks`), `android/keystore.properties`, `android/local.properties` ou arquivos `.env`.

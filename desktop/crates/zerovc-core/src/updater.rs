@@ -1,11 +1,16 @@
+#[cfg(not(target_os = "android"))]
 use crate::storage::APP_IDENTIFIER;
 use base64::Engine;
+#[cfg(not(target_os = "android"))]
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::path::PathBuf;
+#[cfg(not(target_os = "android"))]
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -302,6 +307,7 @@ pub fn verify_minisign_file(
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn default_updates_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -309,6 +315,7 @@ fn default_updates_dir() -> PathBuf {
         .join("updates")
 }
 
+#[cfg(not(target_os = "android"))]
 fn ensure_secure_updates_dir(updates_dir: &Path) -> Result<(), String> {
     if let Some(parent) = updates_dir.parent() {
         if let Ok(meta) = std::fs::symlink_metadata(parent) {
@@ -351,6 +358,7 @@ fn validate_https_url(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 fn prepare_clean_dest_file(dest_path: &Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(dest_path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -362,6 +370,7 @@ fn prepare_clean_dest_file(dest_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "android"))]
 async fn stream_response_to_file<F>(
     resp: reqwest::Response,
     url: &str,
@@ -421,6 +430,7 @@ where
     Ok(transferred)
 }
 
+#[cfg(not(target_os = "android"))]
 async fn download_file_to<F>(
     url: &str,
     dest_path: &Path,
@@ -716,49 +726,19 @@ pub async fn download_and_apply_update<F>(
 where
     F: FnMut(UpdateProgress) + Send,
 {
-    let updates_dir = default_updates_dir();
-    ensure_secure_updates_dir(&updates_dir)?;
-
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "android"))]
     {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let updates_dir = default_updates_dir();
+        ensure_secure_updates_dir(&updates_dir)?;
 
-        let dest_path = updates_dir.join("ZeroVC-Setup.exe");
-        let total_bytes = download_file_to(&update.url, &dest_path, &mut progress_cb).await?;
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-        if let Err(err) = verify_minisign_file(&dest_path, &update.signature, UPDATER_PUBKEY) {
-            let _ = tokio::fs::remove_file(&dest_path).await;
-            return Err(err);
-        }
-
-        progress_cb(UpdateProgress {
-            percent: 100.0,
-            transferred: total_bytes.max(1),
-            total: total_bytes.max(1),
-            installing: true,
-        });
-
-        std::process::Command::new(&dest_path)
-            .arg("/S")
-            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Falha ao iniciar ZeroVC-Setup.exe: {e}"))?;
-
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(appimage_os) = std::env::var_os("APPIMAGE") {
-            let appimage_path = PathBuf::from(appimage_os);
-            let dest_path = updates_dir.join("ZeroVC.AppImage.download");
-            let total_bytes =
-                download_file_to(&update.url, &dest_path, &mut progress_cb).await?;
+            let dest_path = updates_dir.join("ZeroVC-Setup.exe");
+            let total_bytes = download_file_to(&update.url, &dest_path, &mut progress_cb).await?;
 
             if let Err(err) = verify_minisign_file(&dest_path, &update.signature, UPDATER_PUBKEY) {
                 let _ = tokio::fs::remove_file(&dest_path).await;
@@ -772,21 +752,63 @@ where
                 installing: true,
             });
 
-            if let Err(err) = replace_appimage(&dest_path, &appimage_path) {
-                let _ = tokio::fs::remove_file(&dest_path).await;
-                return Err(err);
-            }
+            std::process::Command::new(&dest_path)
+                .arg("/S")
+                .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Falha ao iniciar ZeroVC-Setup.exe: {e}"))?;
 
             return Ok(());
         }
 
-        download_and_install_linux_package(&update.version, &updates_dir, progress_cb).await
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(appimage_os) = std::env::var_os("APPIMAGE") {
+                let appimage_path = PathBuf::from(appimage_os);
+                let dest_path = updates_dir.join("ZeroVC.AppImage.download");
+                let total_bytes =
+                    download_file_to(&update.url, &dest_path, &mut progress_cb).await?;
+
+                if let Err(err) =
+                    verify_minisign_file(&dest_path, &update.signature, UPDATER_PUBKEY)
+                {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                    return Err(err);
+                }
+
+                progress_cb(UpdateProgress {
+                    percent: 100.0,
+                    transferred: total_bytes.max(1),
+                    total: total_bytes.max(1),
+                    installing: true,
+                });
+
+                if let Err(err) = replace_appimage(&dest_path, &appimage_path) {
+                    let _ = tokio::fs::remove_file(&dest_path).await;
+                    return Err(err);
+                }
+
+                return Ok(());
+            }
+
+            return download_and_install_linux_package(&update.version, &updates_dir, progress_cb)
+                .await;
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let _ = (&update, &mut progress_cb);
+            Err("Auto-atualização nativa suportada apenas em Windows e Linux".to_string())
+        }
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
     {
         let _ = (&update, &mut progress_cb);
-        Err("Auto-atualização nativa suportada apenas em Windows e Linux".to_string())
+        Err("Auto-atualização nativa não suportada no Android".to_string())
     }
 }
 

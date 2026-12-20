@@ -25,11 +25,11 @@ contents:
     dst: /usr/share/applications/zerovc.desktop
     file_info:
       mode: 0644
-  - src: client/src-tauri/icons/512x512.png
+  - src: desktop/assets/icons/512x512.png
     dst: /usr/share/icons/hicolor/512x512/apps/zerovc.png
     file_info:
       mode: 0644
-  - src: client/src-tauri/icons/32x32.png
+  - src: desktop/assets/icons/32x32.png
     dst: /usr/share/icons/hicolor/32x32/apps/zerovc.png
     file_info:
       mode: 0644

@@ -25,8 +25,8 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/i
 cp "$BIN_PATH" "$APPDIR/usr/bin/zerovc"
 chmod 0755 "$APPDIR/usr/bin/zerovc"
 
-cp client/src-tauri/icons/512x512.png "$APPDIR/zerovc.png"
-cp client/src-tauri/icons/512x512.png "$APPDIR/usr/share/icons/hicolor/512x512/apps/zerovc.png"
+cp desktop/assets/icons/512x512.png "$APPDIR/zerovc.png"
+cp desktop/assets/icons/512x512.png "$APPDIR/usr/share/icons/hicolor/512x512/apps/zerovc.png"
 ln -sf zerovc.png "$APPDIR/.DirIcon"
 
 sed 's|^Exec=/usr/bin/zerovc|Exec=zerovc|' desktop/packaging/linux/zerovc.desktop > "$APPDIR/zerovc.desktop"

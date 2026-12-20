@@ -20,17 +20,4 @@ func TestConfigHelpers(t *testing.T) {
 	if !IsProduction() {
 		t.Fatal("expected IsProduction() true when APP_ENV=production")
 	}
-
-	if IsTurnstileSecretConfigured("") || IsTurnstileSecretConfigured("sua_turnstile_secret_key_aqui") || IsTurnstileSecretConfigured("your_key") {
-		t.Fatal("expected placeholder secret keys to be treated as unconfigured")
-	}
-	if !IsTurnstileSecretConfigured("0x4AAAAAAA_real_secret") {
-		t.Fatal("expected real secret key to be configured")
-	}
-	if IsTurnstileSiteKeyConfigured("") || IsTurnstileSiteKeyConfigured("sua_turnstile_site_key_aqui") {
-		t.Fatal("expected placeholder site keys to be treated as unconfigured")
-	}
-	if !IsTurnstileSiteKeyConfigured("0x4AAAAAAA_real_site") {
-		t.Fatal("expected real site key to be configured")
-	}
 }

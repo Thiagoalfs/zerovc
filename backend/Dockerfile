@@ -24,10 +24,9 @@ RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=builder /app/zerovc-server .
 
-# Copy static Web App assets into container
-COPY --from=builder /app/web ./web
-
-RUN chown -R appuser:appgroup /app
+# Copy static assets (icons/favicons) and ensure downloads directory exists
+COPY --from=builder /app/static ./static
+RUN mkdir -p /app/downloads && chown -R appuser:appgroup /app
 
 USER appuser
 

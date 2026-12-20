@@ -11,7 +11,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/mail"
-	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -35,254 +34,36 @@ type failed2FAAttempt struct {
 }
 
 type AuthHandler struct {
-	db               *database.DB
-	auth             *auth.Service
-	email            *email.Service
-	csrf             *middleware.CSRFService
-	hub              *gateway.Hub
-	twoFAAttempts    *cache.TTLCache[uuid.UUID, failed2FAAttempt]
-	desktopAuthCodes *cache.TTLCache[string, uuid.UUID]
+	db            *database.DB
+	auth          *auth.Service
+	email         *email.Service
+	csrf          *middleware.CSRFService
+	hub           *gateway.Hub
+	twoFAAttempts *cache.TTLCache[uuid.UUID, failed2FAAttempt]
 }
 
 func NewAuthHandler(db *database.DB, authService *auth.Service, emailService *email.Service, csrfService *middleware.CSRFService, hub *gateway.Hub) *AuthHandler {
 	return &AuthHandler{
-		db:               db,
-		auth:             authService,
-		email:            emailService,
-		csrf:             csrfService,
-		hub:              hub,
-		twoFAAttempts:    cache.NewTTLCache[uuid.UUID, failed2FAAttempt](10000, 15*time.Minute),
-		desktopAuthCodes: cache.NewTTLCache[string, uuid.UUID](1000, 5*time.Minute),
+		db:            db,
+		auth:          authService,
+		email:         emailService,
+		csrf:          csrfService,
+		hub:           hub,
+		twoFAAttempts: cache.NewTTLCache[uuid.UUID, failed2FAAttempt](10000, 15*time.Minute),
 	}
 }
 
 type RegisterRequest struct {
-	Username       string `json:"username"`
-	Email          string `json:"email"`
-	Password       string `json:"password"`
-	TurnstileToken string `json:"turnstile_token,omitempty"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
 }
 
 type LoginRequest struct {
 	Email          string `json:"email"`
 	Password       string `json:"password"`
 	Code           string `json:"code,omitempty"` // Optional 2FA TOTP code
-	TurnstileToken string `json:"turnstile_token,omitempty"`
 	TwoFAChallenge string `json:"twofa_challenge,omitempty"`
-}
-
-type TurnstileVerifyResponse struct {
-	Success     bool      `json:"success"`
-	ChallengeTS time.Time `json:"challenge_ts,omitempty"`
-	Hostname    string    `json:"hostname,omitempty"`
-	ErrorCodes  []string  `json:"error-codes,omitempty"`
-	Action      string    `json:"action,omitempty"`
-	CData       string    `json:"cdata,omitempty"`
-}
-
-func (h *AuthHandler) GetTurnstileConfig(w http.ResponseWriter, r *http.Request) {
-	secretKey := strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
-	siteKey := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
-
-	isConfigured := config.IsTurnstileSecretConfigured(secretKey) && config.IsTurnstileSiteKeyConfigured(siteKey)
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
-		"enabled":  isConfigured,
-		"site_key": siteKey,
-	})
-}
-
-// GetTurnstileWidget serves an HTTPS page that renders Cloudflare Turnstile
-// on the official domain. In desktop mode (?desktop=1), it renders a full-page
-// dark ZeroVC verification screen and redirects to /__turnstile_done?token=...
-func (h *AuthHandler) GetTurnstileWidget(w http.ResponseWriter, r *http.Request) {
-	siteKey := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
-	isDesktop := r.URL.Query().Get("desktop") == "1"
-	rawCallback := strings.TrimSpace(r.URL.Query().Get("callback"))
-	safeCallback := ""
-	if rawCallback != "" {
-		if cbURL, err := url.Parse(rawCallback); err == nil && cbURL.Scheme == "http" {
-			host := cbURL.Hostname()
-			if host == "127.0.0.1" || host == "localhost" {
-				safeCallback = cbURL.String()
-			}
-		}
-	}
-	rawAction := strings.TrimSpace(r.URL.Query().Get("action"))
-	var cleanAction strings.Builder
-	for _, ch := range rawAction {
-		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' {
-			cleanAction.WriteRune(ch)
-			if cleanAction.Len() >= 32 {
-				break
-			}
-		}
-	}
-
-	siteKeyJSON, _ := json.Marshal(siteKey)
-	actionJSON, _ := json.Marshal(cleanAction.String())
-	isDesktopJSON, _ := json.Marshal(isDesktop)
-	callbackJSON, _ := json.Marshal(safeCallback)
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	if !isDesktop {
-		w.Header().Set("Content-Security-Policy", fmt.Sprintf("frame-ancestors %s http://localhost:5173 http://tauri.localhost https://tauri.localhost tauri://localhost;", config.AppURL()))
-	}
-
-	pageStyle := `html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; display: flex; justify-content: center; align-items: center; min-height: 68px; }`
-	cardStart := `<div id="cf-turnstile"></div>`
-	if isDesktop {
-		pageStyle = `
-    :root { color-scheme: dark; }
-    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #1e1f22; color: #f2f3f5; display: flex; align-items: center; justify-content: center; }
-    .card { width: 100%; max-width: 400px; padding: 28px 24px; border-radius: 12px; background: #2b2d31; border: 1px solid rgba(255,255,255,0.08); box-shadow: 0 16px 40px rgba(0,0,0,0.45); text-align: center; }
-    .title { font-size: 20px; font-weight: 700; margin: 0 0 6px; color: #fff; }
-    .subtitle { font-size: 13px; color: #b5bac1; margin: 0 0 20px; }
-    #cf-turnstile { display: flex; justify-content: center; min-height: 65px; }
-    .back { display: inline-block; margin-top: 18px; font-size: 13px; color: #949ba4; text-decoration: none; }
-    .back:hover { color: #dbdee1; text-decoration: underline; }
-    `
-		backLink := `<a class="back" href="/__turnstile_cancel">Voltar para o login</a>`
-		if safeCallback != "" {
-			backLink = ""
-		}
-		cardStart = fmt.Sprintf(`
-  <div class="card">
-    <h1 class="title">ZeroVC</h1>
-    <p class="subtitle">Confirme que você é humano para continuar</p>
-    <div id="cf-turnstile"></div>
-    %s
-  </div>`, backLink)
-	}
-
-	fmt.Fprintf(w, `<!DOCTYPE html>
-<html lang="pt-BR">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <style>%s</style>
-  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
-</head>
-<body>
-  %s
-  <script>
-    (function () {
-      var siteKey = %s;
-      var action = %s;
-      var isDesktop = %s;
-      var callbackUrl = %s;
-      var widgetId = null;
-
-      function notify(type, token) {
-        if (isDesktop) {
-          if (type === 'success' && token) {
-            if (callbackUrl) {
-              var sep = callbackUrl.indexOf('?') >= 0 ? '&' : '?';
-              window.location.href = callbackUrl + sep + 'token=' + encodeURIComponent(token);
-            } else {
-              window.location.href = '/__turnstile_done?token=' + encodeURIComponent(token);
-            }
-          }
-          return;
-        }
-        if (window.parent && window.parent !== window) {
-          window.parent.postMessage({ source: 'zerovc-turnstile', type: type, token: token || null }, '*');
-        }
-      }
-
-      window.addEventListener('message', function (event) {
-        if (event.data && event.data.source === 'zerovc-turnstile' && event.data.type === 'reset') {
-          if (widgetId !== null && window.turnstile) {
-            try { window.turnstile.reset(widgetId); } catch (e) {}
-          }
-        }
-      });
-
-      function mount() {
-        if (!window.turnstile || !siteKey) return false;
-        var opts = {
-          sitekey: siteKey,
-          theme: 'dark',
-          callback: function (token) { notify('success', token); },
-          'error-callback': function () { notify('error'); },
-          'expired-callback': function () { notify('expired'); },
-          'timeout-callback': function () { notify('expired'); }
-        };
-        if (action) opts.action = action;
-        widgetId = window.turnstile.render('#cf-turnstile', opts);
-        return true;
-      }
-
-      if (!mount()) {
-        var timer = setInterval(function () {
-          if (mount()) clearInterval(timer);
-        }, 100);
-      }
-    })();
-  </script>
-</body>
-</html>`, pageStyle, cardStart, string(siteKeyJSON), string(actionJSON), string(isDesktopJSON), string(callbackJSON))
-}
-
-func verifyTurnstileToken(token string) bool {
-	secretKey := strings.TrimSpace(os.Getenv("TURNSTILE_SECRET_KEY"))
-	siteKey := strings.TrimSpace(os.Getenv("TURNSTILE_SITE_KEY"))
-
-	// Se nenhuma chave secreta foi configurada no ambiente (.env) ou está com o placeholder de exemplo,
-	// permite passar (modo de compatibilidade/desenvolvimento local).
-	if !config.IsTurnstileSecretConfigured(secretKey) {
-		return true
-	}
-
-	// Se a chave pública (site key) não foi configurada no servidor e o token veio em branco,
-	// significa que o widget não pôde ser renderizado para o usuário; libera o acesso sem bloquear.
-	if !config.IsTurnstileSiteKeyConfigured(siteKey) && strings.TrimSpace(token) == "" {
-		log.Printf("[Turnstile] TURNSTILE_SITE_KEY não configurada no servidor e token vazio; liberando autenticação.")
-		return true
-	}
-
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return false
-	}
-
-	formData := url.Values{}
-	formData.Set("secret", secretKey)
-	formData.Set("response", token)
-	// Nota: não enviamos 'remoteip' pois em redes com Docker/Traefik/Cloudflare proxy
-	// o IP interno pode divergir do IP do visitante e causar erro 'invalid-remoteip' na Cloudflare.
-
-	client := &http.Client{
-		Timeout: 6 * time.Second,
-	}
-
-	resp, err := client.PostForm("https://challenges.cloudflare.com/turnstile/v0/siteverify", formData)
-	if err != nil {
-		log.Printf("[Turnstile] Erro de rede ao validar token: %v", err)
-		return false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		log.Printf("[Turnstile] Cloudflare retornou status HTTP %d", resp.StatusCode)
-		return false
-	}
-
-	var verifyRes TurnstileVerifyResponse
-	if err := json.NewDecoder(resp.Body).Decode(&verifyRes); err != nil {
-		log.Printf("[Turnstile] Erro ao decodificar JSON da Cloudflare: %v", err)
-		return false
-	}
-
-	if !verifyRes.Success {
-		log.Printf("[Turnstile] Validação falhou: error-codes=%v", verifyRes.ErrorCodes)
-		return false
-	}
-
-	return true
 }
 
 type VerifyEmailRequest struct {
@@ -356,11 +137,6 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	var req RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid request payload"}`, http.StatusBadRequest)
-		return
-	}
-
-	if !verifyTurnstileToken(req.TurnstileToken) {
-		http.Error(w, `{"error":"Falha na verificação de segurança (Turnstile). Por favor, tente novamente."}`, http.StatusBadRequest)
 		return
 	}
 
@@ -814,12 +590,6 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		challengeUserID, validChallenge = h.auth.Validate2FAChallenge(challengeToken, req.Email)
 	}
 
-	// Always verify Turnstile before touching DB/password unless a valid signed 2FA challenge from step 1 is presented
-	if !validChallenge && !verifyTurnstileToken(req.TurnstileToken) {
-		http.Error(w, `{"error":"Falha na verificação de segurança (Turnstile). Por favor, tente novamente."}`, http.StatusBadRequest)
-		return
-	}
-
 	var user models.User
 	query := `
 		SELECT id, username, email, password_hash, display_name, avatar_url, banner_url, bio, status, custom_status, COALESCE(two_factor_secret, ''), email_verified, COALESCE(e2ee_backup_enabled, true), created_at, updated_at
@@ -1021,99 +791,6 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 		CSRFToken: csrfToken,
 	}
 	json.NewEncoder(w).Encode(response)
-}
-
-// CreateDesktopAuthCode issues a short-lived, single-use code for handing off an
-// authenticated browser session to the desktop client via zerovc://auth?code=...
-func (h *AuthHandler) CreateDesktopAuthCode(w http.ResponseWriter, r *http.Request) {
-	userID, ok := auth.GetUserIDFromContext(r.Context())
-	if !ok {
-		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-		return
-	}
-
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		http.Error(w, `{"error":"failed to generate code"}`, http.StatusInternalServerError)
-		return
-	}
-	code := hex.EncodeToString(raw)
-
-	h.desktopAuthCodes.Set(code, userID, 2*time.Minute)
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{
-		"code": code,
-	})
-}
-
-// ExchangeDesktopAuthCode exchanges a single-use code from zerovc://auth?code=...
-// for a desktop session JWT + CSRF token.
-func (h *AuthHandler) ExchangeDesktopAuthCode(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Code string `json:"code"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Code) == "" {
-		http.Error(w, `{"error":"código inválido"}`, http.StatusBadRequest)
-		return
-	}
-
-	code := strings.TrimSpace(req.Code)
-	entryUserID, exists := h.desktopAuthCodes.Take(code)
-	if !exists {
-		http.Error(w, `{"error":"código expirado ou inválido. Tente entrar novamente."}`, http.StatusUnauthorized)
-		return
-	}
-
-	var user models.User
-	query := `
-		SELECT id, username, email, COALESCE(phone_number, ''), display_name, avatar_url, banner_url, bio,
-		       COALESCE(NULLIF(NULLIF(status, 'offline'), ''), NULLIF(NULLIF(saved_status, 'offline'), ''), 'online'),
-		       custom_status,
-		       COALESCE(two_factor_secret, ''), email_verified,
-		       COALESCE(custom_activity, 'null'::jsonb), COALESCE(show_activity_status, true), COALESCE(auto_detect_activity, true),
-		       COALESCE(server_folders, '[]'::jsonb), COALESCE(guild_positions, '[]'::jsonb),
-		       COALESCE(e2ee_backup_enabled, true),
-		       created_at, updated_at
-		FROM users
-		WHERE id = $1
-	`
-	err := h.db.Pool.QueryRow(r.Context(), query, entryUserID).Scan(
-		&user.ID, &user.Username, &user.Email, &user.PhoneNumber, &user.DisplayName, &user.AvatarURL, &user.BannerURL, &user.Bio, &user.Status, &user.CustomStatus,
-		&user.TwoFactorSecret, &user.EmailVerified,
-		&user.CustomActivity, &user.ShowActivityStatus, &user.AutoDetectActivity,
-		&user.ServerFolders, &user.GuildPositions,
-		&user.E2EEBackupEnabled,
-		&user.CreatedAt, &user.UpdatedAt,
-	)
-	if err != nil {
-		http.Error(w, `{"error":"usuário não encontrado"}`, http.StatusNotFound)
-		return
-	}
-
-	user.TwoFactorEnabled = user.TwoFactorSecret != ""
-
-	token, err := h.auth.GenerateToken(user.ID, user.Username)
-	if err != nil {
-		http.Error(w, `{"error":"failed to generate token"}`, http.StatusInternalServerError)
-		return
-	}
-
-	h.recordSession(r.Context(), user.ID, token, r)
-	setAuthCookie(w, r, token)
-
-	var csrfToken string
-	if h.csrf != nil {
-		csrfToken, _ = h.csrf.GenerateToken(user.ID)
-		h.csrf.SetCookie(w, csrfToken, isSecureRequest(r))
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(AuthResponse{
-		Token:     token,
-		CSRFToken: csrfToken,
-		User:      user.ToPublic(),
-	})
 }
 
 // Session Helpers and Handlers

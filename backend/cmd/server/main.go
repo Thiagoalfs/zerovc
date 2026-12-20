@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"html"
 	"log"
 	"net/http"
 	"os"
@@ -76,7 +75,8 @@ func main() {
 	livekitKey := mustGetEnv("LIVEKIT_API_KEY")
 	livekitSecret := mustGetEnv("LIVEKIT_API_SECRET")
 	validateSecret("LIVEKIT_API_SECRET", livekitSecret)
-	webDir := getEnv("WEB_DIR", "./web")
+	staticDir := getEnv("STATIC_DIR", "./static")
+	downloadsDir := getEnv("DOWNLOADS_DIR", "./downloads")
 
 	log.Printf("[ZeroVC] Starting backend on port %s...", port)
 
@@ -170,9 +170,7 @@ func main() {
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			if r.URL.Path != "/api/auth/turnstile-widget" {
-				w.Header().Set("X-Frame-Options", "DENY")
-			}
+			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 			if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") || os.Getenv("APP_ENV") == "production" {
 				w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
@@ -264,11 +262,6 @@ func main() {
 	// Public E2EE Protocol Discovery & Capability Config
 	r.With(timeoutMW).Get("/api/e2ee/config", e2eeHandler.GetConfig)
 
-	// Public Turnstile Config & Embedded Widget (for Desktop Tauri WebView)
-	r.With(timeoutMW).Get("/api/auth/turnstile-config", authHandler.GetTurnstileConfig)
-	r.Get("/api/auth/turnstile-widget", authHandler.GetTurnstileWidget)
-	r.With(timeoutMW, limitByClientIP(10, time.Minute)).Post("/api/auth/desktop-exchange", authHandler.ExchangeDesktopAuthCode)
-
 	// Protected API Routes
 	r.Group(func(r chi.Router) {
 		r.Use(func(next http.Handler) http.Handler {
@@ -308,7 +301,6 @@ func main() {
 
 		// Current User & Profile Customization
 		r.Get("/api/auth/me", authHandler.Me)
-		r.With(sensitiveActionLimiter.Middleware).Post("/api/auth/desktop-code", authHandler.CreateDesktopAuthCode)
 		r.Get("/api/auth/sessions", authHandler.GetSessions)
 		r.With(sensitiveActionLimiter.Middleware).Post("/api/auth/sessions/{id}/revoke", authHandler.RevokeSession)
 		r.With(sensitiveActionLimiter.Middleware).Post("/api/auth/sessions/revoke-others", authHandler.RevokeOtherSessions)
@@ -557,7 +549,7 @@ func main() {
 	})
 
 	// 7. Downloads Route
-	downloadsDir := filepath.Join(webDir, "downloads")
+	os.MkdirAll(downloadsDir, 0755)
 	r.Get("/downloads/*", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -565,82 +557,26 @@ func main() {
 		http.StripPrefix("/downloads/", http.FileServer(http.Dir(downloadsDir))).ServeHTTP(w, r)
 	})
 
-	// SSR Desktop Auth & Download Pages (mounted before SPA fallback)
-	r.Get("/desktop-auth", authHandler.ServeDesktopAuthPage)
-	r.Get("/desktop-auth/", authHandler.ServeDesktopAuthPage)
-	r.Get("/download", authHandler.ServeDownloadPage)
-	r.Get("/download/", authHandler.ServeDownloadPage)
-
-	// 8. Serve Web Application (Single Page Application com SSR de Meta Tags para redes sociais e mensageiros)
-	if _, err := os.Stat(webDir); err == nil {
-		fileServer := http.FileServer(http.Dir(webDir))
-		indexHTMLPath := filepath.Join(webDir, "index.html")
-
-		r.Get("/*", func(w http.ResponseWriter, r *http.Request) {
-			path := r.URL.Path
-			if strings.HasPrefix(path, "/api") || path == "/ws" || path == "/health" {
+	// 8. Static brand assets (icons/favicons)
+	for _, asset := range []string{"/icon.png", "/favicon.ico", "/favicon-16x16.png", "/favicon-32x32.png", "/app-icon.svg"} {
+		filePath := filepath.Join(staticDir, strings.TrimPrefix(asset, "/"))
+		r.Get(asset, func(w http.ResponseWriter, r *http.Request) {
+			if _, err := os.Stat(filePath); err != nil {
 				http.NotFound(w, r)
 				return
 			}
-
-			fpath := filepath.Join(webDir, filepath.Clean(path))
-			if info, err := os.Stat(fpath); err == nil && !info.IsDir() {
-				if strings.HasPrefix(path, "/assets/") {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				} else {
-					w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-				}
-				fileServer.ServeHTTP(w, r)
-				return
-			}
-
-			// Read index.html
-			rawIndex, err := os.ReadFile(indexHTMLPath)
-			if err != nil {
-				http.ServeFile(w, r, indexHTMLPath)
-				return
-			}
-
-			htmlStr := string(rawIndex)
-
-			// 1. Dynamic Server Invite Meta Tags: /invite/:code or /invites/:code
-			trimmedPath := strings.Trim(path, "/")
-			segments := strings.Split(trimmedPath, "/")
-			if len(segments) >= 2 && (segments[0] == "invite" || segments[0] == "invites") && len(segments[1]) == 10 {
-				code := segments[1]
-				if guildName, guildIcon, memberCount, ok := inviteHandler.GetInvitePreviewMeta(r.Context(), code); ok {
-					inviteTitle := fmt.Sprintf("Você foi convidado para participar do servidor %s no ZeroVC!", guildName)
-					inviteDesc := fmt.Sprintf("Junte-se a %d membros no servidor %s. Converse por voz, vídeo e texto com latência zero.", memberCount, guildName)
-					inviteImg := appURL + "/icon.png"
-					if guildIcon != nil && *guildIcon != "" {
-						if strings.HasPrefix(*guildIcon, "http") {
-							inviteImg = *guildIcon
-						} else {
-							inviteImg = fmt.Sprintf("%s%s", appURL, *guildIcon)
-						}
-					}
-
-					// Replace OpenGraph & Twitter tags
-					htmlStr = strings.ReplaceAll(htmlStr, "<title>ZeroVC | Voz, Vídeo e Mensagens em Tempo Real</title>", fmt.Sprintf("<title>%s | Convite ZeroVC</title>", html.EscapeString(guildName)))
-					htmlStr = strings.ReplaceAll(htmlStr, `content="ZeroVC | Voz, Vídeo e Mensagens em Tempo Real"`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteTitle)))
-					htmlStr = strings.ReplaceAll(htmlStr, `content="Comunicação por voz, vídeo e texto ultrarrápida, moderna e sem limites para suas comunidades e amigos."`, fmt.Sprintf(`content="%s"`, html.EscapeString(inviteDesc)))
-					htmlStr = strings.ReplaceAll(htmlStr, fmt.Sprintf(`content="%s/icon.png"`, config.DefaultAppURL), fmt.Sprintf(`content="%s"`, html.EscapeString(inviteImg)))
-				}
-			}
-
-			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-			w.Header().Set("Pragma", "no-cache")
-			w.Header().Set("Expires", "0")
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Write([]byte(htmlStr))
-		})
-		log.Printf("[ZeroVC] Web App enabled: serving from %s", webDir)
-	} else {
-		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"name":"ZeroVC API","status":"online","version":"1.0.1"}`))
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			http.ServeFile(w, r, filePath)
 		})
 	}
+
+	// SSR Download & Invite Pages
+	r.Get("/", authHandler.ServeDownloadPage)
+	r.Get("/download", authHandler.ServeDownloadPage)
+	r.Get("/download/", authHandler.ServeDownloadPage)
+	r.Get("/invite/{code}", inviteHandler.ServeInvitePage)
+	r.Get("/invites/{code}", inviteHandler.ServeInvitePage)
 
 	// 9. Graceful Server Lifecycle (ReadHeaderTimeout avoids Slowloris without truncating downloads or WebSockets)
 	server := &http.Server{

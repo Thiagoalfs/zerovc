@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ZeroVC</string>
+    <string name="voice_channel_name">Chamada de voz</string>
+    <string name="voice_channel_desc">Notificação persistente enquanto você está em uma chamada de voz</string>
+</resources>

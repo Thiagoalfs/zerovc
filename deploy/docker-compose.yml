@@ -81,6 +81,7 @@ services:
       PORT: "8080"
       APP_ENV: "production"
       UPLOAD_DIR: "/app/assets"
+      DOWNLOADS_DIR: "/app/downloads"
       DATABASE_URL: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@zerovc-postgres:5432/${POSTGRES_DB}?sslmode=disable"
       JWT_SECRET: "${JWT_SECRET}"
       LIVEKIT_URL: "ws://livekit:7880"
@@ -92,11 +93,9 @@ services:
       APP_URL: "${APP_URL}"
       RAWG_API_KEY: "${RAWG_API_KEY}"
       KLIPY_API_KEY: "${KLIPY_API_KEY}"
-      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY}"
-      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY}"
     volumes:
       - assets_data:/app/assets
-      - ../backend/web:/app/web
+      - ../backend/downloads:/app/downloads
     labels:
       - "traefik.enable=true"
       - "traefik.docker.network=coolify"

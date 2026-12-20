@@ -4,6 +4,7 @@ members = [
     "crates/zerovc-core",
     "crates/zerovc-media",
     "crates/zerovc-gpui",
+    "crates/zerovc-ffi",
 ]
 
 [workspace.package]
