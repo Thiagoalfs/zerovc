@@ -20,6 +20,7 @@ import uniffi.zerovc_ffi.FfiGuild
 import uniffi.zerovc_ffi.FfiLoginOutcome
 import uniffi.zerovc_ffi.FfiMessage
 import uniffi.zerovc_ffi.FfiRegisterResult
+import uniffi.zerovc_ffi.FfiServerHealth
 import uniffi.zerovc_ffi.FfiUpdateInfo
 import uniffi.zerovc_ffi.FfiUser
 import uniffi.zerovc_ffi.FfiVoiceConnection
@@ -50,6 +51,7 @@ sealed interface ActiveConversation {
 
 data class ZeroVcState(
     val initializing: Boolean = true,
+    val serverUrl: String = "",
     val isAuthenticated: Boolean = false,
     val currentUser: FfiUser? = null,
     val wsConnected: Boolean = false,
@@ -91,7 +93,7 @@ class ZeroVcRepository private constructor(context: Context) {
         val secretStore = AndroidSecretStore(appContext)
         ZeroVcClient(
             dataDir = dataDir.absolutePath,
-            baseUrl = BuildConfig.API_BASE_URL,
+            baseUrl = "",
             secretStore = secretStore,
             listener = listener
         )
@@ -100,11 +102,19 @@ class ZeroVcRepository private constructor(context: Context) {
     fun initialize() {
         scope.launch {
             try {
+                val currentServerUrl = client.getServerUrl()
+                _state.update { it.copy(serverUrl = currentServerUrl) }
                 val hasSession = client.hasSavedSession()
                 if (hasSession) {
                     bootstrapAndConnect()
                 } else {
-                    _state.update { it.copy(initializing = false, isAuthenticated = false) }
+                    _state.update {
+                        it.copy(
+                            initializing = false,
+                            serverUrl = currentServerUrl,
+                            isAuthenticated = false
+                        )
+                    }
                 }
             } catch (e: Exception) {
                 _state.update {
@@ -117,6 +127,41 @@ class ZeroVcRepository private constructor(context: Context) {
             }
             checkForUpdates()
         }
+    }
+
+    // ---- Server Config ----
+
+    suspend fun setServerUrl(rawUrl: String): String = withContext(Dispatchers.IO) {
+        val previous = _state.value.serverUrl
+        val normalized = client.setServerUrl(rawUrl.trim())
+        if (normalized != previous) {
+            _state.update { current ->
+                current.copy(
+                    serverUrl = normalized,
+                    isAuthenticated = false,
+                    currentUser = null,
+                    wsConnected = false,
+                    e2eeReady = false,
+                    guilds = emptyList(),
+                    channelsByGuild = emptyMap(),
+                    selectedGuildId = null,
+                    dmRooms = emptyList(),
+                    activeConversation = null,
+                    messages = emptyList(),
+                    loadingMessages = false,
+                    sendingMessage = false,
+                    lastError = null,
+                    statusNotice = null
+                )
+            }
+        } else {
+            _state.update { it.copy(serverUrl = normalized) }
+        }
+        normalized
+    }
+
+    suspend fun checkServerHealth(rawUrl: String): FfiServerHealth = withContext(Dispatchers.IO) {
+        client.checkServerHealth(rawUrl.trim())
     }
 
     // ---- Auth ----
@@ -176,6 +221,7 @@ class ZeroVcRepository private constructor(context: Context) {
         } finally {
             _state.value = ZeroVcState(
                 initializing = false,
+                serverUrl = _state.value.serverUrl,
                 isAuthenticated = false,
                 availableUpdate = _state.value.availableUpdate
             )
@@ -439,6 +485,7 @@ class ZeroVcRepository private constructor(context: Context) {
             FfiEventKind.SESSION_REVOKED -> {
                 _state.value = ZeroVcState(
                     initializing = false,
+                    serverUrl = _state.value.serverUrl,
                     isAuthenticated = false,
                     lastError = "Sua sessão expirou. Faça login novamente."
                 )

@@ -1,0 +1,103 @@
+# Local / VPN (Radmin, Tailscale, LAN) self-hosted stack without Traefik or SSL.
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: zerovc-local-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-zerovc}
+      POSTGRES_USER: ${POSTGRES_USER:-zerovc_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata_local:/var/lib/postgresql/data
+      - ./postgres-tuned.conf:/etc/postgresql/postgresql.conf:ro
+    command: postgres -c config_file=/etc/postgresql/postgresql.conf
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-zerovc_user} -d ${POSTGRES_DB:-zerovc}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - zerovc-local-net
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+
+  livekit:
+    image: livekit/livekit-server:latest
+    container_name: zerovc-local-livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml --node-ip ${HOST_IP}
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY}: ${LIVEKIT_API_SECRET}"
+      NODE_IP: "${HOST_IP}"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
+      - "50000-50050:50000-50050/udp"
+    networks:
+      - zerovc-local-net
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: zerovc-local-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      APP_ENV: "local"
+      APP_URL: "http://${HOST_IP}:${PORT:-8080}"
+      UPLOAD_DIR: "/app/assets"
+      DOWNLOADS_DIR: "/app/downloads"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-zerovc_user}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-zerovc}?sslmode=disable"
+      JWT_SECRET: "${JWT_SECRET}"
+      LIVEKIT_URL: "ws://livekit:7880"
+      LIVEKIT_PUBLIC_URL: "auto"
+      LIVEKIT_PUBLIC_PORT: "${LIVEKIT_PUBLIC_PORT:-7880}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET}"
+      REQUIRE_EMAIL_VERIFICATION: "${REQUIRE_EMAIL_VERIFICATION:-false}"
+      RESEND_API_KEY: "${RESEND_API_KEY:-}"
+      RESEND_FROM_EMAIL: "${RESEND_FROM_EMAIL:-ZeroVC <noreply@localhost>}"
+      RAWG_API_KEY: "${RAWG_API_KEY:-}"
+      KLIPY_API_KEY: "${KLIPY_API_KEY:-}"
+    volumes:
+      - assets_local:/app/assets
+    networks:
+      - zerovc-local-net
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+
+volumes:
+  pgdata_local:
+  assets_local:
+
+networks:
+  zerovc-local-net:
+    driver: bridge

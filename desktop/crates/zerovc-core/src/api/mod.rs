@@ -16,7 +16,7 @@ use thiserror::Error;
 use tokio::sync::RwLock;
 use url::form_urlencoded;
 
-pub const DEFAULT_SERVER_URL: &str = "https://zerovc.safiroko.xyz";
+pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
 pub const CLIENT_E2EE_VERSION: &str = "1";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
@@ -347,6 +347,131 @@ pub struct AuditLogEntry {
     #[serde(default)]
     pub details: Option<Value>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerHealthInfo {
+    pub status: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub require_email_verification: Option<bool>,
+    pub normalized_url: String,
+}
+
+fn looks_like_local_host_or_port(raw: &str) -> bool {
+    let authority = raw.split('/').next().unwrap_or(raw);
+    if authority.starts_with('[') {
+        return true;
+    }
+    let (host, has_explicit_port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (h, true),
+        _ => (authority, false),
+    };
+    if has_explicit_port {
+        return true;
+    }
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv4Addr>().is_ok()
+}
+
+pub fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL do servidor vazia.".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (candidate, added_http) = if lower.starts_with("http://") || lower.starts_with("https://") {
+        (trimmed.to_string(), false)
+    } else if trimmed.contains("://") {
+        (trimmed.to_string(), false)
+    } else if looks_like_local_host_or_port(trimmed) {
+        (format!("http://{trimmed}"), true)
+    } else {
+        (format!("https://{trimmed}"), false)
+    };
+
+    let mut parsed =
+        url::Url::parse(&candidate).map_err(|e| format!("URL do servidor inválida: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Esquema inválido '{}': use http:// ou https://.",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.has_host() {
+        return Err("URL do servidor sem host.".to_string());
+    }
+
+    if added_http && parsed.port().is_none() {
+        let _ = parsed.set_port(Some(8080));
+    }
+
+    let mut path = parsed.path().trim_end_matches('/').to_string();
+    if let Some(stripped) = path.strip_suffix("/api") {
+        path = stripped.trim_end_matches('/').to_string();
+    }
+    parsed.set_path(&path);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+pub async fn check_server_health(raw_url: &str) -> Result<ServerHealthInfo, ApiError> {
+    let normalized_url = normalize_server_url(raw_url).map_err(|message| ApiError::Http {
+        status: 400,
+        message,
+        requires_2fa: false,
+        upgrade_required: false,
+        min_version: None,
+    })?;
+
+    let client = reqwest::Client::builder()
+        .user_agent("ZeroVC-Desktop/2.0.0")
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(4))
+        .build()?;
+
+    let health_url = format!("{normalized_url}/health");
+    let resp = client.get(&health_url).send().await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        return Err(parse_http_error(status, resp).await);
+    }
+
+    let body = resp.text().await.unwrap_or_default();
+    if let Ok(val) = serde_json::from_str::<Value>(&body) {
+        if val.is_object() {
+            let status = val
+                .get("status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("ok")
+                .to_string();
+            let version = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let require_email_verification = val
+                .get("require_email_verification")
+                .and_then(|v| v.as_bool());
+            return Ok(ServerHealthInfo {
+                status,
+                version,
+                require_email_verification,
+                normalized_url,
+            });
+        }
+    }
+
+    Ok(ServerHealthInfo {
+        status: "ok".to_string(),
+        version: None,
+        require_email_verification: None,
+        normalized_url,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2386,5 +2511,48 @@ mod tests {
             }
             _ => panic!("expected Authenticated"),
         }
+    }
+
+    #[test]
+    fn test_normalize_server_url() {
+        assert_eq!(
+            normalize_server_url("26.10.20.30").unwrap(),
+            "http://26.10.20.30:8080"
+        );
+        assert_eq!(
+            normalize_server_url("26.10.20.30:9000").unwrap(),
+            "http://26.10.20.30:9000"
+        );
+        assert_eq!(
+            normalize_server_url("localhost").unwrap(),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            normalize_server_url("127.0.0.1:8080").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_server_url("[::1]:8080").unwrap(),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://192.168.1.5:8080/").unwrap(),
+            "http://192.168.1.5:8080"
+        );
+        assert_eq!(
+            normalize_server_url("http://26.10.20.30:8080/api").unwrap(),
+            "http://26.10.20.30:8080"
+        );
+        assert_eq!(
+            normalize_server_url("https://zerovc.safiroko.xyz/").unwrap(),
+            "https://zerovc.safiroko.xyz"
+        );
+        assert_eq!(
+            normalize_server_url("zerovc.safiroko.xyz").unwrap(),
+            "https://zerovc.safiroko.xyz"
+        );
+        assert!(normalize_server_url("").is_err());
+        assert!(normalize_server_url("   ").is_err());
+        assert!(normalize_server_url("ftp://bad").is_err());
     }
 }

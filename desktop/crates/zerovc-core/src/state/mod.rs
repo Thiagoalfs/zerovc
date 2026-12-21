@@ -1,8 +1,9 @@
 mod e2ee;
 
 use crate::api::{
-    ApiClient, ApiError, ChannelPositionUpdate, SendMessageRequest, ToDeviceMessage,
-    UpdateProfileRequest, UpdateVoiceStateRequest,
+    check_server_health, normalize_server_url, ApiClient, ApiError, ChannelPositionUpdate,
+    SendMessageRequest, ServerHealthInfo, ToDeviceMessage, UpdateProfileRequest,
+    UpdateVoiceStateRequest,
 };
 use crate::crypto::CallKeyManager;
 use crate::events::CoreEvent;
@@ -116,8 +117,12 @@ impl CoreEngine {
         };
 
         let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        let api = ApiClient::new(vault.clone(), base_url.clone());
-        let gateway = WsGateway::new(vault.clone(), base_url);
+        let resolved_base_url = base_url
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .or_else(|| store.get_server_url().ok().flatten());
+        let api = ApiClient::new(vault.clone(), resolved_base_url.clone());
+        let gateway = WsGateway::new(vault.clone(), resolved_base_url);
 
         Ok(Self {
             snapshot: Arc::new(RwLock::new(snapshot)),
@@ -153,6 +158,50 @@ impl CoreEngine {
 
     pub fn gateway(&self) -> &WsGateway {
         &self.gateway
+    }
+
+    pub async fn server_url(&self) -> String {
+        self.api.base_url().await
+    }
+
+    pub async fn set_server_url(&self, raw_url: &str) -> Result<String, String> {
+        let normalized = normalize_server_url(raw_url)?;
+        let current = self.api.base_url().await;
+        self.store
+            .set_server_url(&normalized)
+            .map_err(|e| format!("Failed to persist server URL: {e}"))?;
+
+        if current.trim_end_matches('/') != normalized.trim_end_matches('/') {
+            self.stop_gateway().await;
+            self.gateway.set_device_id(None).await;
+            self.api.set_csrf_token(None).await;
+            self.vault.set_token(None).await?;
+            if let Ok(mut mgr) = self.call_key_manager.lock() {
+                mgr.end_call();
+            }
+            {
+                let mut snap = self.snapshot.write().await;
+                let settings = snap.settings.clone();
+                let games = snap.registered_games.clone();
+                *snap = CoreSnapshot {
+                    settings,
+                    registered_games: games,
+                    ..Default::default()
+                };
+            }
+            self.api.set_base_url(normalized.clone()).await;
+            self.gateway.set_base_url(normalized.clone()).await;
+            self.emit(CoreEvent::AuthStateChanged {
+                authenticated: false,
+                user: None,
+            });
+        }
+
+        Ok(normalized)
+    }
+
+    pub async fn check_server_health(&self, raw_url: &str) -> Result<ServerHealthInfo, ApiError> {
+        check_server_health(raw_url).await
     }
 
     fn emit(&self, event: CoreEvent) {

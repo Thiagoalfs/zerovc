@@ -132,6 +132,7 @@ fun MainScreen(
                         dmRooms = state.dmRooms,
                         activeConversation = state.activeConversation,
                         username = state.currentUser?.displayName ?: state.currentUser?.username ?: "Usuário",
+                        serverUrl = state.serverUrl,
                         wsConnected = state.wsConnected,
                         onSelectChannel = { guildId, ch ->
                             viewModel.openChannel(guildId, ch)
@@ -345,6 +346,7 @@ private fun ChannelSidebar(
     dmRooms: List<FfiDmRoom>,
     activeConversation: ActiveConversation?,
     username: String,
+    serverUrl: String,
     wsConnected: Boolean,
     onSelectChannel: (String, FfiChannel) -> Unit,
     onJoinVoice: (FfiChannel) -> Unit,
@@ -380,6 +382,16 @@ private fun ChannelSidebar(
                     text = if (wsConnected) "$username • online" else "$username • conectando",
                     color = ZeroVcColors.TextMuted,
                     fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (serverUrl.isNotBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = serverUrl,
+                    color = ZeroVcColors.TextMuted.copy(alpha = 0.8f),
+                    fontSize = 10.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )

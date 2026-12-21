@@ -1004,7 +1004,7 @@ func (h *DMGroupHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(DMGroupVoiceTokenResponse{
 		Token:            token,
 		ScreenShareToken: screenShareToken,
-		LiveKitURL:       h.livekit.GetPublicURL(),
+		LiveKitURL:       h.livekit.ResolvePublicURL(r),
 		RoomName:         livekitRoomName,
 		E2EEEnabled:      isE2EE,
 	})

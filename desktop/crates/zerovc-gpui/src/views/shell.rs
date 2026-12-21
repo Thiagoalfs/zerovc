@@ -934,7 +934,7 @@ impl Render for MainShell {
                                                     b.reset_saved_session(cx);
                                                 });
                                             })
-                                            .child("Entrar com outra conta"),
+                                            .child("Trocar servidor / Entrar com outra conta"),
                                     ),
                             ),
                     )

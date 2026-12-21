@@ -21,8 +21,18 @@ enum class AuthMode {
     FORGOT_NEW_PASSWORD
 }
 
+sealed interface ServerHealthUiState {
+    data object Idle : ServerHealthUiState
+    data object Checking : ServerHealthUiState
+    data class Online(val normalizedUrl: String, val version: String?) : ServerHealthUiState
+    data class Offline(val error: String) : ServerHealthUiState
+}
+
 data class AuthUiState(
     val mode: AuthMode = AuthMode.LOGIN,
+    val serverUrl: String = "",
+    val serverStatus: ServerHealthUiState = ServerHealthUiState.Idle,
+    val serverConfirmed: Boolean = false,
     val username: String = "",
     val email: String = "",
     val password: String = "",
@@ -36,11 +46,75 @@ data class AuthUiState(
 
 class AuthViewModel(private val repository: ZeroVcRepository) : ViewModel() {
 
-    private val _ui = MutableStateFlow(AuthUiState())
+    private val _ui = MutableStateFlow(
+        AuthUiState(serverUrl = repository.state.value.serverUrl)
+    )
     val ui: StateFlow<AuthUiState> = _ui.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            repository.state.collect { repoState ->
+                if (repoState.serverUrl.isNotBlank()) {
+                    _ui.update { current ->
+                        if (current.serverUrl.isBlank()) {
+                            current.copy(serverUrl = repoState.serverUrl)
+                        } else {
+                            current
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     fun setMode(mode: AuthMode) {
         _ui.update { it.copy(mode = mode, error = null, info = null, code = "") }
+    }
+
+    fun onServerUrlChange(value: String) = _ui.update {
+        it.copy(serverUrl = value, serverStatus = ServerHealthUiState.Idle, error = null)
+    }
+
+    fun changeServer() = _ui.update {
+        it.copy(
+            serverConfirmed = false,
+            serverStatus = ServerHealthUiState.Idle,
+            mode = AuthMode.LOGIN,
+            error = null,
+            info = null,
+            code = ""
+        )
+    }
+
+    fun testServerConnection() {
+        val rawUrl = _ui.value.serverUrl.trim()
+        if (rawUrl.isBlank()) {
+            _ui.update {
+                it.copy(serverStatus = ServerHealthUiState.Offline("Informe o IP ou URL do servidor."))
+            }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(serverStatus = ServerHealthUiState.Checking, error = null) }
+            runCatching {
+                repository.checkServerHealth(rawUrl)
+            }.onSuccess { health ->
+                _ui.update {
+                    it.copy(
+                        serverUrl = health.normalizedUrl,
+                        serverConfirmed = true,
+                        serverStatus = ServerHealthUiState.Online(
+                            normalizedUrl = health.normalizedUrl,
+                            version = health.version
+                        )
+                    )
+                }
+            }.onFailure { e ->
+                _ui.update {
+                    it.copy(serverStatus = ServerHealthUiState.Offline(ZeroVcRepository.formatError(e)))
+                }
+            }
+        }
     }
 
     fun onUsernameChange(value: String) = _ui.update { it.copy(username = value, error = null) }
@@ -58,6 +132,8 @@ class AuthViewModel(private val repository: ZeroVcRepository) : ViewModel() {
         viewModelScope.launch {
             _ui.update { it.copy(loading = true, error = null, info = null) }
             runCatching {
+                val normalized = repository.setServerUrl(s.serverUrl)
+                _ui.update { it.copy(serverUrl = normalized) }
                 repository.login(s.email, s.password)
             }.onSuccess { outcome ->
                 when (outcome) {
@@ -138,6 +214,8 @@ class AuthViewModel(private val repository: ZeroVcRepository) : ViewModel() {
         viewModelScope.launch {
             _ui.update { it.copy(loading = true, error = null, info = null) }
             runCatching {
+                val normalized = repository.setServerUrl(s.serverUrl)
+                _ui.update { it.copy(serverUrl = normalized) }
                 repository.register(s.username, s.email, s.password)
             }.onSuccess { res ->
                 if (res.requiresVerification) {
@@ -201,6 +279,8 @@ class AuthViewModel(private val repository: ZeroVcRepository) : ViewModel() {
         viewModelScope.launch {
             _ui.update { it.copy(loading = true, error = null, info = null) }
             runCatching {
+                val normalized = repository.setServerUrl(_ui.value.serverUrl)
+                _ui.update { it.copy(serverUrl = normalized) }
                 repository.forgotPassword(email)
             }.onSuccess {
                 _ui.update {

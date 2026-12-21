@@ -2152,6 +2152,7 @@ impl SettingsModal {
             );
         }
 
+        let server_url_label = self.bridge.read(cx).server_url.clone();
         col.child(
             div()
                 .flex()
@@ -2185,23 +2186,39 @@ impl SettingsModal {
                 )
                 .child(
                     div()
-                        .id("settings-logout")
-                        .px(px(16.0))
-                        .h(px(36.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(DND_RED))
-                        .hover(|s| s.opacity(0.9))
-                        .text_color(rgb(crate::theme::active_palette().text_primary))
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.bridge.update(cx, |b, cx| b.logout(cx));
-                        }))
-                        .child("Sair da Conta"),
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .bg(rgb(crate::theme::active_palette().bg_darkest))
+                                .text_color(rgb(crate::theme::active_palette().text_muted))
+                                .text_xs()
+                                .child(format!("Servidor: {server_url_label}")),
+                        )
+                        .child(
+                            div()
+                                .id("settings-logout")
+                                .px(px(16.0))
+                                .h(px(36.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(DND_RED))
+                                .hover(|s| s.opacity(0.9))
+                                .text_color(rgb(crate::theme::active_palette().text_primary))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bridge.update(cx, |b, cx| b.logout(cx));
+                                }))
+                                .child("Sair da Conta"),
+                        ),
                 ),
         )
     }

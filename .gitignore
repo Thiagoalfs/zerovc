@@ -21,6 +21,7 @@ yarn-error.log*
 .env.*
 !.env.example
 deploy/.env
+deploy/.env.local
 deploy/.env.*
 !deploy/.env.example
 *.pem

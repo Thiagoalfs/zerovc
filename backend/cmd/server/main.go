@@ -239,11 +239,12 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(httpStatus)
 		json.NewEncoder(w).Encode(map[string]any{
-			"status":      statusText,
-			"database":    dbStatus,
-			"version":     "1.0.0",
-			"server_time": time.Now().UTC().Format(time.RFC3339),
-			"started_at":  serverStartTime,
+			"status":                     statusText,
+			"database":                   dbStatus,
+			"version":                    "2.0.1",
+			"require_email_verification": config.RequireEmailVerification(),
+			"server_time":                time.Now().UTC().Format(time.RFC3339),
+			"started_at":                 serverStartTime,
 		})
 	})
 

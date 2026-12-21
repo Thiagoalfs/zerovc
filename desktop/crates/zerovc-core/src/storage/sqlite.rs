@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const USER_SETTINGS_KEY: &str = "user_settings";
+const SERVER_URL_KEY: &str = "server_url";
 const MIGRATED_MARKER_KEY: &str = "__migrated_settings_imported";
 
 #[derive(Debug, Error)]
@@ -117,6 +118,29 @@ impl LocalStore {
     pub fn save_user_settings(&self, settings: &UserSettings) -> Result<(), StorageError> {
         let val = serde_json::to_value(settings)?;
         self.set_setting(USER_SETTINGS_KEY, &val)
+    }
+
+    pub fn get_server_url(&self) -> Result<Option<String>, StorageError> {
+        match self.get_setting(SERVER_URL_KEY)? {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed.to_string()))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn set_server_url(&self, url: &str) -> Result<(), StorageError> {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            self.delete_setting(SERVER_URL_KEY)
+        } else {
+            self.set_setting(SERVER_URL_KEY, &Value::String(trimmed.to_string()))
+        }
     }
 
     pub fn list_games(&self) -> Result<Vec<RegisteredGame>, StorageError> {
@@ -635,5 +659,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_server_url_persistence() {
+        let store = LocalStore::open_in_memory().unwrap();
+        assert_eq!(store.get_server_url().unwrap(), None);
+
+        store.set_server_url("http://26.10.20.30:8080").unwrap();
+        assert_eq!(
+            store.get_server_url().unwrap().as_deref(),
+            Some("http://26.10.20.30:8080")
+        );
+
+        store.set_server_url("  https://zerovc.safiroko.xyz  ").unwrap();
+        assert_eq!(
+            store.get_server_url().unwrap().as_deref(),
+            Some("https://zerovc.safiroko.xyz")
+        );
+
+        store.set_server_url("").unwrap();
+        assert_eq!(store.get_server_url().unwrap(), None);
     }
 }

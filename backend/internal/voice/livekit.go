@@ -3,6 +3,10 @@ package voice
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -76,6 +80,39 @@ func (s *LiveKitService) GenerateScreenShareToken(roomName string, userID uuid.U
 
 func (s *LiveKitService) GetPublicURL() string {
 	return s.publicURL
+}
+
+// ResolvePublicURL returns the configured public LiveKit URL, or derives it from the
+// incoming HTTP request when publicURL is empty or "auto" (useful for VPN/LAN self-hosting).
+func (s *LiveKitService) ResolvePublicURL(r *http.Request) string {
+	configured := strings.TrimSpace(s.publicURL)
+	if configured != "" && !strings.EqualFold(configured, "auto") {
+		return configured
+	}
+
+	scheme := "ws"
+	if r != nil && (r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")) {
+		scheme = "wss"
+	}
+
+	host := "localhost"
+	if r != nil {
+		rawHost := strings.TrimSpace(r.Host)
+		if rawHost != "" {
+			if h, _, err := net.SplitHostPort(rawHost); err == nil {
+				host = h
+			} else {
+				host = strings.Trim(rawHost, "[]")
+			}
+		}
+	}
+
+	port := strings.TrimSpace(os.Getenv("LIVEKIT_PUBLIC_PORT"))
+	if port == "" {
+		port = "7880"
+	}
+
+	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, port))
 }
 
 // BuildLiveKitParticipantMetadata creates the standard JSON metadata payload for LiveKit voice/video participants.

@@ -1,9 +1,16 @@
 package xyz.safiroko.zerovc.ui.auth
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +37,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -40,12 +49,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -73,7 +84,9 @@ fun AuthScreen(viewModel: AuthViewModel) {
             colors = CardDefaults.cardColors(containerColor = ZeroVcColors.Surface)
         ) {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier
+                    .padding(24.dp)
+                    .animateContentSize(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -92,7 +105,9 @@ fun AuthScreen(viewModel: AuthViewModel) {
                 }
 
                 Text(
-                    text = when (state.mode) {
+                    text = if (!state.serverConfirmed) {
+                        "Conectar a um servidor"
+                    } else when (state.mode) {
                         AuthMode.LOGIN -> "Entrar no ZeroVC"
                         AuthMode.TWO_FA -> "Verificação em 2 etapas"
                         AuthMode.REGISTER -> "Criar conta"
@@ -109,7 +124,9 @@ fun AuthScreen(viewModel: AuthViewModel) {
                 )
 
                 Text(
-                    text = when (state.mode) {
+                    text = if (!state.serverConfirmed) {
+                        "Informe o IP ou URL do servidor ZeroVC"
+                    } else when (state.mode) {
                         AuthMode.LOGIN -> "Chat e voz criptografados ponta a ponta"
                         AuthMode.TWO_FA -> "Digite o código de 6 dígitos do seu autenticador"
                         AuthMode.REGISTER -> "Crie sua conta nativa sem sair do app"
@@ -122,14 +139,76 @@ fun AuthScreen(viewModel: AuthViewModel) {
                     textAlign = TextAlign.Center
                 )
 
-                if (state.error != null) {
-                    StatusBanner(text = state.error!!, color = ZeroVcColors.Danger)
-                }
-                if (state.info != null) {
-                    StatusBanner(text = state.info!!, color = ZeroVcColors.Success)
+                if (!state.serverConfirmed) {
+                    val offlineErr = (state.serverStatus as? ServerHealthUiState.Offline)?.error
+                    if (offlineErr != null) {
+                        StatusBanner(text = offlineErr, color = ZeroVcColors.Danger)
+                    }
+                    AuthTextField(
+                        value = state.serverUrl,
+                        onValueChange = viewModel::onServerUrlChange,
+                        label = "Servidor (IP ou URL)",
+                        keyboardType = KeyboardType.Uri
+                    )
+                    PrimaryAuthButton(
+                        text = "Conectar",
+                        loading = state.serverStatus is ServerHealthUiState.Checking,
+                        onClick = viewModel::testServerConnection
+                    )
                 }
 
-                when (state.mode) {
+                AnimatedVisibility(
+                    visible = state.serverConfirmed,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(ZeroVcColors.Background, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(ZeroVcColors.Success)
+                                )
+                                Text(
+                                    text = state.serverUrl,
+                                    color = ZeroVcColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = viewModel::changeServer,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Text("Trocar", color = ZeroVcColors.Primary, fontSize = 12.sp)
+                            }
+                        }
+
+                        if (state.error != null) {
+                            StatusBanner(text = state.error!!, color = ZeroVcColors.Danger)
+                        }
+                        if (state.info != null) {
+                            StatusBanner(text = state.info!!, color = ZeroVcColors.Success)
+                        }
+
+                        when (state.mode) {
                     AuthMode.LOGIN -> {
                         AuthTextField(
                             value = state.email,
@@ -284,7 +363,144 @@ fun AuthScreen(viewModel: AuthViewModel) {
                         Spacer(modifier = Modifier.height(2.dp))
                     }
                 }
+                    }
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun ServerUrlSection(
+    serverUrl: String,
+    status: ServerHealthUiState,
+    enabled: Boolean,
+    onServerUrlChange: (String) -> Unit,
+    onTestClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = onServerUrlChange,
+                enabled = enabled,
+                label = { Text("Servidor (IP ou URL)") },
+                placeholder = {
+                    Text(
+                        text = "26.x.x.x:8080 ou https://...",
+                        color = ZeroVcColors.TextMuted,
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = ZeroVcColors.Primary,
+                    unfocusedBorderColor = ZeroVcColors.Border,
+                    focusedTextColor = ZeroVcColors.TextPrimary,
+                    unfocusedTextColor = ZeroVcColors.TextPrimary,
+                    focusedContainerColor = ZeroVcColors.Background,
+                    unfocusedContainerColor = ZeroVcColors.Background,
+                    focusedLabelColor = ZeroVcColors.Primary,
+                    unfocusedLabelColor = ZeroVcColors.TextMuted
+                ),
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = onTestClick,
+                enabled = enabled && status !is ServerHealthUiState.Checking,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .height(52.dp)
+                    .padding(top = 6.dp)
+            ) {
+                if (status is ServerHealthUiState.Checking) {
+                    CircularProgressIndicator(
+                        color = ZeroVcColors.Primary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
+                } else {
+                    Text(
+                        text = "Testar",
+                        color = ZeroVcColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
+
+        when (status) {
+            is ServerHealthUiState.Online -> {
+                val suffix = buildString {
+                    if (!status.version.isNullOrBlank()) {
+                        append("v${status.version}")
+                    } else {
+                        append(status.normalizedUrl)
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(ZeroVcColors.Success)
+                    )
+                    Text(
+                        text = "Online · $suffix",
+                        color = ZeroVcColors.Success,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            is ServerHealthUiState.Offline -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(ZeroVcColors.Danger)
+                    )
+                    Text(
+                        text = status.error,
+                        color = ZeroVcColors.Danger,
+                        fontSize = 12.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            ServerHealthUiState.Checking -> {
+                Text(
+                    text = "Testando conexão com o servidor...",
+                    color = ZeroVcColors.TextMuted,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+            }
+            ServerHealthUiState.Idle -> Unit
         }
     }
 }

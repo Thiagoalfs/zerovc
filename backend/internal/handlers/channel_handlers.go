@@ -775,7 +775,7 @@ func (h *ChannelHandler) JoinVoice(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(JoinVoiceResponse{
 		Token:            token,
 		ScreenShareToken: screenShareToken,
-		LiveKitURL:       h.livekit.GetPublicURL(),
+		LiveKitURL:       h.livekit.ResolvePublicURL(r),
 		RoomName:         roomName,
 		E2EEEnabled:      isE2EE,
 	})

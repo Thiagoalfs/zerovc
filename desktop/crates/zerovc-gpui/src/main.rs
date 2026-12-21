@@ -177,10 +177,12 @@ fn main() {
 
     let http_client = Arc::new(CoreHttpClient::new(Arc::clone(&core), rt_handle.clone()));
 
-    Application::new()
+        Application::new()
         .with_assets(assets::EmbeddedAssets)
         .with_http_client(http_client)
         .run(move |cx: &mut App| {
+        views::text_input::register_key_bindings(cx);
+
         #[cfg(target_os = "linux")]
         {
             for path in [

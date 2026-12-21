@@ -390,6 +390,14 @@ pub struct FfiVoiceConnection {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiServerHealth {
+    pub status: String,
+    pub version: Option<String>,
+    pub require_email_verification: Option<bool>,
+    pub normalized_url: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiUpdateInfo {
     pub version: String,
     pub notes: Option<String>,
@@ -469,6 +477,28 @@ impl ZeroVcClient {
             engine,
             listener_task: Mutex::new(Some(listener_task)),
         }))
+    }
+
+    // ---- Server ----
+
+    pub fn get_server_url(&self) -> String {
+        self.rt.block_on(self.engine.server_url())
+    }
+
+    pub fn set_server_url(&self, url: String) -> Result<String, FfiError> {
+        self.rt
+            .block_on(self.engine.set_server_url(&url))
+            .map_err(|detail| FfiError::Runtime { detail })
+    }
+
+    pub fn check_server_health(&self, url: String) -> Result<FfiServerHealth, FfiError> {
+        let info = self.rt.block_on(self.engine.check_server_health(&url))?;
+        Ok(FfiServerHealth {
+            status: info.status,
+            version: info.version,
+            require_email_verification: info.require_email_verification,
+            normalized_url: info.normalized_url,
+        })
     }
 
     // ---- Auth ----

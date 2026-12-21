@@ -822,6 +822,12 @@ internal open class UniffiVTableCallbackInterfaceFfiSecretStore(
 
 
 
+
+
+
+
+
+
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
 
@@ -871,6 +877,8 @@ internal interface UniffiLib : Library {
     ): Unit
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_check_android_update(`ptr`: Pointer,`currentVersion`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    fun uniffi_zerovc_ffi_fn_method_zerovcclient_check_server_health(`ptr`: Pointer,`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_connect_ws(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_disconnect_ws(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
@@ -878,6 +886,8 @@ internal interface UniffiLib : Library {
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_forgot_password(`ptr`: Pointer,`email`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_get_current_user(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_zerovc_ffi_fn_method_zerovcclient_get_server_url(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_has_e2ee_ready(`ptr`: Pointer,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
@@ -912,6 +922,8 @@ internal interface UniffiLib : Library {
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_send_dm_message(`ptr`: Pointer,`dmId`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_send_message(`ptr`: Pointer,`channelId`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`replyToId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    fun uniffi_zerovc_ffi_fn_method_zerovcclient_set_server_url(`ptr`: Pointer,`url`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     fun uniffi_zerovc_ffi_fn_method_zerovcclient_verify_email(`ptr`: Pointer,`email`: RustBuffer.ByValue,`code`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1039,6 +1051,8 @@ internal interface UniffiLib : Library {
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_check_android_update(
     ): Short
+    fun uniffi_zerovc_ffi_checksum_method_zerovcclient_check_server_health(
+    ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_connect_ws(
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_disconnect_ws(
@@ -1046,6 +1060,8 @@ internal interface UniffiLib : Library {
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_forgot_password(
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_get_current_user(
+    ): Short
+    fun uniffi_zerovc_ffi_checksum_method_zerovcclient_get_server_url(
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_has_e2ee_ready(
     ): Short
@@ -1080,6 +1096,8 @@ internal interface UniffiLib : Library {
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_send_dm_message(
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_send_message(
+    ): Short
+    fun uniffi_zerovc_ffi_checksum_method_zerovcclient_set_server_url(
     ): Short
     fun uniffi_zerovc_ffi_checksum_method_zerovcclient_verify_email(
     ): Short
@@ -1119,6 +1137,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_check_android_update() != 20752.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_check_server_health() != 27524.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_connect_ws() != 37559.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1129,6 +1150,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_get_current_user() != 49676.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_get_server_url() != 11362.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_has_e2ee_ready() != 6399.toShort()) {
@@ -1180,6 +1204,9 @@ private fun uniffiCheckApiChecksums(lib: UniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_send_message() != 14344.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_set_server_url() != 21026.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_zerovc_ffi_checksum_method_zerovcclient_verify_email() != 21689.toShort()) {
@@ -2156,6 +2183,8 @@ public interface ZeroVcClientInterface {
     
     fun `checkAndroidUpdate`(`currentVersion`: kotlin.String): FfiUpdateInfo?
     
+    fun `checkServerHealth`(`url`: kotlin.String): FfiServerHealth
+    
     fun `connectWs`()
     
     fun `disconnectWs`()
@@ -2163,6 +2192,8 @@ public interface ZeroVcClientInterface {
     fun `forgotPassword`(`email`: kotlin.String)
     
     fun `getCurrentUser`(): FfiUser?
+    
+    fun `getServerUrl`(): kotlin.String
     
     fun `hasE2eeReady`(): kotlin.Boolean
     
@@ -2197,6 +2228,8 @@ public interface ZeroVcClientInterface {
     fun `sendDmMessage`(`dmId`: kotlin.String, `content`: kotlin.String): FfiMessage
     
     fun `sendMessage`(`channelId`: kotlin.String, `content`: kotlin.String, `replyToId`: kotlin.String?): FfiMessage
+    
+    fun `setServerUrl`(`url`: kotlin.String): kotlin.String
     
     fun `verifyEmail`(`email`: kotlin.String, `code`: kotlin.String): FfiUser
     
@@ -2318,6 +2351,19 @@ open class ZeroVcClient: Disposable, AutoCloseable, ZeroVcClientInterface {
     }
     
 
+    
+    @Throws(FfiException::class)override fun `checkServerHealth`(`url`: kotlin.String): FfiServerHealth {
+            return FfiConverterTypeFfiServerHealth.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_zerovc_ffi_fn_method_zerovcclient_check_server_health(
+        it, FfiConverterString.lower(`url`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `connectWs`()
         = 
     callWithPointer {
@@ -2357,6 +2403,18 @@ open class ZeroVcClient: Disposable, AutoCloseable, ZeroVcClientInterface {
     callWithPointer {
     uniffiRustCall() { _status ->
     UniffiLib.INSTANCE.uniffi_zerovc_ffi_fn_method_zerovcclient_get_current_user(
+        it, _status)
+}
+    }
+    )
+    }
+    
+
+    override fun `getServerUrl`(): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCall() { _status ->
+    UniffiLib.INSTANCE.uniffi_zerovc_ffi_fn_method_zerovcclient_get_server_url(
         it, _status)
 }
     }
@@ -2570,6 +2628,19 @@ open class ZeroVcClient: Disposable, AutoCloseable, ZeroVcClientInterface {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.INSTANCE.uniffi_zerovc_ffi_fn_method_zerovcclient_send_message(
         it, FfiConverterString.lower(`channelId`),FfiConverterString.lower(`content`),FfiConverterOptionalString.lower(`replyToId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    @Throws(FfiException::class)override fun `setServerUrl`(`url`: kotlin.String): kotlin.String {
+            return FfiConverterString.lift(
+    callWithPointer {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.INSTANCE.uniffi_zerovc_ffi_fn_method_zerovcclient_set_server_url(
+        it, FfiConverterString.lower(`url`),_status)
 }
     }
     )
@@ -2938,6 +3009,46 @@ public object FfiConverterTypeFfiRegisterResult: FfiConverterRustBuffer<FfiRegis
             FfiConverterBoolean.write(value.`requiresVerification`, buf)
             FfiConverterOptionalString.write(value.`email`, buf)
             FfiConverterOptionalTypeFfiUser.write(value.`user`, buf)
+    }
+}
+
+
+
+data class FfiServerHealth (
+    var `status`: kotlin.String, 
+    var `version`: kotlin.String?, 
+    var `requireEmailVerification`: kotlin.Boolean?, 
+    var `normalizedUrl`: kotlin.String
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiServerHealth: FfiConverterRustBuffer<FfiServerHealth> {
+    override fun read(buf: ByteBuffer): FfiServerHealth {
+        return FfiServerHealth(
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiServerHealth) = (
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterOptionalString.allocationSize(value.`version`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`requireEmailVerification`) +
+            FfiConverterString.allocationSize(value.`normalizedUrl`)
+    )
+
+    override fun write(value: FfiServerHealth, buf: ByteBuffer) {
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterOptionalString.write(value.`version`, buf)
+            FfiConverterOptionalBoolean.write(value.`requireEmailVerification`, buf)
+            FfiConverterString.write(value.`normalizedUrl`, buf)
     }
 }
 
@@ -3434,6 +3545,38 @@ public object FfiConverterTypeFfiLoginOutcome : FfiConverterRustBuffer<FfiLoginO
 }
 
 
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalBoolean: FfiConverterRustBuffer<kotlin.Boolean?> {
+    override fun read(buf: ByteBuffer): kotlin.Boolean? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterBoolean.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Boolean?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterBoolean.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Boolean?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterBoolean.write(value, buf)
+        }
+    }
+}
 
 
 

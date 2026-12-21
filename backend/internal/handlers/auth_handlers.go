@@ -167,13 +167,15 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	requireVerification := config.RequireEmailVerification()
+
 	var user models.User
 	query := `
 		INSERT INTO users (username, email, password_hash, status, email_verified, e2ee_backup_enabled)
-		VALUES ($1, $2, $3, 'online', FALSE, TRUE)
+		VALUES ($1, $2, $3, 'online', $4, TRUE)
 		RETURNING id, username, email, COALESCE(phone_number, ''), display_name, avatar_url, banner_url, bio, status, custom_status, COALESCE(two_factor_secret, ''), email_verified, COALESCE(e2ee_backup_enabled, true), created_at, updated_at
 	`
-	err = h.db.Pool.QueryRow(r.Context(), query, req.Username, req.Email, hash).Scan(
+	err = h.db.Pool.QueryRow(r.Context(), query, req.Username, req.Email, hash, !requireVerification).Scan(
 		&user.ID, &user.Username, &user.Email, &user.PhoneNumber, &user.DisplayName, &user.AvatarURL, &user.BannerURL, &user.Bio, &user.Status, &user.CustomStatus, &user.TwoFactorSecret, &user.EmailVerified, &user.E2EEBackupEnabled, &user.CreatedAt, &user.UpdatedAt,
 	)
 	if err != nil {
@@ -182,6 +184,34 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user.TwoFactorEnabled = user.TwoFactorSecret != ""
+
+	if !requireVerification {
+		token, err := h.auth.GenerateToken(user.ID, user.Username)
+		if err != nil {
+			http.Error(w, `{"error":"failed to generate token"}`, http.StatusInternalServerError)
+			return
+		}
+
+		h.recordSession(r.Context(), user.ID, token, r)
+		setAuthCookie(w, r, token)
+
+		var csrfToken string
+		if h.csrf != nil {
+			csrfToken, _ = h.csrf.GenerateToken(user.ID)
+			h.csrf.SetCookie(w, csrfToken, isSecureRequest(r))
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(AuthResponse{
+			Token:                token,
+			CSRFToken:            csrfToken,
+			RequiresVerification: false,
+			Email:                user.Email,
+			User:                 user.ToPublic(),
+		})
+		return
+	}
 
 	if err := h.issueAndSendVerificationCode(r.Context(), user.ID, user.Email, user.Username); err != nil {
 		http.Error(w, `{"error":"failed to generate verification code"}`, http.StatusInternalServerError)

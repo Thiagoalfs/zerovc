@@ -1,13 +1,16 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, ClipboardEntry, ClipboardItem, Context, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, FontWeight, ImageFormat, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window,
+    div, px, rgb, rgba, AnyElement, Bounds, ClipboardEntry, ClipboardItem, Context, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ImageFormat, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathPromptOptions, Pixels, Point, Render, ShapedLine, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, TextRun, Window,
 };
 use zerovc_core::types::{Message, User};
 
@@ -15,7 +18,10 @@ use crate::bridge::{ActiveView, AppBridge};
 use crate::permissions::{
     channel_permissions, ADMINISTRATOR, ATTACH_FILES, MANAGE_MESSAGES, SEND_MESSAGES,
 };
-use crate::theme::{render_text_with_emojis, svg_icon, TextInputOutcome, TextInputState, DND_RED, IDLE_YELLOW};
+use crate::theme::{
+    avatar_circle, render_text_with_emojis, svg_icon, TextInputOutcome, TextInputState, DND_RED,
+    IDLE_YELLOW,
+};
 
 use super::emoji_gif_picker::PickerTab;
 use super::voice_note::{VoiceNoteRecorderEvent, VoiceNoteRecorderState};
@@ -182,6 +188,65 @@ fn stage_paths_into(staged_files: &mut Vec<PathBuf>, paths: Vec<PathBuf>) -> Opt
     error
 }
 
+struct ComposerLineLayout {
+    start: usize,
+    end: usize,
+    bounds: Bounds<Pixels>,
+    shaped: ShapedLine,
+}
+
+fn clamp_to_char_boundary(text: &str, offset: usize) -> usize {
+    let mut i = offset.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+fn word_range_at(text: &str, offset: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let clamped = clamp_to_char_boundary(text, offset);
+    let target_is_word = text[clamped..]
+        .chars()
+        .next()
+        .or_else(|| text[..clamped].chars().next_back())
+        .is_some_and(is_word_char);
+
+    let mut start = clamped;
+    for (idx, ch) in text[..clamped].char_indices().rev() {
+        if is_word_char(ch) != target_is_word {
+            break;
+        }
+        start = idx;
+    }
+
+    let mut end = clamped;
+    for (idx, ch) in text[clamped..].char_indices() {
+        if is_word_char(ch) != target_is_word {
+            break;
+        }
+        end = clamped + idx + ch.len_utf8();
+    }
+
+    (start, end)
+}
+
+fn line_range_at(text: &str, offset: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    let clamped = clamp_to_char_boundary(text, offset);
+    let start = text[..clamped].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[clamped..].find('\n').map_or(text.len(), |i| clamped + i);
+    (start, end)
+}
+
 fn caret_indicator() -> gpui::Div {
     div()
         .w(px(1.5))
@@ -205,6 +270,8 @@ pub struct MessageInputView {
     last_sent_at: HashMap<String, Instant>,
     slowmode_timer: Option<Task<()>>,
     picker_open: bool,
+    last_lines: Rc<RefCell<Vec<Option<ComposerLineLayout>>>>,
+    is_selecting: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -263,6 +330,8 @@ impl MessageInputView {
             last_sent_at: HashMap::new(),
             slowmode_timer: None,
             picker_open: false,
+            last_lines: Rc::new(RefCell::new(Vec::new())),
+            is_selecting: false,
             _subs: vec![bridge_sub, rec_obs, rec_sub],
         }
     }
@@ -844,12 +913,111 @@ impl MessageInputView {
         cx.notify();
     }
 
+    fn index_for_mouse_position(&self, pos: Point<Pixels>) -> usize {
+        if self.input.text.is_empty() {
+            return 0;
+        }
+        let layouts = self.last_lines.borrow();
+        let valid: Vec<&ComposerLineLayout> = layouts.iter().filter_map(|l| l.as_ref()).collect();
+        if valid.is_empty() {
+            return clamp_to_char_boundary(&self.input.text, self.input.cursor);
+        }
+        let chosen = if pos.y < valid[0].bounds.top() {
+            valid[0]
+        } else if pos.y > valid[valid.len() - 1].bounds.bottom() {
+            valid[valid.len() - 1]
+        } else {
+            valid
+                .iter()
+                .copied()
+                .find(|l| pos.y >= l.bounds.top() && pos.y <= l.bounds.bottom())
+                .unwrap_or_else(|| {
+                    let py = f32::from(pos.y);
+                    valid
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| {
+                            let da = (f32::from(a.bounds.center().y) - py).abs();
+                            let db = (f32::from(b.bounds.center().y) - py).abs();
+                            da.total_cmp(&db)
+                        })
+                        .unwrap()
+                })
+        };
+        let rel_x = pos.x - chosen.bounds.left();
+        let rel_idx = chosen.shaped.closest_index_for_x(rel_x);
+        clamp_to_char_boundary(&self.input.text, (chosen.start + rel_idx).min(chosen.end))
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer_access(cx).can_send {
+            return;
+        }
+        window.focus(&self.focus_handle);
+        let idx = self.index_for_mouse_position(event.position);
+        match event.click_count {
+            3.. => {
+                self.is_selecting = false;
+                let (start, end) = line_range_at(&self.input.text, idx);
+                self.input.anchor = Some(start);
+                self.input.cursor = end;
+            }
+            2 => {
+                self.is_selecting = false;
+                let (start, end) = word_range_at(&self.input.text, idx);
+                self.input.anchor = Some(start);
+                self.input.cursor = end;
+            }
+            _ => {
+                self.is_selecting = true;
+                if event.modifiers.shift {
+                    if self.input.anchor.is_none() {
+                        self.input.anchor = Some(self.input.cursor);
+                    }
+                    self.input.cursor = idx;
+                } else {
+                    self.input.cursor = idx;
+                    self.input.anchor = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.is_selecting {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+            return;
+        }
+        let idx = self.index_for_mouse_position(event.position);
+        if self.input.anchor.is_none() {
+            self.input.anchor = Some(self.input.cursor);
+        }
+        if self.input.cursor != idx {
+            self.input.cursor = idx;
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent) {
+        self.is_selecting = false;
+    }
+
     fn render_composer_content(
         &self,
         is_focused: bool,
         blocked_placeholder: Option<&str>,
     ) -> AnyElement {
         if let Some(blocked) = blocked_placeholder {
+            self.last_lines.borrow_mut().clear();
             return div()
                 .w_full()
                 .min_h(px(20.0))
@@ -861,6 +1029,7 @@ impl MessageInputView {
         }
 
         if self.input.is_empty() {
+            self.last_lines.borrow_mut().clear();
             return div()
                 .w_full()
                 .min_h(px(20.0))
@@ -876,10 +1045,17 @@ impl MessageInputView {
         }
 
         let sel = self.input.selection_range();
-        let mut rows: Vec<AnyElement> = Vec::new();
+        let line_strs: Vec<&str> = self.input.text.split('\n').collect();
+        {
+            let mut layouts = self.last_lines.borrow_mut();
+            layouts.clear();
+            layouts.resize_with(line_strs.len(), || None);
+        }
+
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(line_strs.len());
         let mut line_start = 0usize;
 
-        for line in self.input.text.split('\n') {
+        for (line_idx, line) in line_strs.into_iter().enumerate() {
             let line_end = line_start + line.len();
             let cursor_rel = if is_focused
                 && self.input.cursor >= line_start
@@ -895,13 +1071,54 @@ impl MessageInputView {
                 (os < oe).then_some((os - line_start, oe - line_start))
             });
 
+            let lines_ref = self.last_lines.clone();
+            let line_owned = line.to_string();
+            let layout_canvas = gpui::canvas(
+                move |bounds, window, _| {
+                    let style = window.text_style();
+                    let font_size = style.font_size.to_pixels(window.rem_size());
+                    let runs = if line_owned.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![TextRun {
+                            len: line_owned.len(),
+                            font: style.font(),
+                            color: style.color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }]
+                    };
+                    let shaped = window.text_system().shape_line(
+                        SharedString::from(line_owned.clone()),
+                        font_size,
+                        &runs,
+                        None,
+                    );
+                    let mut layouts = lines_ref.borrow_mut();
+                    if line_idx < layouts.len() {
+                        layouts[line_idx] = Some(ComposerLineLayout {
+                            start: line_start,
+                            end: line_end,
+                            bounds,
+                            shaped,
+                        });
+                    }
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0();
+
             if cursor_rel.is_none() && sel_rel.is_none() {
                 let row = div()
+                    .relative()
                     .w_full()
                     .min_h(px(20.0))
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    .child(layout_canvas)
                     .when(!line.is_empty(), |d| {
                         d.child(render_text_with_emojis(line, 18.0))
                     });
@@ -918,7 +1135,14 @@ impl MessageInputView {
                 pts.sort_unstable();
                 pts.dedup();
 
-                let mut row = div().w_full().min_h(px(20.0)).flex().flex_wrap().items_center();
+                let mut row = div()
+                    .relative()
+                    .w_full()
+                    .min_h(px(20.0))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .child(layout_canvas);
                 if line.is_empty() {
                     if cursor_rel == Some(0) {
                         row = row.child(caret_indicator());
@@ -1114,6 +1338,13 @@ impl Render for MessageInputView {
                                     this.accept_mention_suggestion(&uname, cx);
                                     this.focus(window);
                                 }))
+                                .child(avatar_circle(
+                                    &dname,
+                                    user.avatar_url.as_deref(),
+                                    24.0,
+                                    false,
+                                    Some(user.status),
+                                ))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1437,9 +1668,27 @@ impl Render for MessageInputView {
                                             rgb(crate::theme::active_palette().text_primary)
                                         })
                                         .when(access.can_send, |d| d.cursor_text())
-                                        .on_click(cx.listener(|this, _, window, _| {
-                                            this.focus(window);
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev, window, cx| {
+                                                this.on_mouse_down(ev, window, cx);
+                                            }),
+                                        )
+                                        .on_mouse_move(cx.listener(|this, ev, _, cx| {
+                                            this.on_mouse_move(ev, cx);
                                         }))
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev, _, _| {
+                                                this.on_mouse_up(ev);
+                                            }),
+                                        )
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            cx.listener(|this, ev, _, _| {
+                                                this.on_mouse_up(ev);
+                                            }),
+                                        )
                                         .on_key_down(cx.listener(|this, ev, _, cx| {
                                             this.handle_key_down(ev, cx);
                                         }))

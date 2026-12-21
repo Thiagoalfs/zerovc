@@ -7,15 +7,16 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, rgb, rgba, AnyElement, App, ElementId, Entity, FocusHandle, FontStyle,
+    div, img, px, rgb, rgba, AnyElement, App, ElementId, Entity, FontStyle,
     FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, StrikethroughStyle,
     Styled, StyledImage, StyledText, UnderlineStyle, Window,
 };
 use zerovc_core::types::{Attachment, LinkPreview, Message, MessageEmbed, User};
 
-use crate::theme::{avatar_circle, emoji_font_family, handle_text_input_key_with_clipboard, image_source_with_dimensions_for_url, render_unicode_emoji, resolve_media_url, split_text_and_emojis, svg_icon, DND_RED, IDLE_YELLOW};
+use crate::theme::{avatar_circle, emoji_font_family, image_source_with_dimensions_for_url, render_unicode_emoji, resolve_media_url, split_text_and_emojis, svg_icon, DND_RED, IDLE_YELLOW};
+use crate::views::text_input::TextInput;
 
 use super::markdown::{
     classify_gif_or_video_url, is_jumboji_only, parse_message_blocks, InlineSegment, MediaUrlKind,
@@ -33,7 +34,6 @@ pub enum MessageAction {
     ToggleReaction { message_id: String, emoji: String },
     TogglePin(String),
     StartEdit(Message),
-    UpdateInlineEditDraft(String),
     SaveInlineEdit {
         message_id: String,
         content: String,
@@ -113,9 +113,7 @@ impl MessageTextSelection {
 
 #[derive(Clone)]
 pub struct InlineEditProps {
-    pub draft: String,
-    pub focus_handle: FocusHandle,
-    pub is_focused: bool,
+    pub input: Entity<TextInput>,
 }
 
 #[derive(Debug, Clone)]
@@ -1677,12 +1675,8 @@ fn build_inline_edit_box(
     edit: InlineEditProps,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
 ) -> impl IntoElement {
-    let focus_for_click = edit.focus_handle.clone();
-    let draft_for_key = edit.draft.clone();
-    let draft_for_save = edit.draft.clone();
-    let msg_id_key = msg_id.to_string();
+    let input_for_save = edit.input.clone();
     let msg_id_save = msg_id.to_string();
-    let on_key = Rc::clone(&on_action);
     let on_cancel = Rc::clone(&on_action);
     let on_save = Rc::clone(&on_action);
 
@@ -1691,75 +1685,7 @@ fn build_inline_edit_box(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(
-            div()
-                .id(SharedString::from(format!("inline-edit-input-{msg_id}")))
-                .track_focus(&edit.focus_handle)
-                .w_full()
-                .min_h(px(36.0))
-                .px(px(10.0))
-                .py(px(8.0))
-                .rounded(px(6.0))
-                .bg(rgb(crate::theme::active_palette().bg_darkest))
-                .border_1()
-                .border_color(if edit.is_focused {
-                    rgb(crate::theme::active_palette().brand)
-                } else {
-                    rgba(crate::theme::active_palette().border_subtle)
-                })
-                .text_sm()
-                .text_color(if edit.draft.is_empty() {
-                    rgb(crate::theme::active_palette().text_muted)
-                } else {
-                    rgb(crate::theme::active_palette().text_primary)
-                })
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, _| {
-                    window.focus(&focus_for_click);
-                })
-                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let key = ev.keystroke.key.as_str();
-                    if key == "escape" {
-                        (on_key)(MessageAction::CancelInlineEdit, window, cx);
-                        return;
-                    }
-                    if key == "enter" && ev.keystroke.modifiers.shift {
-                        let mut next = draft_for_key.clone();
-                        if next.chars().count() < 2000 {
-                            next.push('\n');
-                            (on_key)(MessageAction::UpdateInlineEditDraft(next), window, cx);
-                        }
-                        return;
-                    }
-                    if key == "enter" {
-                        (on_key)(
-                            MessageAction::SaveInlineEdit {
-                                message_id: msg_id_key.clone(),
-                                content: draft_for_key.clone(),
-                            },
-                            window,
-                            cx,
-                        );
-                        return;
-                    }
-                    let mut next = draft_for_key.clone();
-                    let clipboard_text = cx.read_from_clipboard().and_then(|item| item.text());
-                    let _ = handle_text_input_key_with_clipboard(
-                        &mut next,
-                        ev,
-                        2000,
-                        clipboard_text.as_deref(),
-                    );
-                    (on_key)(MessageAction::UpdateInlineEditDraft(next), window, cx);
-                })
-                .child(if edit.draft.is_empty() {
-                    "Digite a mensagem editada...".to_string()
-                } else {
-                    edit.draft
-                }),
-        )
+        .child(edit.input)
         .child(
             div()
                 .flex()
@@ -1808,10 +1734,11 @@ fn build_inline_edit_box(
                                 .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
+                                    let content = input_for_save.read(cx).content();
                                     (on_save)(
                                         MessageAction::SaveInlineEdit {
                                             message_id: msg_id_save.clone(),
-                                            content: draft_for_save.clone(),
+                                            content,
                                         },
                                         window,
                                         cx,

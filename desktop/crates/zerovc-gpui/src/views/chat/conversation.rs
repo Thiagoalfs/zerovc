@@ -30,6 +30,7 @@ use crate::theme::{
     svg_icon, svg_icon_button, SmoothScroller, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
 };
 use crate::views::sidebar::MemberList;
+use crate::views::text_input::{TextInput, TextInputEvent};
 
 use super::emoji_gif_picker::{EmojiGifPickerView, PickerEvent, PickerTab};
 use super::markdown::{
@@ -523,6 +524,13 @@ struct CachedMessageParse {
     gutter_ts: String,
 }
 
+struct InlineEditState {
+    message_id: String,
+    draft: String,
+    input: Entity<TextInput>,
+    _sub: Subscription,
+}
+
 pub struct ConversationView {
     bridge: Entity<AppBridge>,
     member_list: Entity<MemberList>,
@@ -578,8 +586,7 @@ pub struct ConversationView {
     text_selection: Rc<RefCell<MessageTextSelection>>,
     messages_focus: gpui::FocusHandle,
     parsed_cache: HashMap<String, CachedMessageParse>,
-    editing_message: Option<(String, String)>,
-    inline_edit_focus: gpui::FocusHandle,
+    editing_message: Option<InlineEditState>,
     pending_focus_inline_edit: bool,
     pending_focus_composer: bool,
     pending_messages: Vec<PendingLocalMessage>,
@@ -719,7 +726,6 @@ impl ConversationView {
             messages_focus: cx.focus_handle(),
             parsed_cache: HashMap::new(),
             editing_message: None,
-            inline_edit_focus: cx.focus_handle(),
             pending_focus_inline_edit: false,
             pending_focus_composer: false,
             pending_messages: Vec::new(),
@@ -789,6 +795,60 @@ impl ConversationView {
         self.composer.update(cx, |c, cx| {
             c.clear_modes(cx);
             c.set_picker_open(false, cx);
+        });
+    }
+
+    fn start_inline_edit(
+        &mut self,
+        msg_id: String,
+        content: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            TextInput::new(cx, "Digite a mensagem editada...")
+                .with_height(36.0)
+                .with_max_len(2000)
+                .with_content(content.clone())
+        });
+        let msg_id_for_sub = msg_id.clone();
+        let sub = cx.subscribe(&input, move |this, input, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Submit => {
+                let text = input.read(cx).content().trim().to_string();
+                if !text.is_empty() {
+                    this.save_message_edit(msg_id_for_sub.clone(), text, cx);
+                }
+                this.editing_message = None;
+                this.pending_focus_composer = true;
+                cx.notify();
+            }
+            TextInputEvent::Cancel => {
+                this.editing_message = None;
+                this.pending_focus_composer = true;
+                cx.notify();
+            }
+            TextInputEvent::Changed => {
+                let next = input.read(cx).content();
+                if let Some(ref mut edit) = this.editing_message {
+                    if edit.message_id == msg_id_for_sub {
+                        edit.draft = next;
+                    }
+                }
+            }
+            TextInputEvent::FocusNext | TextInputEvent::FocusPrev => {}
+        });
+        if let Some(window) = window {
+            let fh = input.read(cx).focus_handle();
+            window.focus(&fh);
+            self.pending_focus_inline_edit = false;
+        } else {
+            self.pending_focus_inline_edit = true;
+        }
+        self.editing_message = Some(InlineEditState {
+            message_id: msg_id,
+            draft: content,
+            input,
+            _sub: sub,
         });
     }
 
@@ -1102,8 +1162,7 @@ impl ConversationView {
             if let Some(edit_id) = pending_edit_id {
                 let msgs = self.collect_messages(tgt, cx);
                 if let Some(msg) = msgs.into_iter().find(|m| m.id == edit_id) {
-                    self.editing_message = Some((msg.id, msg.content));
-                    self.pending_focus_inline_edit = true;
+                    self.start_inline_edit(msg.id, msg.content, None, cx);
                 }
             }
         }
@@ -1574,7 +1633,7 @@ impl ConversationView {
         if self
             .editing_message
             .as_ref()
-            .is_some_and(|(id, _)| id == message_id)
+            .is_some_and(|e| e.message_id == message_id)
         {
             self.editing_message = None;
         }
@@ -1961,8 +2020,7 @@ impl ConversationView {
                         if let Some(last_own) =
                             msgs.into_iter().rev().find(|m| m.author_id == current_user_id)
                         {
-                            self.editing_message = Some((last_own.id, last_own.content));
-                            self.pending_focus_inline_edit = true;
+                            self.start_inline_edit(last_own.id, last_own.content, None, cx);
                             cx.notify();
                         }
                     }
@@ -3164,15 +3222,8 @@ impl ConversationView {
             }
             MessageAction::StartEdit(msg) => {
                 self.quick_react_message_id = None;
-                self.editing_message = Some((msg.id, msg.content));
-                window.focus(&self.inline_edit_focus);
+                self.start_inline_edit(msg.id, msg.content, Some(window), cx);
                 cx.notify();
-            }
-            MessageAction::UpdateInlineEditDraft(draft) => {
-                if let Some((_, ref mut current)) = self.editing_message {
-                    *current = draft;
-                    cx.notify();
-                }
             }
             MessageAction::SaveInlineEdit {
                 message_id,
@@ -3659,7 +3710,10 @@ impl Render for ConversationView {
 
         if self.pending_focus_inline_edit {
             self.pending_focus_inline_edit = false;
-            window.focus(&self.inline_edit_focus);
+            if let Some(ref edit) = self.editing_message {
+                let fh = edit.input.read(cx).focus_handle();
+                window.focus(&fh);
+            }
         }
         if self.pending_focus_composer {
             self.pending_focus_composer = false;
@@ -4015,9 +4069,10 @@ impl Render for ConversationView {
         let highlighted_message_id_rc = self.highlighted_message_id.clone();
         let quick_react_message_id_rc = self.quick_react_message_id.clone();
         let hovered_message_id_rc = self.hovered_message_id.clone();
-        let editing_message_rc = self.editing_message.clone();
-        let inline_edit_focus_rc = self.inline_edit_focus.clone();
-        let inline_edit_is_focused = self.inline_edit_focus.is_focused(window);
+        let editing_message_rc = self
+            .editing_message
+            .as_ref()
+            .map(|e| (e.message_id.clone(), e.input.clone()));
         let text_selection_rc = Rc::clone(&self.text_selection);
         let base_url_for_list = base_url.clone();
         let current_user_id_for_list = current_user_id.clone();
@@ -4831,10 +4886,8 @@ impl Render for ConversationView {
                         let inline_edit = editing_message_rc
                             .as_ref()
                             .filter(|(eid, _)| eid == &msg.id)
-                            .map(|(_, draft)| InlineEditProps {
-                                draft: draft.clone(),
-                                focus_handle: inline_edit_focus_rc.clone(),
-                                is_focused: inline_edit_is_focused,
+                            .map(|(_, input)| InlineEditProps {
+                                input: input.clone(),
                             });
                         let show_quick_react =
                             quick_react_message_id_rc.as_deref() == Some(msg.id.as_str());

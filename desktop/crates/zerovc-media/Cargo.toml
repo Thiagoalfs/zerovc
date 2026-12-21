@@ -13,7 +13,7 @@ futures-util.workspace = true
 getrandom.workspace = true
 tracing.workspace = true
 
-livekit = { version = "0.12", features = ["native-tls"] }
+livekit = { version = "0.12", features = ["rustls-tls-webpki-roots"] }
 cpal = "0.15"
 nnnoiseless = "0.5"
 nokhwa = { version = "0.10", features = ["input-native"] }

@@ -387,7 +387,7 @@ fn build_ws_url(http_base: &str, device_id: Option<&str>) -> String {
     };
 
     let mut url = Url::parse(&format!("{}/ws", ws_base.trim_end_matches('/')))
-        .unwrap_or_else(|_| Url::parse("wss://zerovc.safiroko.xyz/ws").unwrap());
+        .unwrap_or_else(|_| Url::parse("ws://127.0.0.1:8080/ws").unwrap());
     {
         let mut q = url.query_pairs_mut();
         if let Some(id) = device_id.filter(|s| !s.trim().is_empty()) {

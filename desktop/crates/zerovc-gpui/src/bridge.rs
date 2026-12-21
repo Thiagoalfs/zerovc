@@ -87,6 +87,18 @@ impl Default for StreamerModeConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ServerHealthState {
+    #[default]
+    Idle,
+    Checking,
+    Online {
+        normalized_url: String,
+        version: Option<String>,
+    },
+    Offline(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthStep {
     #[default]
@@ -172,6 +184,10 @@ pub struct AppBridge {
     active_screen_sharers: HashSet<String>,
     pub rt: tokio::runtime::Handle,
     pub base_url: String,
+    pub server_url: String,
+    pub server_health: ServerHealthState,
+    server_health_seq: u64,
+    signal_tx: mpsc::UnboundedSender<BridgeSignal>,
     pub snapshot: CoreSnapshot,
     pub speaking_user_ids: Vec<String>,
     pub active_view: ActiveView,
@@ -251,7 +267,7 @@ impl AppBridge {
         rt.spawn(async move {
             // Subscribe BEFORE reading initial snapshot so startup hydration events are never missed.
             let mut core_rx = core_for_events.subscribe();
-            let base = core_for_events.api().base_url().await;
+            let base = core_for_events.server_url().await;
             if tx_core.send(BridgeSignal::BaseUrl(base)).is_err() {
                 return;
             }
@@ -368,7 +384,8 @@ impl AppBridge {
                         match signal {
                             BridgeSignal::BaseUrl(url) => {
                                 if !url.trim().is_empty() {
-                                    bridge.base_url = url;
+                                    bridge.base_url = url.clone();
+                                    bridge.server_url = url;
                                 }
                             }
                             BridgeSignal::Snapshot {
@@ -432,6 +449,13 @@ impl AppBridge {
             .flatten()
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let initial_server_url = core
+            .store()
+            .get_server_url()
+            .ok()
+            .flatten()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_string());
 
         let bridge = Self {
             core,
@@ -439,7 +463,11 @@ impl AppBridge {
             sound_player: zerovc_media::SoundPlayer::new(),
             active_screen_sharers: HashSet::new(),
             rt,
-            base_url: DEFAULT_SERVER_URL.to_string(),
+            base_url: initial_server_url.clone(),
+            server_url: initial_server_url,
+            server_health: ServerHealthState::Idle,
+            server_health_seq: 0,
+            signal_tx: tx,
             snapshot: CoreSnapshot::default(),
             speaking_user_ids: Vec::new(),
             active_view: ActiveView::Home,
@@ -1508,6 +1536,7 @@ impl AppBridge {
     pub fn set_auth_step(&mut self, step: AuthStep, cx: &mut Context<Self>) {
         self.auth_step = step;
         self.auth_error = None;
+        self.auth_notice = None;
         if step == AuthStep::Login {
             self.pending_twofa_challenge = None;
             self.pending_reset_code = None;
@@ -1515,8 +1544,83 @@ impl AppBridge {
         cx.notify();
     }
 
+    pub fn check_server_health(&mut self, raw_url: String, cx: &mut Context<Self>) {
+        self.server_health_seq = self.server_health_seq.wrapping_add(1);
+        let seq = self.server_health_seq;
+        self.server_health = ServerHealthState::Checking;
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self
+            .rt
+            .spawn(async move { core.check_server_health(&raw_url).await });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                if bridge.server_health_seq != seq {
+                    return;
+                }
+                match res {
+                    Ok(Ok(info)) => {
+                        bridge.server_health = ServerHealthState::Online {
+                            normalized_url: info.normalized_url,
+                            version: info.version,
+                        };
+                    }
+                    Ok(Err(err)) => {
+                        bridge.server_health =
+                            ServerHealthState::Offline(format_api_error(&err));
+                    }
+                    Err(join_err) => {
+                        bridge.server_health = ServerHealthState::Offline(format!(
+                            "Erro interno ao verificar servidor: {join_err}"
+                        ));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[allow(dead_code)]
+    pub fn apply_server_url(&mut self, raw_url: String, cx: &mut Context<Self>) {
+        let core = Arc::clone(&self.core);
+        let tx = self.signal_tx.clone();
+        let task = self
+            .rt
+            .spawn(async move { core.set_server_url(&raw_url).await });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |bridge, cx| {
+                match res {
+                    Ok(Ok(normalized)) => {
+                        let _ = tx.send(BridgeSignal::BaseUrl(normalized.clone()));
+                        bridge.server_url = normalized.clone();
+                        bridge.base_url = normalized;
+                        bridge.auth_error = None;
+                    }
+                    Ok(Err(err)) => {
+                        bridge.server_health = ServerHealthState::Offline(err.clone());
+                        bridge.auth_error = Some(err);
+                    }
+                    Err(join_err) => {
+                        let msg = format!("Erro interno ao aplicar servidor: {join_err}");
+                        bridge.server_health = ServerHealthState::Offline(msg.clone());
+                        bridge.auth_error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn login_with_credentials(
         &mut self,
+        server_url: String,
         email: String,
         password: String,
         code: Option<String>,
@@ -1532,8 +1636,13 @@ impl AppBridge {
         cx.notify();
 
         let core = Arc::clone(&self.core);
+        let tx = self.signal_tx.clone();
         let email_for_state = email.clone();
         let task = self.rt.spawn(async move {
+            if !server_url.trim().is_empty() {
+                let normalized = core.set_server_url(&server_url).await?;
+                let _ = tx.send(BridgeSignal::BaseUrl(normalized));
+            }
             let outcome = core
                 .api()
                 .login(
@@ -1565,10 +1674,7 @@ impl AppBridge {
                     }
                     Ok(Ok(LoginOutcome::Requires2FA { twofa_challenge })) => {
                         bridge.auth_error = None;
-                        bridge.auth_notice = Some(
-                            "Digite o código de 6 dígitos do seu aplicativo autenticador."
-                                .to_string(),
-                        );
+                        bridge.auth_notice = None;
                         bridge.pending_twofa_challenge = Some(twofa_challenge);
                         bridge.pending_email = Some(email_for_state);
                         bridge.auth_step = AuthStep::TwoFactor;
@@ -1599,6 +1705,7 @@ impl AppBridge {
 
     pub fn register_account(
         &mut self,
+        server_url: String,
         username: String,
         email: String,
         password: String,
@@ -1613,8 +1720,13 @@ impl AppBridge {
         cx.notify();
 
         let core = Arc::clone(&self.core);
+        let tx = self.signal_tx.clone();
         let email_for_state = email.clone();
         let task = self.rt.spawn(async move {
+            if !server_url.trim().is_empty() {
+                let normalized = core.set_server_url(&server_url).await?;
+                let _ = tx.send(BridgeSignal::BaseUrl(normalized));
+            }
             let resp = core
                 .api()
                 .register(&username, &email, &password)
@@ -1769,7 +1881,12 @@ impl AppBridge {
         .detach();
     }
 
-    pub fn request_password_reset(&mut self, email: String, cx: &mut Context<Self>) {
+    pub fn request_password_reset(
+        &mut self,
+        server_url: String,
+        email: String,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_loading_auth {
             return;
         }
@@ -1779,8 +1896,13 @@ impl AppBridge {
         cx.notify();
 
         let core = Arc::clone(&self.core);
+        let tx = self.signal_tx.clone();
         let email_for_state = email.clone();
         let task = self.rt.spawn(async move {
+            if !server_url.trim().is_empty() {
+                let normalized = core.set_server_url(&server_url).await?;
+                let _ = tx.send(BridgeSignal::BaseUrl(normalized));
+            }
             core.api()
                 .forgot_password(&email)
                 .await

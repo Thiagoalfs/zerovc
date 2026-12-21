@@ -882,7 +882,7 @@ func (h *DMHandler) AcceptCall(w http.ResponseWriter, r *http.Request) {
 			"room_name":         livekitRoomName,
 			"token":             tokenCaller,
 			"screenshare_token": screenShareTokenCaller,
-			"livekit_url":       h.livekit.GetPublicURL(),
+			"livekit_url":       h.livekit.ResolvePublicURL(r),
 			"e2ee_enabled":      isE2EE,
 		},
 	})
@@ -895,7 +895,7 @@ func (h *DMHandler) AcceptCall(w http.ResponseWriter, r *http.Request) {
 		RoomName:         livekitRoomName,
 		Token:            tokenAcceptor,
 		ScreenShareToken: screenShareTokenAcceptor,
-		LiveKitURL:       h.livekit.GetPublicURL(),
+		LiveKitURL:       h.livekit.ResolvePublicURL(r),
 		E2EEEnabled:      isE2EE,
 	})
 }
