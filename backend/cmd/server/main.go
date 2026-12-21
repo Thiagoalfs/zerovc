@@ -106,7 +106,7 @@ func main() {
 
 	// 4. Initialize Services & Handlers
 	resendAPIKey := getEnv("RESEND_API_KEY", "")
-	resendFromEmail := getEnv("RESEND_FROM_EMAIL", "ZeroVC <noreply@safiroko.xyz>")
+	resendFromEmail := getEnv("RESEND_FROM_EMAIL", "ZeroVC <noreply@localhost>")
 	appURL := config.AppURL()
 	emailService := email.NewService(resendAPIKey, resendFromEmail, appURL)
 
@@ -415,6 +415,7 @@ func main() {
 		r.With(dmGroupLimiter.Middleware).Post("/api/dm/groups", dmGroupHandler.CreateGroup)
 		r.Get("/api/dm/groups/{id}", dmGroupHandler.GetGroup)
 		r.Patch("/api/dm/groups/{id}", dmGroupHandler.UpdateGroup)
+		r.Delete("/api/dm/groups/{id}", dmGroupHandler.DeleteGroup)
 		r.Post("/api/dm/groups/{id}/members", dmGroupHandler.AddMembers)
 		r.Delete("/api/dm/groups/{id}/members/{userID}", dmGroupHandler.RemoveMember)
 		r.With(dmGroupLimiter.Middleware).Post("/api/dm/groups/{id}/transfer-ownership", dmGroupHandler.TransferOwnership)

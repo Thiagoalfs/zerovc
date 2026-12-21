@@ -582,8 +582,6 @@ impl FriendsView {
             .px(px(12.0))
             .py(px(10.0))
             .rounded(px(8.0))
-            .border_t_1()
-            .border_color(rgba(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -798,8 +796,6 @@ impl FriendsView {
             .px(px(12.0))
             .py(px(10.0))
             .rounded(px(8.0))
-            .border_t_1()
-            .border_color(rgba(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -860,8 +856,6 @@ impl FriendsView {
             .px(px(12.0))
             .py(px(10.0))
             .rounded(px(8.0))
-            .border_t_1()
-            .border_color(rgba(palette.border_subtle))
             .flex()
             .items_center()
             .justify_between()
@@ -921,59 +915,18 @@ impl FriendsView {
     }
     fn render_empty_state(
         &self,
-        id: &'static str,
+        _id: &'static str,
         text: &'static str,
-        show_add_btn: bool,
+        _show_add_btn: bool,
         palette: ThemePalette,
-        cx: &mut Context<Self>,
+        _cx: &mut Context<Self>,
     ) -> Div {
-        let mut box_el = div()
-            .py(px(32.0))
-            .px(px(16.0))
-            .rounded(px(8.0))
-            .bg(rgb(palette.bg_darker))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(10.0))
-            .child(svg_icon("icons/users.svg", 36.0, rgb(palette.text_muted)))
-            .child(
-                div()
-                    .text_color(rgb(palette.text_muted))
-                    .text_sm()
-                    .text_center()
-                    .child(text),
-            );
-
-        if show_add_btn {
-            box_el = box_el.child(
-                div()
-                    .id(id)
-                    .mt(px(4.0))
-                    .px(px(14.0))
-                    .py(px(7.0))
-                    .rounded(px(6.0))
-                    .bg(rgb(palette.brand))
-                    .hover(move |s| s.bg(rgb(palette.brand_hover)))
-                    .text_color(rgb(palette.text_primary))
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_add_form = true;
-                        window.focus(&this.input_focus);
-                        cx.notify();
-                    }))
-                    .child(svg_icon("icons/user-plus.svg", 14.0, rgb(palette.text_primary)))
-                    .child("Adicionar Amigo"),
-            );
-        }
-
-        box_el
+        div()
+            .pt(px(2.0))
+            .pb(px(12.0))
+            .text_color(rgb(palette.text_muted))
+            .text_xs()
+            .child(text)
     }
 }
 

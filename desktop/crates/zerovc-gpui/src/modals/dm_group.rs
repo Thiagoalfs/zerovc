@@ -2,14 +2,21 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, rgba, App, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
+    div, img, px, rgb, rgba, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window,
 };
 use zerovc_core::types::{Friendship, FriendshipStatus, User};
 
 use crate::bridge::{ActiveView, AppBridge};
-use crate::theme::{avatar_circle, handle_text_input_key_with_clipboard, svg_icon, DND_RED};
+use crate::modals::image_crop::{
+    render_image_crop_overlay, CropKind, ImageCropResult, ImageCropState,
+};
+use crate::theme::{
+    avatar_circle, handle_text_input_key_with_clipboard, resolve_media_url, svg_icon, DND_RED,
+};
+use crate::views::text_input::{TextInput, TextInputEvent};
 
 const MAX_GROUP_MEMBERS: usize = 14;
 
@@ -598,5 +605,519 @@ impl Render for CreateDMGroupModal {
             .child(header)
             .child(body)
             .child(footer)
+    }
+}
+
+pub struct EditDMGroupModal {
+    bridge: Entity<AppBridge>,
+    group_id: String,
+    name_input: Entity<TextInput>,
+    icon_url: Option<String>,
+    pending_icon: Option<ImageCropResult>,
+    crop_state: Option<ImageCropState>,
+    icon_changed: bool,
+    is_uploading_icon: bool,
+    is_saving: bool,
+    error: Option<String>,
+    needs_initial_focus: bool,
+    _input_sub: Subscription,
+    _sub: Subscription,
+}
+
+impl Focusable for EditDMGroupModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.name_input.read(cx).focus_handle()
+    }
+}
+
+impl EditDMGroupModal {
+    pub fn new(bridge: Entity<AppBridge>, group_id: String, cx: &mut Context<Self>) -> Self {
+        let (current_name, current_icon) = bridge
+            .read(cx)
+            .snapshot
+            .dm_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| {
+                (
+                    g.name.clone().unwrap_or_default(),
+                    g.icon_url
+                        .clone()
+                        .filter(|u| !u.trim().is_empty()),
+                )
+            })
+            .unwrap_or_default();
+
+        let name_input = cx.new(|cx| {
+            TextInput::new(cx, "Nome do grupo")
+                .with_height(38.0)
+                .with_max_len(64)
+                .with_content(current_name)
+        });
+
+        let _input_sub = cx.subscribe(&name_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Submit => this.submit(cx),
+            TextInputEvent::Cancel => this.close(cx),
+            TextInputEvent::Changed => {
+                if this.error.is_some() {
+                    this.error = None;
+                    cx.notify();
+                }
+            }
+            TextInputEvent::FocusNext | TextInputEvent::FocusPrev => {}
+        });
+
+        let _sub = cx.observe(&bridge, |_, _, cx| cx.notify());
+
+        Self {
+            bridge,
+            group_id,
+            name_input,
+            icon_url: current_icon,
+            pending_icon: None,
+            crop_state: None,
+            icon_changed: false,
+            is_uploading_icon: false,
+            is_saving: false,
+            error: None,
+            needs_initial_focus: true,
+            _input_sub,
+            _sub,
+        }
+    }
+
+    fn close(&self, cx: &mut Context<Self>) {
+        self.bridge.update(cx, |b, cx| b.close_modal(cx));
+    }
+
+    fn pick_icon(&mut self, cx: &mut Context<Self>) {
+        if self.is_uploading_icon || self.is_saving {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Selecionar foto do grupo".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |modal, cx| {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase());
+                if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "gif")) {
+                    modal.error = Some("Formato inválido. Use PNG, JPG, WebP ou GIF.".to_string());
+                    cx.notify();
+                    return;
+                }
+                modal.error = None;
+                modal.crop_state = Some(ImageCropState::for_kind(path, CropKind::Avatar));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_icon(&mut self, cx: &mut Context<Self>) {
+        if self.is_uploading_icon || self.is_saving {
+            return;
+        }
+        self.icon_url = None;
+        self.pending_icon = None;
+        self.crop_state = None;
+        self.icon_changed = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.is_saving || self.is_uploading_icon {
+            return;
+        }
+        let name = self.name_input.read(cx).content().trim().to_string();
+        if name.is_empty() {
+            self.error = Some("Informe um nome para o grupo.".to_string());
+            cx.notify();
+            return;
+        }
+
+        self.is_saving = true;
+        self.error = None;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let group_id = self.group_id.clone();
+        let pending_icon = self.pending_icon.clone();
+        let icon_changed = self.icon_changed;
+        let current_icon_url = self.icon_url.clone();
+
+        let task = rt.spawn(async move {
+            let icon_url_patch: Option<String> = if let Some(cropped) = pending_icon {
+                let filename = cropped.filename("group-icon");
+                let res = core
+                    .api()
+                    .upload_guild_icon(cropped.png_bytes, &filename, cropped.mime_type)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Some(res.url)
+            } else if icon_changed {
+                Some(current_icon_url.unwrap_or_default())
+            } else {
+                None
+            };
+            core.api()
+                .update_dm_group(&group_id, Some(&name), icon_url_patch.as_deref())
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<(), String>(())
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.is_saving = false;
+                match res {
+                    Ok(Ok(())) => {
+                        modal.bridge.update(cx, |b, cx| {
+                            b.close_modal(cx);
+                            b.refresh_snapshot(cx);
+                        });
+                    }
+                    Ok(Err(err)) => {
+                        modal.error = Some(err);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        modal.error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for EditDMGroupModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.needs_initial_focus {
+            self.needs_initial_focus = false;
+            let fh = self.name_input.read(cx).focus_handle();
+            window.focus(&fh);
+        }
+
+        let palette = crate::theme::active_palette();
+        let can_save = !self.is_saving && !self.is_uploading_icon;
+        let base_url = self.bridge.read(cx).base_url.clone();
+        let preview_label = {
+            let trimmed = self.name_input.read(cx).content().trim().to_string();
+            if trimmed.is_empty() {
+                "Grupo".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let resolved_icon = self
+            .icon_url
+            .as_deref()
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| resolve_media_url(&base_url, u));
+        let has_icon = self.pending_icon.is_some() || resolved_icon.is_some();
+
+        let preview_avatar = if let Some(ref cropped) = self.pending_icon {
+            div()
+                .w(px(56.0))
+                .h(px(56.0))
+                .rounded_full()
+                .overflow_hidden()
+                .flex_shrink_0()
+                .child(
+                    img(cropped.temp_path.clone())
+                        .size_full()
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+        } else {
+            avatar_circle(
+                &preview_label,
+                resolved_icon.as_deref(),
+                56.0,
+                false,
+                None,
+            )
+        };
+
+        let header = div()
+            .px(px(20.0))
+            .py(px(16.0))
+            .border_b_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(svg_icon(
+                        "icons/pencil.svg",
+                        16.0,
+                        rgb(palette.text_secondary),
+                    ))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.text_primary))
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Editar grupo"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("edit-dm-group-close")
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                    .child(svg_icon("icons/x.svg", 16.0, rgb(palette.text_muted))),
+            );
+
+        let icon_section = div()
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .child(preview_avatar)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.text_muted))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .child("FOTO DO GRUPO"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("edit-dm-group-change-icon")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(6.0))
+                                    .bg(rgb(palette.bg_elevated))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .text_color(rgb(palette.text_primary))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(can_save, |d| {
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_icon(cx);
+                                            }))
+                                    })
+                                    .when(!can_save, |d| d.opacity(0.5))
+                                    .child(if self.is_uploading_icon {
+                                        "Enviando..."
+                                    } else {
+                                        "Alterar foto"
+                                    }),
+                            )
+                            .when(has_icon, |d| {
+                                d.child(
+                                    div()
+                                        .id("edit-dm-group-remove-icon")
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .text_color(rgb(DND_RED))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(can_save, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(rgba(0xda373c22)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.remove_icon(cx);
+                                                }))
+                                        })
+                                        .when(!can_save, |d| d.opacity(0.5))
+                                        .child("Remover foto"),
+                                )
+                            }),
+                    ),
+            );
+
+        let mut body = div()
+            .p(px(20.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(icon_section)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_color(rgb(palette.text_muted))
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .child("NOME DO GRUPO"),
+                    )
+                    .child(self.name_input.clone()),
+            );
+
+        if let Some(err) = &self.error {
+            body = body.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xda373c22))
+                    .text_color(rgb(DND_RED))
+                    .text_xs()
+                    .child(err.clone()),
+            );
+        }
+
+        let footer = div()
+            .px(px(20.0))
+            .py(px(14.0))
+            .bg(rgb(palette.bg_darker))
+            .border_t_1()
+            .border_color(rgba(palette.border_subtle))
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("edit-dm-group-cancel")
+                    .h(px(34.0))
+                    .px(px(14.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.bg_elevated))
+                    .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                    .text_color(rgb(palette.text_primary))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx)))
+                    .child("Cancelar"),
+            )
+            .child(
+                div()
+                    .id("edit-dm-group-save")
+                    .h(px(34.0))
+                    .px(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette.brand))
+                    .text_color(rgb(palette.text_primary))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(can_save, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(rgb(palette.brand_hover)))
+                            .on_click(cx.listener(|this, _, _, cx| this.submit(cx)))
+                    })
+                    .when(!can_save, |d| d.opacity(0.5))
+                    .child(if self.is_saving {
+                        "Salvando..."
+                    } else {
+                        "Salvar"
+                    }),
+            );
+
+        let card = div()
+            .id("edit-dm-group-modal-card")
+            .w(px(420.0))
+            .bg(rgb(palette.bg_dark))
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(rgba(0xffffff18))
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    if this.crop_state.is_some() {
+                        this.crop_state = None;
+                        cx.notify();
+                    } else {
+                        this.close(cx);
+                    }
+                }
+            }))
+            .child(header)
+            .child(body)
+            .child(footer);
+
+        let mut root = div()
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card);
+
+        if let Some(ref crop) = self.crop_state {
+            root = root.child(render_image_crop_overlay(
+                crop,
+                |view: &mut Self| view.crop_state.as_mut(),
+                |view, _, cx| {
+                    view.crop_state = None;
+                    cx.notify();
+                },
+                |view, res, _, cx| {
+                    view.crop_state = None;
+                    view.pending_icon = Some(res);
+                    view.icon_changed = true;
+                    view.error = None;
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+
+        root
     }
 }

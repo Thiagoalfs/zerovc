@@ -19,10 +19,11 @@ use zerovc_media::{AudioDeviceInfo, MediaBridge};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge, VoiceConnectionStatus};
 use crate::dropdown::{DropdownOption, DropdownPlacement, SelectDropdown};
-use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
+use crate::modals::context_menu::{
+    build_member_context_menu, ContextMenuAction, ContextMenuEntry,
+};
 use crate::permissions::{
-    can_manage_channels, can_manage_guild, can_moderate_member, can_view_channel,
-    highest_role_color, parse_role_color, BAN_MEMBERS, KICK_MEMBERS, MUTE_MEMBERS,
+    can_manage_channels, can_manage_guild, can_view_channel, highest_role_color, parse_role_color,
 };
 use crate::theme::{
     avatar_accent, avatar_circle, avatar_uri_for_size, initials_for, pill_badge,
@@ -2476,9 +2477,6 @@ impl ChannelList {
                 let bridge_p_ctx = self.bridge.clone();
                 let user_for_p = vs.user.clone();
                 let user_for_p_ctx = vs.user.clone();
-                let can_mute = can_moderate_member(guild, self_id, &vs.user_id, MUTE_MEMBERS);
-                let can_kick = can_moderate_member(guild, self_id, &vs.user_id, KICK_MEMBERS);
-                let can_ban = can_moderate_member(guild, self_id, &vs.user_id, BAN_MEMBERS);
                 let gid_p = guild.id.clone();
 
                 participants_col = participants_col.child(
@@ -2509,68 +2507,17 @@ impl ChannelList {
                         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                             cx.stop_propagation();
                             let pos = ev.position;
-                            let mut entries = vec![
-                                ContextMenuEntry::Item {
-                                    label: "Ver Perfil".to_string(),
-                                    icon: Some("icons/users.svg"),
-                                    destructive: false,
-                                    action: ContextMenuAction::OpenUserProfile(
-                                        user_for_p_ctx.clone(),
-                                    ),
-                                },
-                                ContextMenuEntry::Item {
-                                    label: "Enviar Mensagem".to_string(),
-                                    icon: Some("icons/message-square.svg"),
-                                    destructive: false,
-                                    action: ContextMenuAction::OpenDmWithUser(
-                                        user_for_p_ctx.id.clone(),
-                                    ),
-                                },
-                            ];
-                            if can_mute || can_kick || can_ban {
-                                entries.push(ContextMenuEntry::Separator);
-                                if can_mute {
-                                    entries.push(ContextMenuEntry::Item {
-                                        label: "Silenciar (5 min)".to_string(),
-                                        icon: Some("icons/volume-x.svg"),
-                                        destructive: false,
-                                        action: ContextMenuAction::MuteMember {
-                                            guild_id: gid_p.clone(),
-                                            user_id: user_for_p_ctx.id.clone(),
-                                            duration_secs: 300,
-                                        },
-                                    });
-                                }
-                                if can_kick {
-                                    entries.push(ContextMenuEntry::Item {
-                                        label: "Expulsar".to_string(),
-                                        icon: Some("icons/x.svg"),
-                                        destructive: true,
-                                        action: ContextMenuAction::KickMember {
-                                            guild_id: gid_p.clone(),
-                                            user_id: user_for_p_ctx.id.clone(),
-                                        },
-                                    });
-                                }
-                                if can_ban {
-                                    entries.push(ContextMenuEntry::Item {
-                                        label: "Banir".to_string(),
-                                        icon: Some("icons/trash-2.svg"),
-                                        destructive: true,
-                                        action: ContextMenuAction::BanMember {
-                                            guild_id: gid_p.clone(),
-                                            user_id: user_for_p_ctx.id.clone(),
-                                        },
-                                    });
-                                }
-                            }
-                            entries.push(ContextMenuEntry::Separator);
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Copiar ID".to_string(),
-                                icon: Some("icons/copy.svg"),
-                                destructive: false,
-                                action: ContextMenuAction::CopyText(user_for_p_ctx.id.clone()),
-                            });
+                            let entries = {
+                                let b = bridge_p_ctx.read(cx);
+                                let actor_id = b
+                                    .snapshot
+                                    .current_user
+                                    .as_ref()
+                                    .map(|u| u.id.as_str())
+                                    .unwrap_or("");
+                                let guild_ref = b.snapshot.guilds.iter().find(|g| g.id == gid_p);
+                                build_member_context_menu(guild_ref, actor_id, &user_for_p_ctx)
+                            };
                             bridge_p_ctx.update(cx, |b, cx| {
                                 b.open_context_menu(
                                     (f32::from(pos.x), f32::from(pos.y)),
@@ -3063,7 +3010,6 @@ impl Render for DMChannelList {
                     let member_count = group.members.len();
                     let is_owner = !group.owner_id.is_empty()
                         && current_user_id.as_deref() == Some(group.owner_id.as_str());
-                    let can_leave = !(is_owner && member_count > 1);
                     let bridge_grp = self.bridge.clone();
                     let bridge_ctx = self.bridge.clone();
 
@@ -3092,13 +3038,34 @@ impl Render for DMChannelList {
                         .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                             cx.stop_propagation();
                             let pos = ev.position;
-                            let mut entries = vec![ContextMenuEntry::Item {
-                                label: "Copiar ID do Grupo".to_string(),
-                                icon: Some("icons/copy.svg"),
-                                destructive: false,
-                                action: ContextMenuAction::CopyText(gid_ctx.clone()),
-                            }];
-                            if can_leave {
+                            let mut entries = Vec::new();
+                            if is_owner {
+                                entries.push(ContextMenuEntry::Item {
+                                    label: "Editar grupo".to_string(),
+                                    icon: Some("icons/pencil.svg"),
+                                    destructive: false,
+                                    action: ContextMenuAction::EditDmGroup(gid_ctx.clone()),
+                                });
+                                entries.push(ContextMenuEntry::Item {
+                                    label: "Copiar ID do Grupo".to_string(),
+                                    icon: Some("icons/copy.svg"),
+                                    destructive: false,
+                                    action: ContextMenuAction::CopyText(gid_ctx.clone()),
+                                });
+                                entries.push(ContextMenuEntry::Separator);
+                                entries.push(ContextMenuEntry::Item {
+                                    label: "Excluir grupo".to_string(),
+                                    icon: Some("icons/trash-2.svg"),
+                                    destructive: true,
+                                    action: ContextMenuAction::DeleteDmGroup(gid_ctx.clone()),
+                                });
+                            } else {
+                                entries.push(ContextMenuEntry::Item {
+                                    label: "Copiar ID do Grupo".to_string(),
+                                    icon: Some("icons/copy.svg"),
+                                    destructive: false,
+                                    action: ContextMenuAction::CopyText(gid_ctx.clone()),
+                                });
                                 entries.push(ContextMenuEntry::Separator);
                                 entries.push(ContextMenuEntry::Item {
                                     label: "Sair do Grupo".to_string(),
@@ -3424,15 +3391,11 @@ impl MemberList {
                 m,
                 None,
                 dm_group_remove_id,
-                self_id,
                 is_owner,
                 None,
                 is_speaking,
                 in_voice,
                 is_offline,
-                false,
-                false,
-                false,
                 base_url,
                 palette,
             ));
@@ -3550,8 +3513,6 @@ impl Render for MemberList {
                 .into_any_element();
         };
 
-        let self_id = current_user.as_ref().map(|u| u.id.as_str()).unwrap_or("");
-
         let mut role_map: HashMap<&str, &Role> = HashMap::new();
         for r in &guild.roles {
             role_map.entry(r.id.as_str()).or_insert(r);
@@ -3652,22 +3613,15 @@ impl Render for MemberList {
                 let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
                 let in_voice = voice_user_ids.contains(&m.id);
                 let is_owner = guild.owner_id == m.id;
-                let can_mute = can_moderate_member(&guild, self_id, &m.id, MUTE_MEMBERS);
-                let can_kick = can_moderate_member(&guild, self_id, &m.id, KICK_MEMBERS);
-                let can_ban = can_moderate_member(&guild, self_id, &m.id, BAN_MEMBERS);
                 container = container.child(self.render_member_row(
                     m,
                     Some(&guild.id),
                     None,
-                    (!self_id.is_empty()).then_some(self_id),
                     is_owner,
                     name_color,
                     is_speaking,
                     in_voice,
                     false,
-                    can_mute,
-                    can_kick,
-                    can_ban,
                     &base_url,
                     palette,
                 ));
@@ -3686,22 +3640,15 @@ impl Render for MemberList {
                 let is_speaking = speaking_ids.iter().any(|id| id == &m.id);
                 let in_voice = voice_user_ids.contains(&m.id);
                 let is_owner = guild.owner_id == m.id;
-                let can_mute = can_moderate_member(&guild, self_id, &m.id, MUTE_MEMBERS);
-                let can_kick = can_moderate_member(&guild, self_id, &m.id, KICK_MEMBERS);
-                let can_ban = can_moderate_member(&guild, self_id, &m.id, BAN_MEMBERS);
                 container = container.child(self.render_member_row(
                     m,
                     Some(&guild.id),
                     None,
-                    (!self_id.is_empty()).then_some(self_id),
                     is_owner,
                     name_color,
                     is_speaking,
                     in_voice,
                     false,
-                    can_mute,
-                    can_kick,
-                    can_ban,
                     &base_url,
                     palette,
                 ));
@@ -3717,22 +3664,15 @@ impl Render for MemberList {
             ));
             for (m, name_color) in offline {
                 let is_owner = guild.owner_id == m.id;
-                let can_mute = can_moderate_member(&guild, self_id, &m.id, MUTE_MEMBERS);
-                let can_kick = can_moderate_member(&guild, self_id, &m.id, KICK_MEMBERS);
-                let can_ban = can_moderate_member(&guild, self_id, &m.id, BAN_MEMBERS);
                 container = container.child(self.render_member_row(
                     m,
                     Some(&guild.id),
                     None,
-                    (!self_id.is_empty()).then_some(self_id),
                     is_owner,
                     name_color,
                     false,
                     false,
                     true,
-                    can_mute,
-                    can_kick,
-                    can_ban,
                     &base_url,
                     palette,
                 ));
@@ -3783,15 +3723,11 @@ impl MemberList {
         member: User,
         guild_id: Option<&str>,
         dm_group_remove_id: Option<&str>,
-        self_user_id: Option<&str>,
         is_owner: bool,
         name_color: Option<u32>,
         is_speaking: bool,
         in_voice: bool,
         is_offline: bool,
-        can_mute: bool,
-        can_kick: bool,
-        can_ban: bool,
         base_url: &str,
         palette: ThemePalette,
     ) -> impl IntoElement {
@@ -3806,7 +3742,6 @@ impl MemberList {
             .muted_until
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty());
-        let is_self = self_user_id == Some(member.id.as_str());
 
         let subtitle: Option<String> = if is_offline {
             None
@@ -3901,68 +3836,19 @@ impl MemberList {
             .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
                 let pos = ev.position;
-                let mut entries = vec![
-                    ContextMenuEntry::Item {
-                        label: "Ver Perfil".to_string(),
-                        icon: Some("icons/users.svg"),
-                        destructive: false,
-                        action: ContextMenuAction::OpenUserProfile(member_for_ctx.clone()),
-                    },
-                    ContextMenuEntry::Item {
-                        label: "Enviar Mensagem".to_string(),
-                        icon: Some("icons/message-square.svg"),
-                        destructive: false,
-                        action: ContextMenuAction::OpenDmWithUser(member_for_ctx.id.clone()),
-                    },
-                ];
-
-                if let Some(ref gid) = guild_id_owned {
-                    if !is_self && (can_mute || can_kick || can_ban) {
-                        entries.push(ContextMenuEntry::Separator);
-                        if can_mute {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Silenciar (5 min)".to_string(),
-                                icon: Some("icons/volume-x.svg"),
-                                destructive: false,
-                                action: ContextMenuAction::MuteMember {
-                                    guild_id: gid.clone(),
-                                    user_id: member_for_ctx.id.clone(),
-                                    duration_secs: 300,
-                                },
-                            });
-                        }
-                        if can_kick {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Expulsar".to_string(),
-                                icon: Some("icons/x.svg"),
-                                destructive: true,
-                                action: ContextMenuAction::KickMember {
-                                    guild_id: gid.clone(),
-                                    user_id: member_for_ctx.id.clone(),
-                                },
-                            });
-                        }
-                        if can_ban {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Banir".to_string(),
-                                icon: Some("icons/trash-2.svg"),
-                                destructive: true,
-                                action: ContextMenuAction::BanMember {
-                                    guild_id: gid.clone(),
-                                    user_id: member_for_ctx.id.clone(),
-                                },
-                            });
-                        }
-                    }
-                }
-
-                entries.push(ContextMenuEntry::Separator);
-                entries.push(ContextMenuEntry::Item {
-                    label: "Copiar ID".to_string(),
-                    icon: Some("icons/copy.svg"),
-                    destructive: false,
-                    action: ContextMenuAction::CopyText(member_for_ctx.id.clone()),
-                });
+                let entries = {
+                    let b = bridge_ctx.read(cx);
+                    let actor_id = b
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.as_str())
+                        .unwrap_or("");
+                    let guild_ref = guild_id_owned
+                        .as_deref()
+                        .and_then(|gid| b.snapshot.guilds.iter().find(|g| g.id == gid));
+                    build_member_context_menu(guild_ref, actor_id, &member_for_ctx)
+                };
 
                 bridge_ctx.update(cx, |b, cx| {
                     b.open_context_menu((f32::from(pos.x), f32::from(pos.y)), entries, cx);

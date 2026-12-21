@@ -85,7 +85,9 @@ impl TitleBar {
                 .dm_groups
                 .iter()
                 .find(|g| &g.id == group_id)
-                .map(|g| CenterTitle::Plain(g.name.clone().unwrap_or_else(|| "Grupo DM".to_string()))),
+                .map(|g| {
+                    CenterTitle::Plain(g.name.clone().unwrap_or_else(|| "Grupo DM".to_string()))
+                }),
             ActiveView::VoiceStage => Some(CenterTitle::Plain("Palco de Voz".to_string())),
         }
     }
@@ -101,8 +103,16 @@ impl Render for TitleBar {
             update_error,
             update_status,
             center_title,
+            can_back,
+            can_forward,
+            inbox_open,
+            in_chat_view,
         ) = {
             let b = self.bridge.read(cx);
+            let in_chat = matches!(
+                b.active_view,
+                ActiveView::GuildChannel { .. } | ActiveView::Dm { .. } | ActiveView::DmGroup { .. }
+            );
             (
                 b.palette(),
                 b.update_available.clone(),
@@ -111,40 +121,113 @@ impl Render for TitleBar {
                 b.update_error.clone(),
                 b.update_status.clone(),
                 Self::center_title(b),
+                b.can_nav_back(),
+                b.can_nav_forward(),
+                b.inbox_open,
+                in_chat,
             )
         };
         let is_maximized = window.is_maximized();
+        let bridge_for_back = self.bridge.clone();
+        let bridge_for_forward = self.bridge.clone();
+        let bridge_for_search = self.bridge.clone();
         let bridge_for_update = self.bridge.clone();
+        let bridge_for_inbox = self.bridge.clone();
+        let bridge_for_help = self.bridge.clone();
         let bridge_for_close = self.bridge.clone();
+
+        let mut back_btn = div()
+            .id("titlebar-back-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg_icon(
+                "icons/arrow-left.svg",
+                15.0,
+                rgb(if can_back {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                }),
+            ));
+        if can_back {
+            back_btn = back_btn
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                .on_click(move |_, _, cx| {
+                    bridge_for_back.update(cx, |b, cx| b.nav_back(cx));
+                });
+        } else {
+            back_btn = back_btn.opacity(0.4);
+        }
+
+        let mut forward_btn = div()
+            .id("titlebar-forward-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(svg_icon(
+                "icons/arrow-right.svg",
+                15.0,
+                rgb(if can_forward {
+                    palette.text_secondary
+                } else {
+                    palette.text_muted
+                }),
+            ));
+        if can_forward {
+            forward_btn = forward_btn
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                .on_click(move |_, _, cx| {
+                    bridge_for_forward.update(cx, |b, cx| b.nav_forward(cx));
+                });
+        } else {
+            forward_btn = forward_btn.opacity(0.4);
+        }
+
+        let search_btn = div()
+            .id("titlebar-search-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+            .on_click(move |_, _, cx| {
+                bridge_for_search.update(cx, |b, cx| {
+                    if in_chat_view {
+                        b.trigger_chat_search(cx);
+                    } else {
+                        b.set_active_view(ActiveView::Home, cx);
+                    }
+                });
+            })
+            .child(svg_icon(
+                "icons/search.svg",
+                15.0,
+                rgb(palette.text_secondary),
+            ));
 
         let left = div()
             .flex()
             .items_center()
-            .gap(px(8.0))
-            .pl(px(12.0))
+            .gap(px(2.0))
+            .pl(px(8.0))
             .flex_shrink_0()
-            .child(svg_icon("icons/zerovc-logo.svg", 16.0, rgb(palette.brand)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_color(rgb(palette.text_primary))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("ZeroVC"),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(palette.text_muted))
-                            .text_xs()
-                            .child(format!("(v{})", env!("CARGO_PKG_VERSION"))),
-                    ),
-            );
+            .child(back_btn)
+            .child(forward_btn)
+            .child(search_btn);
 
-        let mut right = div().flex().items_center().gap(px(6.0)).h_full();
+        let mut right = div().flex().items_center().gap(px(4.0)).h_full();
 
         if let Some(update) = update_available {
             let (label, badge_bg) = if is_updating {
@@ -171,13 +254,11 @@ impl Render for TitleBar {
                 .id("titlebar-update-btn")
                 .child(pill_badge(label, badge_bg, palette.text_primary));
             if !is_updating {
-                btn = btn
-                    .cursor_pointer()
-                    .on_click(move |_, _, cx| {
-                        bridge_for_update.update(cx, |b, cx| {
-                            b.apply_available_update(cx);
-                        });
+                btn = btn.cursor_pointer().on_click(move |_, _, cx| {
+                    bridge_for_update.update(cx, |b, cx| {
+                        b.apply_available_update(cx);
                     });
+                });
             }
             right = right.child(btn);
         } else if let Some(err) = update_error {
@@ -194,6 +275,58 @@ impl Render for TitleBar {
                 palette.text_secondary,
             ));
         }
+
+        let mut inbox_btn = div()
+            .id("titlebar-inbox-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+            .on_click(move |_, _, cx| {
+                bridge_for_inbox.update(cx, |b, cx| b.toggle_inbox(cx));
+            })
+            .child(svg_icon(
+                "icons/inbox.svg",
+                15.0,
+                rgb(if inbox_open {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                }),
+            ));
+        if inbox_open {
+            inbox_btn = inbox_btn.bg(rgb(palette.bg_hover));
+        }
+
+        let help_btn = div()
+            .id("titlebar-help-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+            .on_click(move |_, _, cx| {
+                bridge_for_help.update(cx, |b, cx| b.open_help_modal(cx));
+            })
+            .child(svg_icon(
+                "icons/help-circle.svg",
+                15.0,
+                rgb(palette.text_secondary),
+            ));
+
+        let divider = div()
+            .w(px(1.0))
+            .h(px(16.0))
+            .bg(rgba(palette.border_subtle))
+            .mx(px(4.0))
+            .flex_shrink_0();
 
         let win_controls = div()
             .flex()
@@ -260,18 +393,17 @@ impl Render for TitleBar {
                     .child(svg_icon("icons/x.svg", 14.0, rgb(palette.text_secondary))),
             );
 
-        right = right.flex_shrink_0().child(win_controls);
+        right = right
+            .flex_shrink_0()
+            .child(inbox_btn)
+            .child(help_btn)
+            .child(divider)
+            .child(win_controls);
 
-        let mut drag_area = div()
+        let drag_area = div()
             .id("titlebar-drag-area")
             .flex_1()
             .h_full()
-            .px(px(12.0))
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(6.0))
             .window_control_area(WindowControlArea::Drag)
             .on_mouse_down(MouseButton::Left, |ev, window, _| {
                 if ev.click_count == 2 {
@@ -280,6 +412,16 @@ impl Render for TitleBar {
                     window.start_window_move();
                 }
             });
+
+        let mut center_overlay = div()
+            .absolute()
+            .inset_0()
+            .px(px(220.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.0));
 
         match center_title {
             Some(CenterTitle::Guild {
@@ -315,7 +457,7 @@ impl Render for TitleBar {
                         .font_weight(FontWeight::BOLD)
                         .child(initial)
                 };
-                drag_area = drag_area.child(badge).child(
+                center_overlay = center_overlay.child(badge).child(
                     div()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -327,7 +469,7 @@ impl Render for TitleBar {
                 );
             }
             Some(CenterTitle::Plain(label)) => {
-                drag_area = drag_area.child(
+                center_overlay = center_overlay.child(
                     div()
                         .overflow_hidden()
                         .text_ellipsis()
@@ -342,8 +484,9 @@ impl Render for TitleBar {
         }
 
         div()
+            .relative()
             .w_full()
-            .h(px(32.0))
+            .h(px(36.0))
             .bg(rgb(palette.bg_darkest))
             .border_b_1()
             .border_color(rgba(palette.border_subtle))
@@ -351,6 +494,7 @@ impl Render for TitleBar {
             .flex_row()
             .items_center()
             .justify_between()
+            .child(center_overlay)
             .child(left)
             .child(drag_area)
             .child(right)

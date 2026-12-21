@@ -127,7 +127,7 @@ impl WsEvent {
             "GROUP_MESSAGE_UPDATE" => parse_or_unknown(event_type, data, Self::GroupMessageUpdate),
             "GROUP_MESSAGE_DELETE" => Self::GroupMessageDelete(data),
             "GROUP_UPDATE" => Self::GroupUpdate(data),
-            "GROUP_LEAVE" => Self::GroupLeave(data),
+            "GROUP_LEAVE" | "DM_GROUP_DELETED" => Self::GroupLeave(data),
             "CALL_INCOMING" => Self::CallIncoming(data),
             "CALL_ACCEPT" => Self::CallAccept(data),
             "CALL_REJECT" => Self::CallReject(data),

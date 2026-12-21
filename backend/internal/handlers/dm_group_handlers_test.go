@@ -105,3 +105,51 @@ func TestDMGroupReactionHandlerValidation(t *testing.T) {
 		t.Fatalf("expected 400 for empty emoji on RemoveReaction, got %d", rec.Code)
 	}
 }
+
+func TestDMGroupDeleteValidation(t *testing.T) {
+	h := &DMGroupHandler{}
+	validID := uuid.New().String()
+	userID := uuid.New()
+
+	// Unauthenticated DeleteGroup -> 401
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/dm/groups/"+validID, nil)
+	h.DeleteGroup(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated DeleteGroup, got %d", rec.Code)
+	}
+
+	// Invalid group ID -> 400
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodDelete, "/api/dm/groups/not-a-uuid", nil)
+	req = req.WithContext(auth.ContextWithUserID(req.Context(), userID))
+	req = withChiParams(req, map[string]string{"id": "not-a-uuid"})
+	h.DeleteGroup(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid group id on DeleteGroup, got %d", rec.Code)
+	}
+}
+
+func TestDMGroupUpdateValidation(t *testing.T) {
+	h := &DMGroupHandler{}
+	validID := uuid.New().String()
+	userID := uuid.New()
+
+	// Unauthenticated UpdateGroup -> 401
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPatch, "/api/dm/groups/"+validID, strings.NewReader(`{"name":"novo"}`))
+	h.UpdateGroup(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated UpdateGroup, got %d", rec.Code)
+	}
+
+	// Invalid group ID -> 400
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPatch, "/api/dm/groups/not-a-uuid", strings.NewReader(`{"name":"novo"}`))
+	req = req.WithContext(auth.ContextWithUserID(req.Context(), userID))
+	req = withChiParams(req, map[string]string{"id": "not-a-uuid"})
+	h.UpdateGroup(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid group id on UpdateGroup, got %d", rec.Code)
+	}
+}

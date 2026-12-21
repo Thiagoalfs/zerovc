@@ -68,7 +68,7 @@ func TestLogout_OriginCheckAndSecureCookies(t *testing.T) {
 	// 2. Allowed origin (production, localhost, APP_URL, or empty) must succeed and set Secure cookies behind HTTPS proxy
 	allowedOrigins := []string{
 		"",
-		"https://zerovc.safiroko.xyz",
+		"http://localhost:8080",
 		"http://localhost:5173",
 		"https://custom.zerovc.example",
 	}
@@ -140,7 +140,7 @@ func TestIsAllowedOrigin_ProductionAndTauri(t *testing.T) {
 		t.Fatal("expected http://localhost:5173 to be rejected when APP_ENV=production")
 	}
 	for _, orig := range []string{
-		"https://zerovc.safiroko.xyz",
+		"http://localhost:8080",
 		"http://tauri.localhost",
 		"https://tauri.localhost",
 		"tauri://localhost",

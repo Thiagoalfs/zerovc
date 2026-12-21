@@ -50,7 +50,7 @@ func TestSecurity_WebSocket_BlocksNullOrigin(t *testing.T) {
 
 	// Allowed origin must succeed
 	okHeader := http.Header{}
-	okHeader.Set("Origin", "https://zerovc.safiroko.xyz")
+	okHeader.Set("Origin", "http://localhost:8080")
 	connOK, _, errOK := websocket.DefaultDialer.Dial(wsURL, okHeader)
 	if errOK != nil {
 		t.Fatalf("expected allowed Origin to connect, got error: %v", errOK)

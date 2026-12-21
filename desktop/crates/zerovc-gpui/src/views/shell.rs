@@ -1,17 +1,17 @@
 #[cfg(not(target_os = "linux"))]
 use gpui::FontFallbacks;
 use gpui::{
-    div, px, rgb, rgba, AnyElement, AppContext, Context, Div, Entity, FocusHandle, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window,
+    div, img, px, rgb, rgba, AnyElement, AppContext, Context, Div, Entity, FocusHandle,
+    FontWeight, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Render,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Window,
 };
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
 use crate::modals::channel_settings::ChannelSettingsModal;
 use crate::modals::context_menu::render_context_menu;
 use crate::modals::dialog::DialogView;
-use crate::modals::dm_group::CreateDMGroupModal;
+use crate::modals::dm_group::{CreateDMGroupModal, EditDMGroupModal};
 use crate::modals::recovery_key::RecoveryKeyModal;
 use crate::modals::screenshare::ScreenShareModal;
 use crate::modals::server_settings::{
@@ -21,7 +21,7 @@ use crate::modals::settings::SettingsModal;
 use crate::modals::user_profile::UserProfileModal;
 #[cfg(not(target_os = "linux"))]
 use crate::theme::emoji_font_family;
-use crate::theme::{svg_icon, DND_RED, IDLE_YELLOW};
+use crate::theme::{initials_for, svg_icon, DND_RED, IDLE_YELLOW};
 use crate::views::auth::AuthView;
 use crate::views::chat::video_player::VideoFullscreenModal;
 use crate::views::chat::ConversationView;
@@ -169,7 +169,9 @@ enum CachedModalEntity {
     VideoFullscreen(Entity<VideoFullscreenModal>),
     ChannelSettings(Entity<ChannelSettingsModal>),
     CreateDMGroup(Entity<CreateDMGroupModal>),
+    EditDMGroup(Entity<EditDMGroupModal>),
     GlobalConfirm(Entity<DialogView>),
+    GlobalAlert(Entity<DialogView>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,6 +343,23 @@ impl MainShell {
                         })
                 })))
             }
+            ActiveModal::GlobalAlert {
+                title,
+                message,
+                ok_label,
+            } => {
+                let b_confirm = self.bridge.clone();
+                let b_dismiss = self.bridge.clone();
+                Some(CachedModalEntity::GlobalAlert(cx.new(|cx| {
+                    DialogView::alert(title, message, ok_label, cx)
+                        .with_on_confirm(move |_, _, cx| {
+                            b_confirm.update(cx, |b, cx| b.close_modal(cx));
+                        })
+                        .with_on_dismiss(move |_, cx| {
+                            b_dismiss.update(cx, |b, cx| b.close_modal(cx));
+                        })
+                })))
+            }
             ActiveModal::ChannelSettings(channel_id) => {
                 Some(CachedModalEntity::ChannelSettings(cx.new(|cx| {
                     ChannelSettingsModal::new(self.bridge.clone(), channel_id, cx)
@@ -349,6 +368,11 @@ impl MainShell {
             ActiveModal::CreateDMGroup => {
                 Some(CachedModalEntity::CreateDMGroup(cx.new(|cx| {
                     CreateDMGroupModal::new(self.bridge.clone(), cx)
+                })))
+            }
+            ActiveModal::EditDMGroup(group_id) => {
+                Some(CachedModalEntity::EditDMGroup(cx.new(|cx| {
+                    EditDMGroupModal::new(self.bridge.clone(), group_id, cx)
                 })))
             }
         });
@@ -511,6 +535,11 @@ impl MainShell {
 
     // shortcut: keybinds and PTT are in-app (window-focused) because Wayland restricts global X11 keyboard grabs without an XDG GlobalShortcuts portal.
     fn handle_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "escape" && self.bridge.read(cx).inbox_open {
+            cx.stop_propagation();
+            self.bridge.update(cx, |b, cx| b.close_inbox(cx));
+            return;
+        }
         let Some(pressed) = format_keystroke_combo(&ev.keystroke) else {
             return;
         };
@@ -761,7 +790,22 @@ impl MainShell {
             CachedModalEntity::CreateDMGroup(entity) => {
                 self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
             }
+            CachedModalEntity::EditDMGroup(entity) => div()
+                .id("edit-dm-group-backdrop")
+                .size_full()
+                .bg(rgba(0x000000aa))
+                .on_mouse_down(MouseButton::Left, {
+                    let bridge = self.bridge.clone();
+                    move |_, _, cx| {
+                        bridge.update(cx, |b, cx| b.close_modal(cx));
+                    }
+                })
+                .child(entity.clone())
+                .into_any_element(),
             CachedModalEntity::GlobalConfirm(entity) => {
+                self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
+            }
+            CachedModalEntity::GlobalAlert(entity) => {
                 self.wrap_card_backdrop(entity.clone().into_any_element(), cx)
             }
         })
@@ -1159,6 +1203,235 @@ impl Render for MainShell {
             root = root.child(modal_el);
         }
 
+        let inbox_open = self.bridge.read(cx).inbox_open;
+        if inbox_open {
+            let mentions = self.bridge.read(cx).collect_recent_mentions(20);
+            let b_close_bg = self.bridge.clone();
+            let b_close_x = self.bridge.clone();
+
+            let mut list_el = div()
+                .id("inbox-mentions-list")
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .max_h(px(360.0))
+                .overflow_y_scroll()
+                .px(px(10.0))
+                .pb(px(10.0));
+
+            if mentions.is_empty() {
+                list_el = list_el.child(
+                    div()
+                        .py(px(28.0))
+                        .px(px(16.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
+                        .child(svg_icon(
+                            "icons/inbox.svg",
+                            24.0,
+                            rgb(palette.text_muted),
+                        ))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(palette.text_muted))
+                                .child("Nenhuma menção recente."),
+                        ),
+                );
+            } else {
+                for (idx, m) in mentions.into_iter().enumerate() {
+                    let target = m.target;
+                    let b_nav = self.bridge.clone();
+                    let initial = initials_for(&m.author_name)
+                        .chars()
+                        .next()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "?".to_string());
+                    let avatar = if let Some(url) = m.author_avatar_url {
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .flex_shrink_0()
+                            .child(
+                                img(url)
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                    } else {
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded_full()
+                            .bg(rgba((palette.brand << 8) | 0x4d))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.text_primary))
+                            .child(initial)
+                    };
+
+                    list_el = list_el.child(
+                        div()
+                            .id(("inbox-mention-item", idx))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(palette.bg_darkest))
+                            .border_1()
+                            .border_color(rgba(palette.border_subtle))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                cx.stop_propagation();
+                                let t = target.clone();
+                                b_nav.update(cx, |b, cx| {
+                                    b.set_active_view(t, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(palette.text_secondary))
+                                            .child(m.header),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .text_color(rgb(palette.text_muted))
+                                            .child(m.timestamp),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(avatar)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .overflow_hidden()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.text_primary))
+                                                    .child(m.author_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(rgb(palette.text_secondary))
+                                                    .child(m.content),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            let card = div()
+                .id("inbox-dropdown-card")
+                .absolute()
+                .top(px(40.0))
+                .right(px(140.0))
+                .w(px(360.0))
+                .rounded(px(10.0))
+                .bg(rgb(palette.bg_dark))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(svg_icon(
+                                    "icons/inbox.svg",
+                                    14.0,
+                                    rgb(palette.text_primary),
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.text_primary))
+                                        .child("Caixa de entrada"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inbox-close-btn")
+                                .w(px(24.0))
+                                .h(px(24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    b_close_x.update(cx, |b, cx| b.close_inbox(cx));
+                                })
+                                .child(svg_icon(
+                                    "icons/x.svg",
+                                    13.0,
+                                    rgb(palette.text_secondary),
+                                )),
+                        ),
+                )
+                .child(list_el);
+
+            root = root.child(
+                div()
+                    .id("inbox-dropdown-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        b_close_bg.update(cx, |b, cx| b.close_inbox(cx));
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(card),
+            );
+        }
+
         if voice_error.is_some() || modal_error.is_some() {
             let mut toast_stack = div()
                 .absolute()
@@ -1189,9 +1462,11 @@ impl Render for MainShell {
         }
 
         if let Some(ref menu_state) = context_menu {
+            let b = self.bridge.read(cx);
             root = root.child(render_context_menu(
                 menu_state,
                 self.bridge.clone(),
+                &b.snapshot.guilds,
                 window,
             ));
         }

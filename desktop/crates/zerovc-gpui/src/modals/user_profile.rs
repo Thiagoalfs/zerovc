@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,10 +12,12 @@ use gpui::{
 use zerovc_core::types::{ActivityType, CustomActivity, Friendship, Role, User, UserStatus};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
+use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
+use crate::permissions::{can_edit_role, parse_role_color, sort_roles_by_hierarchy};
 use crate::theme::{
     avatar_accent, avatar_circle, avatar_uri_for_size, banner_uri_for_size,
     handle_text_input_key_with_clipboard, image_source_with_dimensions_for_url, pill_badge,
-    resolve_media_url, svg_icon, ThemePalette, BRAND, DND_RED, SPEAKING_GREEN,
+    resolve_media_url, svg_icon, ThemePalette, DND_RED, SPEAKING_GREEN,
 };
 
 enum FriendRelation {
@@ -63,6 +66,7 @@ pub struct UserProfileModal {
     quick_dm_input: String,
     is_sending_dm: bool,
     username_copied: bool,
+    role_busy_id: Option<String>,
     action_error: Option<String>,
     card_focus: FocusHandle,
     dm_input_focus: FocusHandle,
@@ -188,6 +192,7 @@ impl UserProfileModal {
             quick_dm_input: String::new(),
             is_sending_dm: false,
             username_copied: false,
+            role_busy_id: None,
             action_error: None,
             card_focus: cx.focus_handle(),
             dm_input_focus: cx.focus_handle(),
@@ -471,20 +476,113 @@ impl UserProfileModal {
     }
 
     fn resolve_roles(&self, cx: &Context<Self>) -> Vec<Role> {
-        if let Some(roles) = &self.user.roles {
-            if !roles.is_empty() {
-                return roles.clone();
-            }
-        }
         let b = self.bridge.read(cx);
         if let Some(guild) = b.active_guild() {
             if let Some(member) = guild.members.iter().find(|m| m.id == self.user.id) {
-                if let Some(roles) = &member.roles {
-                    return roles.clone();
-                }
+                let mut roles: Vec<Role> = member
+                    .roles
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .iter()
+                    .filter(|r| r.name != "@everyone")
+                    .map(|r| {
+                        guild
+                            .roles
+                            .iter()
+                            .find(|gr| gr.id == r.id)
+                            .cloned()
+                            .unwrap_or_else(|| r.clone())
+                    })
+                    .collect();
+                sort_roles_by_hierarchy(&mut roles);
+                return roles;
             }
         }
-        Vec::new()
+        let mut roles: Vec<Role> = self
+            .user
+            .roles
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|r| r.name != "@everyone")
+            .cloned()
+            .collect();
+        sort_roles_by_hierarchy(&mut roles);
+        roles
+    }
+
+    fn toggle_role(
+        &mut self,
+        guild_id: String,
+        role_id: String,
+        currently_assigned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.role_busy_id.is_some() {
+            return;
+        }
+        self.role_busy_id = Some(role_id.clone());
+        self.action_error = None;
+        cx.notify();
+
+        let (core, rt) = {
+            let b = self.bridge.read(cx);
+            (Arc::clone(&b.core), b.rt.clone())
+        };
+        let uid = self.user.id.clone();
+        let gid = guild_id.clone();
+        let rid = role_id.clone();
+
+        let task = rt.spawn(async move {
+            if currently_assigned {
+                core.api()
+                    .remove_role(&gid, &uid, &rid)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else {
+                core.api()
+                    .assign_role(&gid, &uid, &rid)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let updated_guild = core
+                .fetch_guild_details(&gid)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<zerovc_core::types::Guild, String>(updated_guild)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |modal, cx| {
+                modal.role_busy_id = None;
+                match res {
+                    Ok(Ok(updated_guild)) => {
+                        let synced_roles = updated_guild
+                            .members
+                            .iter()
+                            .find(|m| m.id == modal.user.id)
+                            .and_then(|m| m.roles.clone());
+                        modal.user.roles = Some(synced_roles.unwrap_or_default());
+                        modal.bridge.update(cx, |b, cx| {
+                            b.user_profile_cache
+                                .remove(&(modal.user.id.clone(), Some(guild_id.clone())));
+                            b.refresh_snapshot(cx);
+                        });
+                        cx.notify();
+                    }
+                    Ok(Err(err)) => {
+                        modal.action_error = Some(err);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        modal.action_error = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn resolve_activity(&self, is_me: bool, cx: &Context<Self>) -> Option<DisplayActivity> {
@@ -590,15 +688,6 @@ impl UserProfileModal {
             Some(format!("{hours:02}:{mins:02}:{secs:02} decorridos"))
         } else {
             Some(format!("{mins:02}:{secs:02} decorridos"))
-        }
-    }
-
-    fn parse_hex_color(raw: &str) -> u32 {
-        let trimmed = raw.trim().trim_start_matches('#');
-        if trimmed.len() == 6 {
-            u32::from_str_radix(trimmed, 16).unwrap_or(BRAND)
-        } else {
-            BRAND
         }
     }
 
@@ -1223,58 +1312,187 @@ impl Render for UserProfileModal {
             );
         }
 
-        // Roles pills (excluding @everyone)
+        // Roles section (excluding @everyone)
+        let (active_guild_id, manageable_roles): (Option<String>, Vec<Role>) = {
+            let b = self.bridge.read(cx);
+            let my_id = b
+                .snapshot
+                .current_user
+                .as_ref()
+                .map(|u| u.id.as_str())
+                .unwrap_or("");
+            if let Some(guild) = b.active_guild() {
+                let mut manageable: Vec<Role> = guild
+                    .roles
+                    .iter()
+                    .filter(|r| r.name != "@everyone" && can_edit_role(guild, my_id, r))
+                    .cloned()
+                    .collect();
+                sort_roles_by_hierarchy(&mut manageable);
+                (Some(guild.id.clone()), manageable)
+            } else {
+                (None, Vec::new())
+            }
+        };
+        let can_manage_roles = active_guild_id.is_some() && !manageable_roles.is_empty();
+        let editable_role_ids: HashSet<String> =
+            manageable_roles.iter().map(|r| r.id.clone()).collect();
         let visible_roles: Vec<Role> = roles
             .into_iter()
             .filter(|r| r.name != "@everyone")
             .collect();
-        if !visible_roles.is_empty() {
-            let role_count = visible_roles.len();
-            let mut pills = div().flex().flex_wrap().gap(px(6.0));
-            for r in visible_roles {
-                let color_hex = Self::parse_hex_color(&r.color);
-                pills = pills.child(
-                    div()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(rgba(0xffffff0a))
-                        .border_1()
-                        .border_color(rgba(0xffffff1a))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded_full()
-                                .bg(rgb(color_hex)),
-                        )
-                        .child(
-                            div()
-                                .text_color(rgb(palette.text_primary))
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(r.name),
-                        ),
-                );
-            }
+        let assigned_role_ids: HashSet<String> =
+            visible_roles.iter().map(|r| r.id.clone()).collect();
 
-            scroll_body = scroll_body.child(
-                div()
+        if can_manage_roles || !visible_roles.is_empty() {
+            let role_count = visible_roles.len();
+            let section_title = if role_count > 0 {
+                format!("CARGOS ({role_count})")
+            } else {
+                "CARGOS".to_string()
+            };
+
+            let mut pills = div().flex().flex_wrap().items_center().gap(px(6.0));
+            for (idx, r) in visible_roles.iter().enumerate() {
+                let color_hex = parse_role_color(&r.color).unwrap_or(palette.text_muted);
+                let can_remove =
+                    active_guild_id.is_some() && editable_role_ids.contains(&r.id);
+                let is_busy = self.role_busy_id.as_deref() == Some(r.id.as_str());
+
+                let mut chip = div()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(rgba(0xffffff0a))
+                    .border_1()
+                    .border_color(rgba(0xffffff1a))
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(is_busy, |d| d.opacity(0.6))
                     .child(
                         div()
-                            .text_color(rgb(palette.text_muted))
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("CARGOS ({role_count})")),
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(rgb(color_hex)),
                     )
-                    .child(pills),
-            );
+                    .child(
+                        div()
+                            .text_color(rgb(palette.text_primary))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(r.name.clone()),
+                    );
+
+                if can_remove {
+                    if let Some(ref gid) = active_guild_id {
+                        let gid_clone = gid.clone();
+                        let rid_clone = r.id.clone();
+                        chip = chip.child(
+                            div()
+                                .id(SharedString::from(format!("profile-role-remove-{idx}")))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(4.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xffffff1a)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_role(
+                                        gid_clone.clone(),
+                                        rid_clone.clone(),
+                                        true,
+                                        cx,
+                                    );
+                                }))
+                                .child(svg_icon("icons/x.svg", 10.0, rgb(palette.text_muted))),
+                        );
+                    }
+                }
+
+                pills = pills.child(chip);
+            }
+
+            if can_manage_roles {
+                if let Some(ref gid) = active_guild_id {
+                    let gid_for_menu = gid.clone();
+                    let role_items: Vec<(String, String, bool)> = manageable_roles
+                        .iter()
+                        .map(|r| (r.id.clone(), r.name.clone(), assigned_role_ids.contains(&r.id)))
+                        .collect();
+                    pills = pills.child(
+                        div()
+                            .id("profile-role-add-toggle")
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(rgba(0xffffff0a))
+                            .border_1()
+                            .border_color(rgba(0xffffff1a))
+                            .hover(|s| s.bg(rgb(palette.bg_hover)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                let pos = ev.position();
+                                let entries: Vec<ContextMenuEntry> = role_items
+                                    .iter()
+                                    .map(|(rid, rname, is_assigned)| ContextMenuEntry::Item {
+                                        label: rname.clone(),
+                                        icon: if *is_assigned {
+                                            Some("icons/check.svg")
+                                        } else {
+                                            None
+                                        },
+                                        destructive: false,
+                                        action: ContextMenuAction::ToggleMemberRole {
+                                            guild_id: gid_for_menu.clone(),
+                                            user_id: this.user.id.clone(),
+                                            role_id: rid.clone(),
+                                            assign: !*is_assigned,
+                                        },
+                                    })
+                                    .collect();
+                                this.bridge.update(cx, |b, cx| {
+                                    b.open_context_menu(
+                                        (f32::from(pos.x), f32::from(pos.y)),
+                                        entries,
+                                        cx,
+                                    );
+                                });
+                            }))
+                            .child(svg_icon(
+                                "icons/plus.svg",
+                                12.0,
+                                rgb(palette.text_secondary),
+                            )),
+                    );
+                }
+            }
+
+            let roles_section = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_color(rgb(palette.text_muted))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::BOLD)
+                        .child(section_title),
+                )
+                .child(pills);
+
+            scroll_body = scroll_body.child(roles_section);
         }
 
         // Account / membership info

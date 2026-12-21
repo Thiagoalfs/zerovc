@@ -24,7 +24,7 @@ type Service struct {
 
 func NewService(apiKey, fromEmail, appURL string) *Service {
 	if fromEmail == "" {
-		fromEmail = "ZeroVC <noreply@safiroko.xyz>"
+		fromEmail = "ZeroVC <noreply@localhost>"
 	}
 	if appURL == "" {
 		appURL = config.AppURL()

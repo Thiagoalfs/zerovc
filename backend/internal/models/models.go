@@ -448,6 +448,7 @@ const (
 	EventDMReactionRemove       WSEventType = "DM_REACTION_REMOVE"
 	EventGroupUpdate            WSEventType = "GROUP_UPDATE"
 	EventGroupLeave             WSEventType = "GROUP_LEAVE"
+	EventGroupDeleted           WSEventType = "DM_GROUP_DELETED"
 	EventGroupMessageCreate     WSEventType = "GROUP_MESSAGE_CREATE"
 	EventGroupMessageUpdate     WSEventType = "GROUP_MESSAGE_UPDATE"
 	EventGroupMessageDelete     WSEventType = "GROUP_MESSAGE_DELETE"

@@ -1,4 +1,5 @@
 # Local / VPN (Radmin, Tailscale, LAN) self-hosted stack without Traefik or SSL.
+# NOTE: When adding new backend env vars here, also add them to start_with_podman in scripts/start-server.sh.
 services:
   postgres:
     image: postgres:16-alpine

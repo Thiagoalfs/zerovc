@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-const DefaultAppURL = "https://zerovc.safiroko.xyz"
+const DefaultAppURL = "http://localhost:8080"
 
 var UsernameRegex = regexp.MustCompile(`^[a-z0-9_]+$`)
 

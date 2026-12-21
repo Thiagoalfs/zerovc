@@ -282,11 +282,15 @@ func (h *DMGroupHandler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify membership
-	var isMember bool
-	h.db.Pool.QueryRow(r.Context(), "SELECT EXISTS(SELECT 1 FROM dm_group_members WHERE group_id = $1 AND user_id = $2)", groupID, userID).Scan(&isMember)
-	if !isMember {
-		http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+	var ownerID uuid.UUID
+	err = h.db.Pool.QueryRow(r.Context(), "SELECT owner_id FROM dm_groups WHERE id = $1", groupID).Scan(&ownerID)
+	if err != nil {
+		http.Error(w, `{"error":"group not found"}`, http.StatusNotFound)
+		return
+	}
+
+	if ownerID != userID {
+		http.Error(w, `{"error":"apenas o dono pode editar o grupo"}`, http.StatusForbidden)
 		return
 	}
 
@@ -301,7 +305,12 @@ func (h *DMGroupHandler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 
 	_, err = h.db.Pool.Exec(r.Context(), `
 		UPDATE dm_groups
-		SET name = COALESCE($1, name), icon_url = COALESCE($2, icon_url)
+		SET name = COALESCE($1, name),
+		    icon_url = CASE
+		        WHEN $2::text IS NULL THEN icon_url
+		        WHEN $2::text = '' THEN NULL
+		        ELSE $2::text
+		    END
 		WHERE id = $3
 	`, req.Name, req.IconURL, groupID)
 	if err != nil {
@@ -325,6 +334,77 @@ func (h *DMGroupHandler) UpdateGroup(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(g)
+}
+
+func (h *DMGroupHandler) DeleteGroup(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserIDFromContext(r.Context())
+	if !ok {
+		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+		return
+	}
+
+	groupIDStr := chi.URLParam(r, "id")
+	groupID, err := uuid.Parse(groupIDStr)
+	if err != nil {
+		http.Error(w, `{"error":"invalid group id"}`, http.StatusBadRequest)
+		return
+	}
+
+	tx, err := h.db.Pool.Begin(r.Context())
+	if err != nil {
+		http.Error(w, `{"error":"failed to start transaction"}`, http.StatusInternalServerError)
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var ownerID uuid.UUID
+	err = tx.QueryRow(r.Context(), "SELECT owner_id FROM dm_groups WHERE id = $1 FOR UPDATE", groupID).Scan(&ownerID)
+	if err != nil {
+		http.Error(w, `{"error":"group not found"}`, http.StatusNotFound)
+		return
+	}
+
+	if ownerID != userID {
+		http.Error(w, `{"error":"apenas o dono pode excluir o grupo"}`, http.StatusForbidden)
+		return
+	}
+
+	rows, err := tx.Query(r.Context(), "SELECT user_id FROM dm_group_members WHERE group_id = $1", groupID)
+	if err != nil {
+		http.Error(w, `{"error":"failed to load group members"}`, http.StatusInternalServerError)
+		return
+	}
+	memberIDs := make([]uuid.UUID, 0)
+	for rows.Next() {
+		var mid uuid.UUID
+		if rows.Scan(&mid) == nil {
+			memberIDs = append(memberIDs, mid)
+		}
+	}
+	rows.Close()
+
+	if _, err := tx.Exec(r.Context(), "DELETE FROM dm_groups WHERE id = $1", groupID); err != nil {
+		http.Error(w, `{"error":"failed to delete group"}`, http.StatusInternalServerError)
+		return
+	}
+
+	if err := tx.Commit(r.Context()); err != nil {
+		http.Error(w, `{"error":"failed to commit group deletion"}`, http.StatusInternalServerError)
+		return
+	}
+
+	if h.hub != nil {
+		event := models.WSEvent{
+			Type: models.EventGroupDeleted,
+			Data: map[string]any{"group_id": groupID},
+		}
+		for _, mid := range memberIDs {
+			h.hub.SendToUser(mid, event)
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true})
 }
 
 func (h *DMGroupHandler) AddMembers(w http.ResponseWriter, r *http.Request) {

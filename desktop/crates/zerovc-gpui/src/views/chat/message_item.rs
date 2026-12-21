@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, img, px, rgb, rgba, AnyElement, App, ElementId, Entity, FontStyle,
+    div, img, px, rgb, rgba, AnyElement, App, Element, ElementId, Entity, FontStyle,
     FontWeight, HighlightStyle, Hsla, InteractiveElement, InteractiveText, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
     ParentElement, RenderOnce, SharedString, StatefulInteractiveElement, StrikethroughStyle,
@@ -161,6 +161,7 @@ pub struct MessageItemView {
     pub revealed_spoilers: HashSet<usize>,
     pub link_previews: Vec<LinkPreview>,
     pub favorite_gif_urls: Rc<HashSet<String>>,
+    pub autoplay_gifs: bool,
     pub key_request_feedback: Option<String>,
     pub can_pin: bool,
     pub can_delete: bool,
@@ -588,14 +589,6 @@ impl RenderOnce for MessageItemView {
                         .child("Fixada"),
                 );
             }
-            if msg.encrypted {
-                header_row = header_row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(svg_icon("icons/lock.svg", 12.0, rgb(crate::theme::active_palette().text_muted))),
-                );
-            }
             body_col = body_col.child(header_row);
         }
 
@@ -757,6 +750,7 @@ impl RenderOnce for MessageItemView {
                             &self.revealed_spoilers,
                             self.censor_usernames,
                             &self.favorite_gif_urls,
+                            self.autoplay_gifs,
                             is_jumboji,
                             &self.voice_players,
                             &self.video_players,
@@ -1020,14 +1014,16 @@ impl RenderOnce for MessageItemView {
                                     );
                                 })
                                 .child(
-                                    div().flex().justify_center().child(fitted_img(
-                                        img_source,
-                                        img_dims,
-                                        360.0,
-                                        300.0,
-                                        window,
-                                        cx,
-                                    )),
+                                    div().flex().justify_center().child(
+                                        ChatAnimatedImg::new(
+                                            format!("att-anim-{msg_id}-{idx}"),
+                                            img_source,
+                                            img_dims,
+                                            360.0,
+                                            300.0,
+                                            self.autoplay_gifs,
+                                        ),
+                                    ),
                                 )
                                 .child(
                                     div()
@@ -1094,6 +1090,7 @@ impl RenderOnce for MessageItemView {
                 p_idx,
                 &self.base_url,
                 &self.favorite_gif_urls,
+                self.autoplay_gifs,
                 &self.on_action,
                 window,
                 cx,
@@ -1401,9 +1398,6 @@ impl RenderOnce for MessageItemView {
             }
             if msg.is_pinned {
                 prefix_row = prefix_row.child(svg_icon("icons/pin.svg", 10.0, rgb(IDLE_YELLOW)));
-            }
-            if msg.encrypted {
-                prefix_row = prefix_row.child(svg_icon("icons/lock.svg", 10.0, rgb(crate::theme::active_palette().text_muted)));
             }
 
             outer = outer.child(
@@ -2023,6 +2017,7 @@ fn render_paragraph_segments(
     revealed_spoilers: &HashSet<usize>,
     censor_usernames: bool,
     favorite_gif_urls: &HashSet<String>,
+    autoplay_gifs: bool,
     is_jumboji: bool,
     voice_players: &[(String, Entity<VoiceNotePlayerView>)],
     video_players: &[(String, Entity<VideoPlayerView>)],
@@ -2115,6 +2110,7 @@ fn render_paragraph_segments(
                             None,
                             None,
                             is_fav,
+                            autoplay_gifs,
                             format!("inline-gif-{msg_id}-{block_idx}-{seg_idx}"),
                             Rc::clone(on_action),
                             window,
@@ -2151,13 +2147,13 @@ fn render_paragraph_segments(
                                                 cx,
                                             );
                                         })
-                                        .child(fitted_img(
+                                        .child(ChatAnimatedImg::new(
+                                            format!("inline-anim-{msg_id}-{block_idx}-{seg_idx}"),
                                             img_source,
                                             img_dims,
                                             360.0,
                                             300.0,
-                                            window,
-                                            cx,
+                                            autoplay_gifs,
                                         )),
                                 )
                                 .into_any_element(),
@@ -2767,16 +2763,218 @@ fn fitted_img(
     }
 }
 
+/// Chat-only animated image element.
+/// Advances GIF/WebP frames and schedules redraws ONLY inside `paint`, so off-screen
+/// messages (even under `ListState::measure_all`) and views outside ChatView never animate.
+struct ChatAnimatedImg {
+    id: ElementId,
+    source: gpui::ImageSource,
+    known_dims: Option<(u32, u32)>,
+    max_w: f32,
+    max_h: f32,
+    autoplay: bool,
+}
+
+#[derive(Default)]
+struct ChatAnimatedImgState {
+    frame_index: usize,
+    last_frame_time: Option<std::time::Instant>,
+    was_animating: bool,
+    decoded_data: Option<Arc<gpui::RenderImage>>,
+}
+
+impl ChatAnimatedImg {
+    fn new(
+        id: String,
+        source: gpui::ImageSource,
+        known_dims: Option<(u32, u32)>,
+        max_w: f32,
+        max_h: f32,
+        autoplay: bool,
+    ) -> Self {
+        Self {
+            id: SharedString::from(id).into(),
+            source,
+            known_dims,
+            max_w,
+            max_h,
+            autoplay,
+        }
+    }
+
+    fn resolve_data(
+        source: &gpui::ImageSource,
+        state: Option<&mut ChatAnimatedImgState>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        match source {
+            gpui::ImageSource::Resource(resource) => window
+                .use_asset::<gpui::ImgResourceLoader>(resource, cx)
+                .and_then(|res| res.ok()),
+            gpui::ImageSource::Render(render_img) => Some(Arc::clone(render_img)),
+            gpui::ImageSource::Image(img) => {
+                if let Some(st) = state {
+                    if let Some(existing) = &st.decoded_data {
+                        return Some(Arc::clone(existing));
+                    }
+                    let decoded = img.to_image_data(cx.svg_renderer()).ok();
+                    st.decoded_data = decoded.clone();
+                    decoded
+                } else {
+                    img.to_image_data(cx.svg_renderer()).ok()
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+impl IntoElement for ChatAnimatedImg {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for ChatAnimatedImg {
+    type RequestLayoutState = Option<Arc<gpui::RenderImage>>;
+    type PrepaintState = Option<gpui::Hitbox>;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let data = window.with_optional_element_state(global_id, |state, window| {
+            let mut st = state.map(|opt| opt.unwrap_or_else(ChatAnimatedImgState::default));
+            let data = Self::resolve_data(&self.source, st.as_mut(), window, cx);
+            (data, st)
+        });
+
+        let dims = self.known_dims.or_else(|| {
+            data.as_ref().map(|render_img| {
+                let sz = render_img.size(0);
+                (u32::from(sz.width), u32::from(sz.height))
+            })
+        });
+
+        let mut style = gpui::Style::default();
+        if let Some((w, h)) = dims {
+            let (fw, fh) = fit_image_size(w as f32, h as f32, self.max_w, self.max_h);
+            style.size.width = px(fw).into();
+            style.size.height = px(fh).into();
+        } else {
+            style.max_size.width = px(self.max_w).into();
+            style.max_size.height = px(self.max_h).into();
+        }
+
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, data)
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        data: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        if data.is_some() {
+            Some(window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal))
+        } else {
+            None
+        }
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        data: &mut Self::RequestLayoutState,
+        hitbox: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let Some(render_img) = data.clone() else {
+            return;
+        };
+
+        let frame_count = render_img.frame_count();
+        let is_hovered = hitbox
+            .as_ref()
+            .is_some_and(|hb| hb.is_hovered(window));
+        let should_animate = frame_count > 1 && (self.autoplay || is_hovered);
+
+        let frame_index = window.with_optional_element_state(global_id, |state, window| {
+            let mut st = state.map(|opt| opt.unwrap_or_else(ChatAnimatedImgState::default));
+            let current_frame = if let Some(s) = st.as_mut() {
+                if should_animate {
+                    let now = std::time::Instant::now();
+                    if !s.was_animating {
+                        s.last_frame_time = Some(now);
+                        s.was_animating = true;
+                    } else if let Some(last) = s.last_frame_time {
+                        let elapsed = now.saturating_duration_since(last);
+                        let raw_delay = std::time::Duration::from(render_img.delay(s.frame_index));
+                        let delay = raw_delay.max(std::time::Duration::from_millis(20));
+                        if elapsed >= delay {
+                            s.frame_index = (s.frame_index + 1) % frame_count;
+                            s.last_frame_time = Some(now);
+                        }
+                    } else {
+                        s.last_frame_time = Some(now);
+                    }
+                    window.request_animation_frame();
+                    s.frame_index % frame_count
+                } else {
+                    s.frame_index = 0;
+                    s.last_frame_time = None;
+                    s.was_animating = false;
+                    0
+                }
+            } else {
+                0
+            };
+            (current_frame, st)
+        });
+
+        let img_bounds = gpui::ObjectFit::Contain.get_bounds(bounds, render_img.size(frame_index));
+        let _ = window.paint_image(
+            img_bounds,
+            gpui::Corners::default(),
+            render_img,
+            frame_index,
+            false,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_gif_card_with_star(
     gif_url: String,
     preview_url: Option<String>,
     title: Option<String>,
     is_favorite: bool,
+    autoplay_gifs: bool,
     id_str: String,
     on_action: Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
-    window: &mut Window,
-    cx: &mut App,
+    _window: &mut Window,
+    _cx: &mut App,
 ) -> AnyElement {
     let container_id: ElementId = SharedString::from(format!("{id_str}-box")).into();
     let star_id: ElementId = SharedString::from(format!("{id_str}-star")).into();
@@ -2800,6 +2998,7 @@ fn render_gif_card_with_star(
                 .bg(rgb(crate::theme::active_palette().bg_darker))
                 .border_1()
                 .border_color(rgba(crate::theme::active_palette().border_subtle))
+                .hover(|s| s)
                 .cursor_pointer()
                 .on_click(move |_, window, cx| {
                     (cb_img)(
@@ -2808,7 +3007,30 @@ fn render_gif_card_with_star(
                         cx,
                     );
                 })
-                .child(fitted_img(gif_source, gif_dims, 360.0, 300.0, window, cx))
+                .child(ChatAnimatedImg::new(
+                    format!("{id_str}-anim"),
+                    gif_source,
+                    gif_dims,
+                    360.0,
+                    300.0,
+                    autoplay_gifs,
+                ))
+                .when(!autoplay_gifs, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .left(px(6.0))
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(rgba(0x111214cc))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(crate::theme::active_palette().text_primary))
+                            .child("GIF"),
+                    )
+                })
                 .child(
                     div()
                         .id(star_id)
@@ -3142,6 +3364,7 @@ fn render_link_preview_card(
     p_idx: usize,
     base_url: &str,
     favorite_gif_urls: &HashSet<String>,
+    autoplay_gifs: bool,
     on_action: &Rc<dyn Fn(MessageAction, &mut Window, &mut App)>,
     window: &mut Window,
     cx: &mut App,
@@ -3168,6 +3391,7 @@ fn render_link_preview_card(
                     .map(|u| resolve_media_url(base_url, u)),
                 preview.title.clone(),
                 is_fav,
+                autoplay_gifs,
                 format!("smart-gif-{msg_id}-{p_idx}"),
                 Rc::clone(on_action),
                 window,

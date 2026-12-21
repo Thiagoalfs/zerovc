@@ -226,7 +226,7 @@ impl CoreEngine {
         {
             let mut snap = self.snapshot.write().await;
             snap.current_user = Some(user.clone());
-            snap.guilds = guilds;
+            snap.guilds = merge_guild_summaries(&snap.guilds, guilds);
             snap.dm_rooms = dm_rooms;
             snap.dm_groups = dm_groups;
             snap.friends = friends_resp.friends;
@@ -1637,6 +1637,29 @@ fn extract_str(val: &Value, keys: &[&str]) -> Option<String> {
     None
 }
 
+fn merge_guild_summaries(existing: &[Guild], incoming: Vec<Guild>) -> Vec<Guild> {
+    incoming
+        .into_iter()
+        .map(|mut guild| {
+            if let Some(prev) = existing.iter().find(|g| g.id == guild.id) {
+                if guild.members.is_empty() && !prev.members.is_empty() {
+                    guild.members = prev.members.clone();
+                }
+                if guild.roles.is_empty() && !prev.roles.is_empty() {
+                    guild.roles = prev.roles.clone();
+                }
+                if guild.channels.is_empty() && !prev.channels.is_empty() {
+                    guild.channels = prev.channels.clone();
+                }
+                if guild.owner_id.is_empty() && !prev.owner_id.is_empty() {
+                    guild.owner_id = prev.owner_id.clone();
+                }
+            }
+            guild
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2027,5 +2050,66 @@ mod tests {
         let (k3, idx3) = engine.derive_e2ee_call_key("vc-e2ee-1").unwrap();
         assert_eq!(k3.len(), 32);
         assert_eq!(idx3, 1);
+    }
+
+    #[test]
+    fn test_merge_guild_summaries_preserves_loaded_fields() {
+        let existing = vec![Guild {
+            id: "g1".to_string(),
+            name: "Old Name".to_string(),
+            owner_id: "u1".to_string(),
+            members: vec![serde_json::from_value(serde_json::json!({
+                "id": "u1",
+                "username": "alice"
+            }))
+            .unwrap()],
+            roles: vec![serde_json::from_value(serde_json::json!({
+                "id": "r1",
+                "guild_id": "g1",
+                "name": "Admin",
+                "color": "#fff"
+            }))
+            .unwrap()],
+            channels: vec![serde_json::from_value(serde_json::json!({
+                "id": "c1",
+                "guild_id": "g1",
+                "name": "geral",
+                "type": "text"
+            }))
+            .unwrap()],
+            ..Default::default()
+        }];
+
+        let incoming = vec![
+            Guild {
+                id: "g1".to_string(),
+                name: "New Name".to_string(),
+                owner_id: String::new(),
+                ..Default::default()
+            },
+            Guild {
+                id: "g2".to_string(),
+                name: "Second".to_string(),
+                owner_id: "u2".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        let merged = merge_guild_summaries(&existing, incoming);
+        assert_eq!(merged.len(), 2);
+
+        let g1 = &merged[0];
+        assert_eq!(g1.name, "New Name");
+        assert_eq!(g1.owner_id, "u1");
+        assert_eq!(g1.members.len(), 1);
+        assert_eq!(g1.roles.len(), 1);
+        assert_eq!(g1.channels.len(), 1);
+
+        let g2 = &merged[1];
+        assert_eq!(g2.id, "g2");
+        assert_eq!(g2.owner_id, "u2");
+        assert!(g2.members.is_empty());
+        assert!(g2.roles.is_empty());
+        assert!(g2.channels.is_empty());
     }
 }

@@ -1241,6 +1241,40 @@ impl ApiClient {
         .await
     }
 
+    pub async fn assign_role(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        role_id: &str,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let uid = encode_path_segment(user_id)?;
+        let rid = encode_path_segment(role_id)?;
+        self.request_empty::<()>(
+            Method::POST,
+            &format!("/guilds/{gid}/members/{uid}/roles/{rid}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn remove_role(
+        &self,
+        guild_id: &str,
+        user_id: &str,
+        role_id: &str,
+    ) -> Result<(), ApiError> {
+        let gid = encode_path_segment(guild_id)?;
+        let uid = encode_path_segment(user_id)?;
+        let rid = encode_path_segment(role_id)?;
+        self.request_empty::<()>(
+            Method::DELETE,
+            &format!("/guilds/{gid}/members/{uid}/roles/{rid}"),
+            None,
+        )
+        .await
+    }
+
     pub async fn kick_member(&self, guild_id: &str, user_id: &str) -> Result<(), ApiError> {
         let gid = encode_path_segment(guild_id)?;
         let uid = encode_path_segment(user_id)?;
@@ -1682,6 +1716,12 @@ impl ApiClient {
             &json!({ "name": name, "icon_url": icon_url }),
         )
         .await
+    }
+
+    pub async fn delete_dm_group(&self, group_id: &str) -> Result<(), ApiError> {
+        let gid = encode_path_segment(group_id)?;
+        self.request_empty::<()>(Method::DELETE, &format!("/dm/groups/{gid}"), None)
+            .await
     }
 
     pub async fn add_dm_group_members(

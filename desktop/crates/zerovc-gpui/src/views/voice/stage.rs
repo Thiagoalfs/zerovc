@@ -14,8 +14,9 @@ use zerovc_core::types::{User, VoiceJoinResponse};
 use zerovc_media::{AudioInputConfig, BridgeParticipant, MediaEvent};
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
-use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
-use crate::permissions::{can_moderate_member, BAN_MEMBERS, KICK_MEMBERS, MUTE_MEMBERS};
+use crate::modals::context_menu::{
+    build_member_context_menu, ContextMenuAction, ContextMenuEntry,
+};
 use crate::theme::{
     avatar_accent, avatar_circle, icon_circle_button, pill_badge, resolve_media_url, svg_icon,
     svg_icon_button, ThemePalette, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
@@ -1458,96 +1459,34 @@ impl VoiceStageView {
                         display_name: Some(uname_ctx.clone()),
                         ..Default::default()
                     });
-                    let mut list = vec![
-                        ContextMenuEntry::Item {
-                            label: "Ver Perfil".to_string(),
-                            icon: Some("icons/users.svg"),
-                            destructive: false,
-                            action: ContextMenuAction::OpenUserProfile(target_user),
-                        },
-                        ContextMenuEntry::Item {
-                            label: "Enviar Mensagem".to_string(),
-                            icon: Some("icons/message-square.svg"),
-                            destructive: false,
-                            action: ContextMenuAction::OpenDmWithUser(uid_ctx.clone()),
-                        },
-                    ];
+                    let actor_id = b
+                        .snapshot
+                        .current_user
+                        .as_ref()
+                        .map(|u| u.id.as_str())
+                        .unwrap_or("");
+                    let guild_ref = active_voice_guild_id(b)
+                        .and_then(|gid| b.snapshot.guilds.iter().find(|g| g.id == gid));
+                    let mut list = build_member_context_menu(guild_ref, actor_id, &target_user);
 
                     if !is_local {
-                        list.push(ContextMenuEntry::Item {
-                            label: "Ajustar Volume".to_string(),
-                            icon: Some("icons/volume.svg"),
-                            destructive: false,
-                            action: ContextMenuAction::OpenVoiceVolumePopover {
-                                user_id: uid_ctx.clone(),
-                                position: (pos.0.round() as i32, pos.1.round() as i32),
+                        let insert_idx = list
+                            .iter()
+                            .position(|e| matches!(e, ContextMenuEntry::Separator))
+                            .unwrap_or(list.len());
+                        list.insert(
+                            insert_idx,
+                            ContextMenuEntry::Item {
+                                label: "Ajustar Volume".to_string(),
+                                icon: Some("icons/volume.svg"),
+                                destructive: false,
+                                action: ContextMenuAction::OpenVoiceVolumePopover {
+                                    user_id: uid_ctx.clone(),
+                                    position: (pos.0.round() as i32, pos.1.round() as i32),
+                                },
                             },
-                        });
+                        );
                     }
-
-                    if let Some(gid) = active_voice_guild_id(b) {
-                        if !is_local {
-                            let actor_id = b
-                                .snapshot
-                                .current_user
-                                .as_ref()
-                                .map(|u| u.id.as_str())
-                                .unwrap_or("");
-                            if let Some(guild) = b.snapshot.guilds.iter().find(|g| g.id == gid) {
-                                let can_mute =
-                                    can_moderate_member(guild, actor_id, &uid_ctx, MUTE_MEMBERS);
-                                let can_kick =
-                                    can_moderate_member(guild, actor_id, &uid_ctx, KICK_MEMBERS);
-                                let can_ban =
-                                    can_moderate_member(guild, actor_id, &uid_ctx, BAN_MEMBERS);
-                                if can_mute || can_kick || can_ban {
-                                    list.push(ContextMenuEntry::Separator);
-                                    if can_mute {
-                                        list.push(ContextMenuEntry::Item {
-                                            label: "Silenciar (5 min)".to_string(),
-                                            icon: Some("icons/volume-x.svg"),
-                                            destructive: false,
-                                            action: ContextMenuAction::MuteMember {
-                                                guild_id: gid.clone(),
-                                                user_id: uid_ctx.clone(),
-                                                duration_secs: 300,
-                                            },
-                                        });
-                                    }
-                                    if can_kick {
-                                        list.push(ContextMenuEntry::Item {
-                                            label: "Expulsar".to_string(),
-                                            icon: Some("icons/x.svg"),
-                                            destructive: true,
-                                            action: ContextMenuAction::KickMember {
-                                                guild_id: gid.clone(),
-                                                user_id: uid_ctx.clone(),
-                                            },
-                                        });
-                                    }
-                                    if can_ban {
-                                        list.push(ContextMenuEntry::Item {
-                                            label: "Banir".to_string(),
-                                            icon: Some("icons/trash-2.svg"),
-                                            destructive: true,
-                                            action: ContextMenuAction::BanMember {
-                                                guild_id: gid,
-                                                user_id: uid_ctx.clone(),
-                                            },
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    list.push(ContextMenuEntry::Separator);
-                    list.push(ContextMenuEntry::Item {
-                        label: "Copiar ID".to_string(),
-                        icon: Some("icons/copy.svg"),
-                        destructive: false,
-                        action: ContextMenuAction::CopyText(uid_ctx.clone()),
-                    });
                     list
                 };
 

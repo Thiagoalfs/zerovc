@@ -104,6 +104,14 @@ const ICON_ZOOM_IN: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="
 
 const ICON_ZOOM_OUT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" x2="16.65" y1="21" y2="16.65"/><line x1="8" x2="14" y1="11" y2="11"/></svg>"##;
 
+const ICON_ARROW_LEFT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>"##;
+
+const ICON_ARROW_RIGHT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>"##;
+
+const ICON_INBOX: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>"##;
+
+const ICON_HELP_CIRCLE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></svg>"##;
+
 const ICONS: &[(&str, &[u8])] = &[
     ("icons/volume.svg", ICON_VOLUME),
     ("icons/hash.svg", ICON_HASH),
@@ -154,6 +162,10 @@ const ICONS: &[(&str, &[u8])] = &[
     ("icons/rotate-ccw.svg", ICON_ROTATE_CCW),
     ("icons/zoom-in.svg", ICON_ZOOM_IN),
     ("icons/zoom-out.svg", ICON_ZOOM_OUT),
+    ("icons/arrow-left.svg", ICON_ARROW_LEFT),
+    ("icons/arrow-right.svg", ICON_ARROW_RIGHT),
+    ("icons/inbox.svg", ICON_INBOX),
+    ("icons/help-circle.svg", ICON_HELP_CIRCLE),
 ];
 
 impl AssetSource for EmbeddedAssets {

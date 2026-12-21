@@ -150,6 +150,12 @@ fun AuthScreen(viewModel: AuthViewModel) {
                         label = "Servidor (IP ou URL)",
                         keyboardType = KeyboardType.Uri
                     )
+                    if (isInsecurePublicHttpUrl(state.serverUrl)) {
+                        StatusBanner(
+                            text = INSECURE_HTTP_WARNING,
+                            color = ZeroVcColors.Warning
+                        )
+                    }
                     PrimaryAuthButton(
                         text = "Conectar",
                         loading = state.serverStatus is ServerHealthUiState.Checking,
@@ -201,6 +207,12 @@ fun AuthScreen(viewModel: AuthViewModel) {
                             }
                         }
 
+                        if (isInsecurePublicHttpUrl(state.serverUrl)) {
+                            StatusBanner(
+                                text = INSECURE_HTTP_WARNING,
+                                color = ZeroVcColors.Warning
+                            )
+                        }
                         if (state.error != null) {
                             StatusBanner(text = state.error!!, color = ZeroVcColors.Danger)
                         }
@@ -612,4 +624,51 @@ private fun StatusBanner(text: String, color: Color) {
     ) {
         Text(text = text, color = color, fontSize = 13.sp)
     }
+}
+
+private const val INSECURE_HTTP_WARNING =
+    "Atenção: HTTP sem criptografia em endereço público expõe sua senha e sessão. Prefira HTTPS ou VPN (Radmin/Tailscale)."
+
+private fun isInsecurePublicHttpUrl(rawUrl: String): Boolean {
+    val trimmed = rawUrl.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true)) return false
+
+    val host = trimmed
+        .substringAfter("://")
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+        .substringAfterLast('@')
+        .let { authority ->
+            if (authority.startsWith('[')) {
+                authority.substringAfter('[').substringBefore(']')
+            } else {
+                authority.substringBefore(':')
+            }
+        }
+        .lowercase()
+        .trimEnd('.')
+
+    if (host.isEmpty()) return false
+    if (host == "localhost" || host.endsWith(".localhost") || host == "::1") return false
+
+    val octets = host.split('.')
+    if (octets.size == 4) {
+        val parsed = octets.mapNotNull { it.toIntOrNull()?.takeIf { n -> n in 0..255 } }
+        if (parsed.size == 4) {
+            val a = parsed[0]
+            val b = parsed[1]
+            return when {
+                a == 127 -> false // Loopback
+                a == 10 -> false // RFC 1918
+                a == 192 && b == 168 -> false // RFC 1918
+                a == 172 && b in 16..31 -> false // RFC 1918
+                a == 26 -> false // Radmin VPN
+                a == 100 && b in 64..127 -> false // Tailscale / CGNAT (RFC 6598)
+                else -> true
+            }
+        }
+    }
+
+    return true
 }

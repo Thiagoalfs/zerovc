@@ -24,7 +24,9 @@ use zerovc_core::types::{
 use zerovc_media::AudioInputConfig;
 
 use crate::bridge::{ActiveModal, ActiveView, AppBridge};
-use crate::modals::context_menu::{ContextMenuAction, ContextMenuEntry};
+use crate::modals::context_menu::{
+    build_member_context_menu, ContextMenuAction, ContextMenuEntry,
+};
 use crate::theme::{
     avatar_circle, handle_text_input_key_with_clipboard, icon_circle_button, resolve_media_url,
     svg_icon, svg_icon_button, SmoothScroller, DND_RED, IDLE_YELLOW, SPEAKING_GREEN,
@@ -62,6 +64,23 @@ enum ConversationTarget {
     Channel { guild_id: String, channel_id: String },
     Dm { room_id: String },
     DmGroup { group_id: String },
+}
+
+#[derive(Clone)]
+enum ChatHeaderKind {
+    Channel {
+        name: String,
+        topic: Option<String>,
+    },
+    Dm {
+        recipient: Option<User>,
+    },
+    DmGroup {
+        name: String,
+        icon_url: Option<String>,
+        member_count: usize,
+    },
+    Other,
 }
 
 impl ConversationTarget {
@@ -102,49 +121,7 @@ impl ConversationTarget {
 }
 
 const PERM_ADMINISTRATOR: i64 = 1 << 0;
-const PERM_KICK_MEMBERS: i64 = 1 << 4;
-const PERM_BAN_MEMBERS: i64 = 1 << 5;
-const PERM_MUTE_MEMBERS: i64 = 1 << 6;
 const PERM_MANAGE_MESSAGES: i64 = 1 << 8;
-
-fn evaluate_guild_permissions(bridge: &AppBridge, guild_id: &str) -> i64 {
-    let Some(current_user) = bridge.snapshot.current_user.as_ref() else {
-        return 0;
-    };
-    let Some(guild) = bridge.snapshot.guilds.iter().find(|g| g.id == guild_id) else {
-        return 0;
-    };
-    if !guild.owner_id.is_empty() && guild.owner_id.eq_ignore_ascii_case(&current_user.id) {
-        return i64::MAX;
-    }
-    let member = guild
-        .members
-        .iter()
-        .find(|m| m.id.eq_ignore_ascii_case(&current_user.id));
-    let raw_roles = member
-        .and_then(|m| m.roles.as_ref())
-        .filter(|r| !r.is_empty())
-        .or(current_user.roles.as_ref());
-
-    let everyone_role = guild.roles.iter().find(|r| r.name == "@everyone");
-    let mut user_perms: i64 = everyone_role.map(|r| r.permissions).unwrap_or(0);
-    let mut seen_role_ids: HashSet<String> = HashSet::new();
-    if let Some(roles) = raw_roles {
-        for r in roles {
-            if r.id.is_empty() || !seen_role_ids.insert(r.id.clone()) {
-                continue;
-            }
-            let live_perms = guild
-                .roles
-                .iter()
-                .find(|gr| gr.id == r.id)
-                .map(|gr| gr.permissions)
-                .unwrap_or(r.permissions);
-            user_perms |= live_perms;
-        }
-    }
-    user_perms
-}
 
 fn evaluate_can_manage_messages(bridge: &AppBridge, target: &ConversationTarget) -> bool {
     let ConversationTarget::Channel {
@@ -531,6 +508,28 @@ struct InlineEditState {
     _sub: Subscription,
 }
 
+struct HeaderTooltip {
+    text: &'static str,
+    palette: crate::theme::ThemePalette,
+}
+
+impl Render for HeaderTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(6.0))
+            .bg(rgb(self.palette.bg_darkest))
+            .border_1()
+            .border_color(rgba(self.palette.border_subtle))
+            .shadow_md()
+            .text_color(rgb(self.palette.text_primary))
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(self.text)
+    }
+}
+
 pub struct ConversationView {
     bridge: Entity<AppBridge>,
     member_list: Entity<MemberList>,
@@ -589,6 +588,8 @@ pub struct ConversationView {
     editing_message: Option<InlineEditState>,
     pending_focus_inline_edit: bool,
     pending_focus_composer: bool,
+    pending_focus_search: bool,
+    last_search_toggle_seq: u64,
     pending_messages: Vec<PendingLocalMessage>,
     next_local_msg_seq: u64,
     status_notice: Option<String>,
@@ -670,12 +671,13 @@ impl ConversationView {
         })
         .detach();
 
+        let initial_search_toggle_seq = bridge.read(cx).search_toggle_seq;
         let mut view = Self {
             bridge,
             member_list,
             composer,
             picker,
-            list_state: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(1200.0)).measure_all(),
+            list_state: gpui::ListState::new(0, gpui::ListAlignment::Top, px(1200.0)).measure_all(),
             list_active_key: None,
             list_msg_ids: Vec::new(),
             list_total_items: 0,
@@ -728,6 +730,8 @@ impl ConversationView {
             editing_message: None,
             pending_focus_inline_edit: false,
             pending_focus_composer: false,
+            pending_focus_search: false,
+            last_search_toggle_seq: initial_search_toggle_seq,
             pending_messages: Vec::new(),
             next_local_msg_seq: 0,
             status_notice: None,
@@ -1056,12 +1060,25 @@ impl ConversationView {
             self.last_user_id = current_user_id;
         }
 
-        let (pending_reply_id, pending_edit_id) = self.bridge.update(cx, |b, _| {
-            (
-                b.pending_reply_message_id.take(),
-                b.pending_edit_message_id.take(),
-            )
-        });
+        let (pending_reply_id, pending_edit_id, pending_composer_insert, search_toggle_seq) =
+            self.bridge.update(cx, |b, _| {
+                (
+                    b.pending_reply_message_id.take(),
+                    b.pending_edit_message_id.take(),
+                    b.pending_composer_insert.take(),
+                    b.search_toggle_seq,
+                )
+            });
+
+        if let Some(insert_text) = pending_composer_insert {
+            self.composer.update(cx, |c, cx| c.insert_text(&insert_text, cx));
+            self.pending_focus_composer = true;
+        }
+
+        if search_toggle_seq != self.last_search_toggle_seq {
+            self.last_search_toggle_seq = search_toggle_seq;
+            self.pending_focus_search = true;
+        }
 
         let target = self.current_target(cx);
         let next_key = target.as_ref().map(ConversationTarget::key);
@@ -3391,89 +3408,22 @@ impl ConversationView {
             }
             MessageAction::OpenAuthorContextMenu { user, position } => {
                 let target = self.current_target(cx);
-                let (is_self, guild_perms, guild_id_opt) = {
+                let entries = {
                     let b = self.bridge.read(cx);
-                    let is_self = b
+                    let actor_id = b
                         .snapshot
                         .current_user
                         .as_ref()
-                        .is_some_and(|u| u.id == user.id);
-                    let (perms, gid) = match &target {
+                        .map(|u| u.id.as_str())
+                        .unwrap_or("");
+                    let guild_ref = match &target {
                         Some(ConversationTarget::Channel { guild_id, .. }) => {
-                            (evaluate_guild_permissions(b, guild_id), Some(guild_id.clone()))
+                            b.snapshot.guilds.iter().find(|g| g.id == *guild_id)
                         }
-                        _ => (0, None),
+                        _ => None,
                     };
-                    (is_self, perms, gid)
+                    build_member_context_menu(guild_ref, actor_id, &user)
                 };
-
-                let mut entries = vec![ContextMenuEntry::Item {
-                    label: "Ver Perfil".to_string(),
-                    icon: Some("icons/users.svg"),
-                    destructive: false,
-                    action: ContextMenuAction::OpenUserProfile(user.clone()),
-                }];
-                if !is_self {
-                    entries.push(ContextMenuEntry::Item {
-                        label: "Enviar Mensagem".to_string(),
-                        icon: Some("icons/message-square.svg"),
-                        destructive: false,
-                        action: ContextMenuAction::OpenDmWithUser(user.id.clone()),
-                    });
-                }
-
-                if let Some(gid) = guild_id_opt {
-                    if !is_self {
-                        let can_mute = (guild_perms & (PERM_ADMINISTRATOR | PERM_MUTE_MEMBERS)) != 0;
-                        let can_kick = (guild_perms & (PERM_ADMINISTRATOR | PERM_KICK_MEMBERS)) != 0;
-                        let can_ban = (guild_perms & (PERM_ADMINISTRATOR | PERM_BAN_MEMBERS)) != 0;
-                        if can_mute || can_kick || can_ban {
-                            entries.push(ContextMenuEntry::Separator);
-                        }
-                        if can_mute {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Silenciar (5 min)".to_string(),
-                                icon: Some("icons/volume-x.svg"),
-                                destructive: false,
-                                action: ContextMenuAction::MuteMember {
-                                    guild_id: gid.clone(),
-                                    user_id: user.id.clone(),
-                                    duration_secs: 300,
-                                },
-                            });
-                        }
-                        if can_kick {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Expulsar".to_string(),
-                                icon: Some("icons/x.svg"),
-                                destructive: true,
-                                action: ContextMenuAction::KickMember {
-                                    guild_id: gid.clone(),
-                                    user_id: user.id.clone(),
-                                },
-                            });
-                        }
-                        if can_ban {
-                            entries.push(ContextMenuEntry::Item {
-                                label: "Banir".to_string(),
-                                icon: Some("icons/trash-2.svg"),
-                                destructive: true,
-                                action: ContextMenuAction::BanMember {
-                                    guild_id: gid,
-                                    user_id: user.id.clone(),
-                                },
-                            });
-                        }
-                    }
-                }
-
-                entries.push(ContextMenuEntry::Separator);
-                entries.push(ContextMenuEntry::Item {
-                    label: "Copiar ID".to_string(),
-                    icon: Some("icons/copy.svg"),
-                    destructive: false,
-                    action: ContextMenuAction::CopyText(user.id),
-                });
 
                 self.bridge.update(cx, |b, cx| {
                     b.open_context_menu(position, entries, cx);
@@ -3566,7 +3516,7 @@ impl ConversationView {
         }
     }
 
-    fn resolve_header_info(&self, cx: &gpui::App) -> (String, Option<String>, Option<User>, bool) {
+    fn resolve_header_info(&self, cx: &gpui::App) -> (ChatHeaderKind, String, Option<String>, bool) {
         let b = self.bridge.read(cx);
         match &b.active_view {
             ActiveView::GuildChannel {
@@ -3579,11 +3529,15 @@ impl ConversationView {
                     .iter()
                     .find(|g| &g.id == guild_id)
                     .and_then(|g| g.channels.iter().find(|c| &c.id == channel_id));
-                let title = ch
-                    .map(|c| format!("# {}", c.name))
-                    .unwrap_or_else(|| "# canal".to_string());
+                let name = ch
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "canal".to_string());
                 let topic = ch.and_then(|c| c.topic.clone()).filter(|t| !t.trim().is_empty());
-                (title, topic, None, false)
+                let kind = ChatHeaderKind::Channel {
+                    name: name.clone(),
+                    topic: topic.clone(),
+                };
+                (kind, name, topic, false)
             }
             ActiveView::Dm { room_id } => {
                 let room = b.snapshot.dm_rooms.iter().find(|r| &r.id == room_id);
@@ -3605,7 +3559,7 @@ impl ConversationView {
                         None
                     }
                 });
-                (title, sub, recipient, true)
+                (ChatHeaderKind::Dm { recipient }, title, sub, true)
             }
             ActiveView::DmGroup { group_id } => {
                 let grp = b.snapshot.dm_groups.iter().find(|g| &g.id == group_id);
@@ -3613,10 +3567,22 @@ impl ConversationView {
                     .and_then(|g| g.name.clone())
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or_else(|| "Grupo DM".to_string());
-                let sub = grp.map(|g| format!("{} membros", g.members.len()));
-                (title, sub, None, true)
+                let icon_url = grp
+                    .and_then(|g| g.icon_url.clone())
+                    .filter(|u| !u.trim().is_empty());
+                let member_count = grp.map(|g| g.members.len()).unwrap_or(0);
+                let sub = grp.map(|g| {
+                    let count = g.members.len();
+                    format!("{count} {}", if count == 1 { "membro" } else { "membros" })
+                });
+                let kind = ChatHeaderKind::DmGroup {
+                    name: title.clone(),
+                    icon_url,
+                    member_count,
+                };
+                (kind, title, sub, true)
             }
-            _ => ("Conversa".to_string(), None, None, false),
+            _ => (ChatHeaderKind::Other, "Conversa".to_string(), None, false),
         }
     }
 
@@ -3700,8 +3666,23 @@ impl Render for ConversationView {
                 .collect()
         });
 
-        let (header_title, header_subtitle, dm_recipient, show_call_btn) =
+        let (header_kind, header_title, header_subtitle, show_call_btn) =
             self.resolve_header_info(cx);
+        let editable_dm_group_id: Option<String> = {
+            let b = self.bridge.read(cx);
+            let me_id = b.snapshot.current_user.as_ref().map(|u| u.id.as_str());
+            match &b.active_view {
+                ActiveView::DmGroup { group_id } => b
+                    .snapshot
+                    .dm_groups
+                    .iter()
+                    .find(|g| &g.id == group_id)
+                    .filter(|g| !g.owner_id.is_empty() && me_id == Some(g.owner_id.as_str()))
+                    .map(|g| g.id.clone()),
+                _ => None,
+            }
+        };
+        let header_kind_for_banner = header_kind.clone();
         let chat_name_for_banner = header_title.clone();
         let is_at_beginning = self.reached_beginning.contains(&target.key())
             || (!self.loading_history && messages.is_empty());
@@ -3719,6 +3700,10 @@ impl Render for ConversationView {
             self.pending_focus_composer = false;
             let composer_fh = self.composer.read(cx).focus_handle(cx);
             window.focus(&composer_fh);
+        }
+        if self.pending_focus_search {
+            self.pending_focus_search = false;
+            window.focus(&self.search_focus);
         }
 
         let (
@@ -3741,6 +3726,7 @@ impl Render for ConversationView {
             mention_ctx,
             censor_usernames,
             favorite_gif_urls,
+            autoplay_gifs,
             link_previews_snapshot,
             search_members,
             search_channels,
@@ -3867,6 +3853,8 @@ impl Render for ConversationView {
                     .collect(),
             );
             let link_previews_snapshot = b.link_previews.clone();
+            let autoplay_gifs =
+                b.snapshot.settings.autoplay_gifs && !b.snapshot.settings.reduced_motion;
             let member_width = self
                 .drag_member_width
                 .unwrap_or(b.snapshot.settings.member_list_width as f32)
@@ -3968,6 +3956,7 @@ impl Render for ConversationView {
                 mention_ctx,
                 censor_usernames,
                 favorite_gif_urls,
+                autoplay_gifs,
                 link_previews_snapshot,
                 search_members,
                 search_channels,
@@ -4701,7 +4690,6 @@ impl Render for ConversationView {
                 self.sync_list_state(&key, &messages_rc, pending_elements.len());
                 let loading_more_flag = self.loading_more;
                 let loading_history_flag = self.loading_history;
-                let is_channel_target = matches!(target, ConversationTarget::Channel { .. });
                 let pending_slots: Rc<RefCell<Vec<Option<gpui::AnyElement>>>> = Rc::new(
                     RefCell::new(pending_elements.into_iter().map(Some).collect()),
                 );
@@ -4736,59 +4724,196 @@ impl Render for ConversationView {
                                 .into_any_element();
                         }
                         if is_at_beginning && !loading_history_flag {
-                            let clean_name = chat_name_for_banner.trim_start_matches('#').trim();
-                            let display_name = if is_channel_target {
-                                format!("#{clean_name}")
-                            } else {
-                                clean_name.to_string()
-                            };
-                            let subtitle = if is_channel_target {
-                                format!("Esse é o começo do chat #{clean_name}.")
-                            } else {
-                                format!("Esse é o começo do chat {clean_name}.")
-                            };
-                            return div()
-                                .px(px(20.0))
-                                .pt(px(20.0))
-                                .pb(px(16.0))
+                            let palette = crate::theme::active_palette();
+                            let banner = div()
+                                .w_full()
+                                .px(px(16.0))
+                                .pt(px(16.0))
+                                .pb(px(12.0))
                                 .mb(px(8.0))
-                                .border_b_1()
-                                .border_color(rgba(crate::theme::active_palette().border_subtle))
                                 .flex()
                                 .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .size(px(52.0))
-                                        .rounded_full()
-                                        .bg(rgb(crate::theme::active_palette().bg_elevated))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(svg_icon(
-                                            if is_channel_target {
-                                                "icons/hash.svg"
-                                            } else {
-                                                "icons/message-square.svg"
-                                            },
-                                            24.0,
-                                            rgb(crate::theme::active_palette().text_primary),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(crate::theme::active_palette().text_primary))
-                                        .child(display_name),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(rgb(crate::theme::active_palette().text_muted))
-                                        .child(subtitle),
-                                )
-                                .into_any_element();
+                                .gap(px(6.0));
+
+                            let banner = match &header_kind_for_banner {
+                                ChatHeaderKind::Channel { name, topic } => {
+                                    let subtitle = topic
+                                        .clone()
+                                        .unwrap_or_else(|| format!("Esse é o começo do canal #{name}."));
+                                    banner
+                                        .child(
+                                            div()
+                                                .size(px(48.0))
+                                                .rounded_full()
+                                                .bg(rgb(palette.bg_elevated))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(svg_icon(
+                                                    "icons/hash.svg",
+                                                    24.0,
+                                                    rgb(palette.text_primary),
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(20.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child(format!("Bem-vindo a #{name}!")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(palette.text_muted))
+                                                .child(subtitle),
+                                        )
+                                }
+                                ChatHeaderKind::Dm { recipient } => {
+                                    let (display_name, username, avatar_url, status) =
+                                        if let Some(user) = recipient {
+                                            let dn = user
+                                                .display_name
+                                                .as_deref()
+                                                .filter(|s| !s.trim().is_empty())
+                                                .unwrap_or(&user.username)
+                                                .to_string();
+                                            let av = user
+                                                .avatar_url
+                                                .as_deref()
+                                                .map(|u| resolve_media_url(&base_url_for_list, u));
+                                            (dn, Some(user.username.clone()), av, Some(user.status))
+                                        } else {
+                                            (chat_name_for_banner.clone(), None, None, None)
+                                        };
+                                    let avatar_el = if recipient.is_some() {
+                                        avatar_circle(
+                                            &display_name,
+                                            avatar_url.as_deref(),
+                                            48.0,
+                                            false,
+                                            status,
+                                        )
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .size(px(48.0))
+                                            .rounded_full()
+                                            .bg(rgb(palette.bg_elevated))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_icon(
+                                                "icons/message-square.svg",
+                                                24.0,
+                                                rgb(palette.text_primary),
+                                            ))
+                                            .into_any_element()
+                                    };
+                                    let subtitle = format!(
+                                        "Esse é o começo do seu histórico de mensagens diretas com {display_name}."
+                                    );
+                                    banner
+                                        .child(avatar_el)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(20.0))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(palette.text_primary))
+                                                        .child(display_name),
+                                                )
+                                                .when_some(username, |el, uname| {
+                                                    el.child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(rgb(palette.text_muted))
+                                                            .child(format!("@{uname}")),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(palette.text_muted))
+                                                .child(subtitle),
+                                        )
+                                }
+                                ChatHeaderKind::DmGroup {
+                                    name,
+                                    icon_url,
+                                    member_count,
+                                } => {
+                                    let resolved_icon = icon_url
+                                        .as_deref()
+                                        .map(|u| resolve_media_url(&base_url_for_list, u));
+                                    let members_label = format!(
+                                        "{member_count} {}",
+                                        if *member_count == 1 {
+                                            "membro"
+                                        } else {
+                                            "membros"
+                                        }
+                                    );
+                                    banner
+                                        .child(avatar_circle(
+                                            name,
+                                            resolved_icon.as_deref(),
+                                            48.0,
+                                            false,
+                                            None,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(20.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(rgb(palette.text_primary))
+                                                .child(name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(rgb(palette.text_muted))
+                                                .child(format!(
+                                                    "Esse é o começo do grupo {name}. • {members_label}"
+                                                )),
+                                        )
+                                }
+                                ChatHeaderKind::Other => banner
+                                    .child(
+                                        div()
+                                            .size(px(48.0))
+                                            .rounded_full()
+                                            .bg(rgb(palette.bg_elevated))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(svg_icon(
+                                                "icons/message-square.svg",
+                                                34.0,
+                                                rgb(palette.text_primary),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(28.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(palette.text_primary))
+                                            .child(chat_name_for_banner.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(palette.text_muted))
+                                            .child("Esse é o começo desta conversa."),
+                                    ),
+                            };
+
+                            return banner.into_any_element();
                         }
                         return div().h(px(12.0)).into_any_element();
                     }
@@ -4907,6 +5032,7 @@ impl Render for ConversationView {
                             revealed_spoilers,
                             link_previews,
                             favorite_gif_urls: Rc::clone(&favorite_gif_urls_for_list),
+                            autoplay_gifs,
                             key_request_feedback: key_request_feedback_rc.get(&msg.id).cloned(),
                             can_pin,
                             can_delete,
@@ -5488,23 +5614,90 @@ impl Render for ConversationView {
                     .items_center()
                     .gap(px(10.0))
                     .min_w_0()
-                    .when_some(dm_recipient, |el, user| {
-                        el.child(avatar_circle(
-                            user.display_name.as_deref().unwrap_or(&user.username),
-                            user.avatar_url.as_deref(),
-                            26.0,
-                            false,
-                            Some(user.status),
-                        ))
+                    .child(match header_kind {
+                        ChatHeaderKind::Channel { .. } => svg_icon(
+                            "icons/hash.svg",
+                            18.0,
+                            rgb(palette.text_muted),
+                        )
+                        .into_any_element(),
+                        ChatHeaderKind::Dm {
+                            recipient: Some(user),
+                        } => {
+                            let resolved_avatar = user
+                                .avatar_url
+                                .as_deref()
+                                .map(|u| resolve_media_url(&base_url, u));
+                            avatar_circle(
+                                user.display_name.as_deref().unwrap_or(&user.username),
+                                resolved_avatar.as_deref(),
+                                24.0,
+                                false,
+                                Some(user.status),
+                            )
+                            .into_any_element()
+                        }
+                        ChatHeaderKind::DmGroup {
+                            name, icon_url, ..
+                        } => {
+                            let resolved_icon = icon_url
+                                .as_deref()
+                                .map(|u| resolve_media_url(&base_url, u));
+                            avatar_circle(&name, resolved_icon.as_deref(), 24.0, false, None)
+                                .into_any_element()
+                        }
+                        _ => div().into_any_element(),
                     })
-                    .child(
+                    .child(if let Some(edit_gid) = editable_dm_group_id {
+                        let bridge_edit = self.bridge.clone();
+                        div()
+                            .id("chat-header-dm-group-title")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .mx(px(-6.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(palette.bg_hover)))
+                            .on_click(move |_, _, cx| {
+                                let gid = edit_gid.clone();
+                                bridge_edit.update(cx, |b, cx| {
+                                    b.open_modal(ActiveModal::EditDMGroup(gid), cx);
+                                });
+                            })
+                            .tooltip(move |_, cx| {
+                                cx.new(|_| HeaderTooltip {
+                                    text: "Editar grupo",
+                                    palette,
+                                })
+                                .into()
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.text_primary))
+                                    .truncate()
+                                    .child(header_title),
+                            )
+                            .child(svg_icon(
+                                "icons/pencil.svg",
+                                13.0,
+                                rgb(palette.text_muted),
+                            ))
+                            .into_any_element()
+                    } else {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(palette.text_primary))
                             .truncate()
-                            .child(header_title),
-                    )
+                            .child(header_title)
+                            .into_any_element()
+                    })
                     .when_some(header_subtitle, |el, sub| {
                         el.child(
                             div()

@@ -149,6 +149,7 @@ pub enum ActiveModal {
     VideoFullscreen(gpui::Entity<crate::views::chat::VideoPlayerView>),
     ChannelSettings(String),
     CreateDMGroup,
+    EditDMGroup(String),
     GlobalConfirm {
         title: String,
         message: String,
@@ -156,6 +157,22 @@ pub enum ActiveModal {
         destructive: bool,
         action: ContextMenuAction,
     },
+    GlobalAlert {
+        title: String,
+        message: String,
+        ok_label: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxMention {
+    pub header: String,
+    pub author_name: String,
+    pub author_avatar_url: Option<String>,
+    pub content: String,
+    pub timestamp: String,
+    pub created_at: String,
+    pub target: ActiveView,
 }
 
 enum BridgeSignal {
@@ -191,6 +208,11 @@ pub struct AppBridge {
     pub snapshot: CoreSnapshot,
     pub speaking_user_ids: Vec<String>,
     pub active_view: ActiveView,
+    pub nav_history: Vec<ActiveView>,
+    pub nav_index: usize,
+    nav_applying_history: bool,
+    pub search_toggle_seq: u64,
+    pub inbox_open: bool,
     pub active_modal: Option<ActiveModal>,
     pub modal_anchor: Option<(f32, f32)>,
     pub update_available: Option<AvailableUpdate>,
@@ -240,6 +262,7 @@ pub struct AppBridge {
     pub key_request_feedback: HashMap<String, String>,
     pub favorite_gifs: Vec<FavoriteGif>,
     pub pending_reply_message_id: Option<String>,
+    pub pending_composer_insert: Option<String>,
     pub pending_edit_message_id: Option<String>,
     friends_override: Option<FriendsListResponse>,
     games_override: Option<Vec<RegisteredGame>>,
@@ -471,6 +494,11 @@ impl AppBridge {
             snapshot: CoreSnapshot::default(),
             speaking_user_ids: Vec::new(),
             active_view: ActiveView::Home,
+            nav_history: vec![ActiveView::Home],
+            nav_index: 0,
+            nav_applying_history: false,
+            search_toggle_seq: 0,
+            inbox_open: false,
             active_modal: None,
             modal_anchor: None,
             update_available: None,
@@ -519,6 +547,7 @@ impl AppBridge {
             key_request_feedback: HashMap::new(),
             favorite_gifs: Vec::new(),
             pending_reply_message_id: None,
+            pending_composer_insert: None,
             pending_edit_message_id: None,
             friends_override: None,
             games_override: None,
@@ -581,6 +610,10 @@ impl AppBridge {
     fn apply_snapshot(&mut self, mut snap: CoreSnapshot) {
         if snap.current_user.is_none() {
             self.active_view = ActiveView::Home;
+            self.nav_history = vec![ActiveView::Home];
+            self.nav_index = 0;
+            self.nav_applying_history = false;
+            self.inbox_open = false;
             self.selected_guild_id = None;
             self.speaking_user_ids.clear();
             self.blocked_users.clear();
@@ -1091,6 +1124,17 @@ impl AppBridge {
     }
 
     pub fn set_active_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
+        if !self.nav_applying_history && self.active_view != view {
+            self.nav_history.truncate(self.nav_index + 1);
+            self.nav_history.push(view.clone());
+            const MAX_NAV_HISTORY: usize = 50;
+            if self.nav_history.len() > MAX_NAV_HISTORY {
+                let overflow = self.nav_history.len() - MAX_NAV_HISTORY;
+                self.nav_history.drain(0..overflow);
+            }
+            self.nav_index = self.nav_history.len() - 1;
+        }
+        self.inbox_open = false;
         if let ActiveView::GuildChannel { ref guild_id, .. } = view {
             self.selected_guild_id = Some(guild_id.clone());
         } else if matches!(
@@ -1103,6 +1147,257 @@ impl AppBridge {
         cx.notify();
     }
 
+    pub fn can_nav_back(&self) -> bool {
+        self.nav_index > 0
+    }
+
+    pub fn can_nav_forward(&self) -> bool {
+        self.nav_index + 1 < self.nav_history.len()
+    }
+
+    pub fn nav_back(&mut self, cx: &mut Context<Self>) {
+        if !self.can_nav_back() {
+            return;
+        }
+        self.nav_index -= 1;
+        let target = self.nav_history[self.nav_index].clone();
+        self.nav_applying_history = true;
+        self.set_active_view(target, cx);
+        self.nav_applying_history = false;
+    }
+
+    pub fn nav_forward(&mut self, cx: &mut Context<Self>) {
+        if !self.can_nav_forward() {
+            return;
+        }
+        self.nav_index += 1;
+        let target = self.nav_history[self.nav_index].clone();
+        self.nav_applying_history = true;
+        self.set_active_view(target, cx);
+        self.nav_applying_history = false;
+    }
+
+    pub fn trigger_chat_search(&mut self, cx: &mut Context<Self>) {
+        self.inbox_open = false;
+        self.search_toggle_seq = self.search_toggle_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn toggle_inbox(&mut self, cx: &mut Context<Self>) {
+        self.inbox_open = !self.inbox_open;
+        cx.notify();
+    }
+
+    pub fn close_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.inbox_open {
+            self.inbox_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn open_help_modal(&mut self, cx: &mut Context<Self>) {
+        self.inbox_open = false;
+        let message = format!(
+            "ZeroVC Desktop v{}\nServidor conectado: {}\n\nAtalhos úteis:\n• Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V — Selecionar, copiar, recortar e colar\n• Enter — Enviar mensagem\n• Shift+Enter — Quebra de linha\n• Tab — Avançar foco entre controles\n• Esc — Fechar modais e menus",
+            env!("CARGO_PKG_VERSION"),
+            self.server_url,
+        );
+        self.open_modal(
+            ActiveModal::GlobalAlert {
+                title: "Ajuda do ZeroVC".to_string(),
+                message,
+                ok_label: "Entendi".to_string(),
+            },
+            cx,
+        );
+    }
+
+    pub fn collect_recent_mentions(&self, limit: usize) -> Vec<InboxMention> {
+        let Some(ref user) = self.snapshot.current_user else {
+            return Vec::new();
+        };
+        let uname_needle = format!("@{}", user.username.to_lowercase());
+        let needles = [uname_needle.as_str(), "@everyone", "@here"];
+
+        let matches_mention = |content: &str| -> bool {
+            let lower = content.to_lowercase();
+            needles.iter().any(|needle| {
+                let mut start = 0;
+                while let Some(rel) = lower[start..].find(needle) {
+                    let pos = start + rel;
+                    let after = pos + needle.len();
+                    let next_char = lower[after..].chars().next();
+                    let is_boundary = match next_char {
+                        None => true,
+                        Some(ch) => !ch.is_alphanumeric() && ch != '_',
+                    };
+                    if is_boundary {
+                        return true;
+                    }
+                    start = after;
+                }
+                false
+            })
+        };
+
+        let truncate_content = |raw: &str| -> String {
+            let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let max_chars = 140;
+            if collapsed.chars().count() > max_chars {
+                let prefix: String = collapsed.chars().take(max_chars).collect();
+                format!("{prefix}…")
+            } else {
+                collapsed
+            }
+        };
+
+        let mut channel_meta: HashMap<&str, (&str, &str, &str)> = HashMap::new();
+        for guild in &self.snapshot.guilds {
+            for ch in &guild.channels {
+                channel_meta.insert(
+                    ch.id.as_str(),
+                    (guild.id.as_str(), guild.name.as_str(), ch.name.as_str()),
+                );
+            }
+        }
+
+        let mut mentions: Vec<InboxMention> = Vec::new();
+
+        for (channel_id, msgs) in &self.snapshot.messages_by_channel {
+            let Some(&(guild_id, guild_name, ch_name)) = channel_meta.get(channel_id.as_str()) else {
+                continue;
+            };
+            for msg in msgs {
+                if !matches_mention(&msg.content) {
+                    continue;
+                }
+                let author_name = msg
+                    .author
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&msg.author.username)
+                    .to_string();
+                let author_avatar_url = msg
+                    .author
+                    .avatar_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| crate::theme::resolve_media_url(&self.base_url, u));
+                mentions.push(InboxMention {
+                    header: format!("{guild_name} - #{ch_name}"),
+                    author_name,
+                    author_avatar_url,
+                    content: truncate_content(&msg.content),
+                    timestamp: crate::views::chat::time::format_timestamp(&msg.created_at),
+                    created_at: msg.created_at.clone(),
+                    target: ActiveView::GuildChannel {
+                        guild_id: guild_id.to_string(),
+                        channel_id: channel_id.clone(),
+                    },
+                });
+            }
+        }
+
+        for (room_id, msgs) in &self.snapshot.dm_messages_by_room {
+            let dm_header = self
+                .snapshot
+                .dm_rooms
+                .iter()
+                .find(|r| &r.id == room_id)
+                .map(|r| {
+                    let name = r
+                        .recipient
+                        .display_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&r.recipient.username);
+                    format!("DM - @{name}")
+                })
+                .unwrap_or_else(|| "DM".to_string());
+            for msg in msgs {
+                if !matches_mention(&msg.content) {
+                    continue;
+                }
+                let author_name = msg
+                    .author
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&msg.author.username)
+                    .to_string();
+                let author_avatar_url = msg
+                    .author
+                    .avatar_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| crate::theme::resolve_media_url(&self.base_url, u));
+                mentions.push(InboxMention {
+                    header: dm_header.clone(),
+                    author_name,
+                    author_avatar_url,
+                    content: truncate_content(&msg.content),
+                    timestamp: crate::views::chat::time::format_timestamp(&msg.created_at),
+                    created_at: msg.created_at.clone(),
+                    target: ActiveView::Dm {
+                        room_id: room_id.clone(),
+                    },
+                });
+            }
+        }
+
+        for (group_id, msgs) in &self.snapshot.group_messages_by_group {
+            let group_header = self
+                .snapshot
+                .dm_groups
+                .iter()
+                .find(|g| &g.id == group_id)
+                .map(|g| {
+                    format!(
+                        "Grupo - {}",
+                        g.name.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Grupo DM")
+                    )
+                })
+                .unwrap_or_else(|| "Grupo DM".to_string());
+            for msg in msgs {
+                if !matches_mention(&msg.content) {
+                    continue;
+                }
+                let author_name = msg
+                    .author
+                    .display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&msg.author.username)
+                    .to_string();
+                let author_avatar_url = msg
+                    .author
+                    .avatar_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(|u| crate::theme::resolve_media_url(&self.base_url, u));
+                mentions.push(InboxMention {
+                    header: group_header.clone(),
+                    author_name,
+                    author_avatar_url,
+                    content: truncate_content(&msg.content),
+                    timestamp: crate::views::chat::time::format_timestamp(&msg.created_at),
+                    created_at: msg.created_at.clone(),
+                    target: ActiveView::DmGroup {
+                        group_id: group_id.clone(),
+                    },
+                });
+            }
+        }
+
+        mentions.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        mentions.truncate(limit);
+        mentions
+    }
+
     pub fn select_guild(&mut self, guild_id: String, cx: &mut Context<Self>) {
         self.selected_guild_id = Some(guild_id.clone());
         if let Some(guild) = self.snapshot.guilds.iter().find(|g| g.id == guild_id) {
@@ -1112,19 +1407,21 @@ impl AppBridge {
                 .filter(|c| c.channel_type == ChannelType::Text)
                 .collect();
             text_channels.sort_by_key(|c| c.position);
-            if let Some(first) = text_channels.first() {
-                self.active_view = ActiveView::GuildChannel {
+            let next_view = if let Some(first) = text_channels.first() {
+                ActiveView::GuildChannel {
                     guild_id: guild_id.clone(),
                     channel_id: first.id.clone(),
-                };
+                }
             } else {
-                self.active_view = ActiveView::GuildChannel {
+                ActiveView::GuildChannel {
                     guild_id: guild_id.clone(),
                     channel_id: String::new(),
-                };
-            }
+                }
+            };
+            self.set_active_view(next_view, cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
 
         let core = Arc::clone(&self.core);
         let gid = guild_id;
@@ -1184,8 +1481,21 @@ impl AppBridge {
         entries: Vec<ContextMenuEntry>,
         cx: &mut Context<Self>,
     ) {
-        self.context_menu = Some(ContextMenuState { position, entries });
+        self.context_menu = Some(ContextMenuState {
+            position,
+            entries,
+            open_submenu: None,
+        });
         cx.notify();
+    }
+
+    pub fn set_context_menu_submenu(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(menu) = self.context_menu.as_mut() {
+            if menu.open_submenu != idx {
+                menu.open_submenu = idx;
+                cx.notify();
+            }
+        }
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
@@ -1229,6 +1539,10 @@ impl AppBridge {
             ContextMenuAction::CopyText(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            ContextMenuAction::MentionUser(username) => {
+                self.pending_composer_insert = Some(format!("@{username} "));
+                cx.notify();
+            }
             ContextMenuAction::OpenUserProfile(user) => {
                 self.open_user_profile(user, None, cx);
             }
@@ -1244,8 +1558,35 @@ impl AppBridge {
             ContextMenuAction::CloseDmRoom(room_id) => {
                 self.close_dm_room(room_id, cx);
             }
+            ContextMenuAction::EditDmGroup(group_id) => {
+                self.open_modal(ActiveModal::EditDMGroup(group_id), cx);
+            }
             ContextMenuAction::LeaveDmGroup(group_id) => {
                 self.leave_dm_group(group_id, cx);
+            }
+            ContextMenuAction::DeleteDmGroup(group_id) => {
+                let group_name = self
+                    .snapshot
+                    .dm_groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .and_then(|g| g.name.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("\"{s}\""))
+                    .unwrap_or_else(|| "este grupo".to_string());
+                self.open_global_confirm(
+                    "Excluir grupo",
+                    format!(
+                        "Tem certeza de que deseja excluir {group_name}? Todas as mensagens do grupo serão removidas permanentemente."
+                    ),
+                    "Excluir grupo",
+                    true,
+                    ContextMenuAction::ConfirmDeleteDmGroup(group_id),
+                    cx,
+                );
+            }
+            ContextMenuAction::ConfirmDeleteDmGroup(group_id) => {
+                self.delete_dm_group(group_id, cx);
             }
             ContextMenuAction::LeaveGuild(guild_id) => {
                 if self.selected_guild_id.as_deref() == Some(guild_id.as_str()) {
@@ -1323,6 +1664,78 @@ impl AppBridge {
             ContextMenuAction::OpenInvite(guild_id) => {
                 self.selected_guild_id = Some(guild_id);
                 self.open_modal(ActiveModal::Invite, cx);
+            }
+            ContextMenuAction::ToggleMemberRole {
+                guild_id,
+                user_id,
+                role_id,
+                assign,
+            } => {
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    let res = if assign {
+                        core.api().assign_role(&guild_id, &user_id, &role_id).await
+                    } else {
+                        core.api().remove_role(&guild_id, &user_id, &role_id).await
+                    };
+                    res.map_err(|e| e.to_string())?;
+                    core.fetch_guild_details(&guild_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("toggle_member_role failed: {err}"),
+                    Err(err) => tracing::warn!("toggle_member_role join failed: {err}"),
+                })
+                .detach();
+            }
+            ContextMenuAction::TransferGuildOwnership {
+                guild_id,
+                user_id,
+                username,
+            } => {
+                let guild_name = self
+                    .snapshot
+                    .guilds
+                    .iter()
+                    .find(|g| g.id == guild_id)
+                    .map(|g| format!("\"{}\"", g.name))
+                    .unwrap_or_else(|| "este servidor".to_string());
+                self.open_global_confirm(
+                    "Transferir propriedade",
+                    format!(
+                        "Tem certeza de que deseja transferir a propriedade de {guild_name} para @{username}? Você perderá o controle total como dono do servidor."
+                    ),
+                    "Transferir propriedade",
+                    true,
+                    ContextMenuAction::ConfirmTransferGuildOwnership { guild_id, user_id },
+                    cx,
+                );
+            }
+            ContextMenuAction::ConfirmTransferGuildOwnership { guild_id, user_id } => {
+                let core = Arc::clone(&self.core);
+                let task = self.rt.spawn(async move {
+                    core.api()
+                        .transfer_guild_ownership(&guild_id, &user_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    core.fetch_guild_details(&guild_id)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(())
+                });
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(Ok(())) => {
+                        let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+                    }
+                    Ok(Err(err)) => tracing::warn!("transfer_guild_ownership failed: {err}"),
+                    Err(err) => tracing::warn!("transfer_guild_ownership join failed: {err}"),
+                })
+                .detach();
             }
             ContextMenuAction::KickMember { guild_id, user_id } => {
                 let core = Arc::clone(&self.core);
@@ -2725,6 +3138,32 @@ impl AppBridge {
             }
             Ok(Err(err)) => tracing::warn!("leave_dm_group failed: {err}"),
             Err(err) => tracing::warn!("leave_dm_group join failed: {err}"),
+        })
+        .detach();
+    }
+
+    pub fn delete_dm_group(&mut self, group_id: String, cx: &mut Context<Self>) {
+        if matches!(&self.active_view, ActiveView::DmGroup { group_id: gid } if gid == &group_id) {
+            self.active_view = ActiveView::Home;
+        }
+        self.snapshot.dm_groups.retain(|g| g.id != group_id);
+        cx.notify();
+
+        let core = Arc::clone(&self.core);
+        let task = self.rt.spawn(async move {
+            core.api()
+                .delete_dm_group(&group_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = core.hydrate().await;
+            Ok::<_, String>(())
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(Ok(())) => {
+                let _ = this.update(cx, |b, cx| b.refresh_snapshot(cx));
+            }
+            Ok(Err(err)) => tracing::warn!("delete_dm_group failed: {err}"),
+            Err(err) => tracing::warn!("delete_dm_group join failed: {err}"),
         })
         .detach();
     }
