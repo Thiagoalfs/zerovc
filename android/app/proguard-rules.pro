@@ -21,3 +21,6 @@
 # Coroutines / JSON
 -keepattributes Signature, InnerClasses, EnclosingMethod
 -keepattributes RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
+
+# Tink (security-crypto) compile-time annotations missing at R8 shrink time
+-dontwarn com.google.errorprone.annotations.**
