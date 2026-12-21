@@ -205,15 +205,24 @@ function initLandingPage(releasePromise) {
         btn.classList.toggle('active', btn.dataset.stageChannel === activeChannel);
       });
 
+      const stageMain = document.getElementById('stage-main');
       const voicePane = document.getElementById('stage-voice-pane');
       const chatPane = document.getElementById('stage-chat-pane');
-      const statusDot = document.getElementById('stage-status-dot');
-      const statusLabel = document.getElementById('stage-status-label');
+      const titlebarLabel = document.getElementById('stage-titlebar-label');
+      const svDotYou = document.getElementById('sv-dot-you');
+      const dockStatusLabel = document.getElementById('dock-status-label');
+      const dockBtnMute = document.getElementById('dock-btn-mute');
+      const dockBtnDeafen = document.getElementById('dock-btn-deafen');
 
-      if (statusDot) statusDot.classList.toggle('paused', deafened);
-      if (statusLabel) statusLabel.textContent = deafened ? 'Áudio pausado' : '48 kHz · 12 ms';
+      const effMuted = muted || deafened;
+      if (svDotYou) svDotYou.classList.toggle('speaking', !effMuted);
+      if (dockStatusLabel) dockStatusLabel.textContent = deafened ? 'Ensurdecido' : muted ? 'Mutado' : 'Online';
+      if (dockBtnMute) dockBtnMute.classList.toggle('danger', effMuted);
+      if (dockBtnDeafen) dockBtnDeafen.classList.toggle('danger', deafened);
 
       if (activeChannel === 'voz') {
+        if (stageMain) stageMain.classList.add('mode-voice');
+        if (titlebarLabel) titlebarLabel.textContent = 'ZeroVC  •  Palco de Voz';
         voicePane.classList.remove('hidden');
         chatPane.classList.add('hidden');
 
@@ -224,19 +233,25 @@ function initLandingPage(releasePromise) {
         const btnDeafen = document.getElementById('stage-btn-deafen');
         const btnScreen = document.getElementById('stage-btn-screen');
 
-        const effMuted = muted || deafened;
         if (youTile) youTile.classList.toggle('speaking', !effMuted);
         if (youMeta) youMeta.textContent = deafened ? 'Ensurdecido' : muted ? 'Mutado' : 'Falando';
+        if (voicePane) voicePane.classList.toggle('has-spotlight', screenOn);
         if (screenTile) screenTile.classList.toggle('hidden', !screenOn);
         if (btnMute) btnMute.classList.toggle('danger', effMuted);
         if (btnDeafen) btnDeafen.classList.toggle('danger', deafened);
         if (btnScreen) btnScreen.classList.toggle('active', screenOn);
       } else {
+        if (stageMain) stageMain.classList.remove('mode-voice');
+        if (titlebarLabel) titlebarLabel.textContent = `ZeroVC  •  #${activeChannel}`;
         voicePane.classList.add('hidden');
         chatPane.classList.remove('hidden');
+        const welcomeTitle = document.getElementById('stage-chat-welcome-title');
+        const welcomeSub = document.getElementById('stage-chat-welcome-sub');
         const list = document.getElementById('stage-chat-list');
         const input = document.getElementById('stage-chat-input');
-        if (input) input.placeholder = `Mensagem em #${activeChannel}`;
+        if (welcomeTitle) welcomeTitle.textContent = `Bem-vindo a #${activeChannel}!`;
+        if (welcomeSub) welcomeSub.textContent = `Esse é o começo do canal #${activeChannel}.`;
+        if (input) input.placeholder = `Conversar em #${activeChannel}`;
         if (list) {
           list.innerHTML = messages[activeChannel]
             .map(
@@ -265,14 +280,12 @@ function initLandingPage(releasePromise) {
       });
     });
 
-    document.getElementById('stage-btn-mute')?.addEventListener('click', () => {
-      muted = !muted;
-      renderStage();
-    });
-    document.getElementById('stage-btn-deafen')?.addEventListener('click', () => {
-      deafened = !deafened;
-      renderStage();
-    });
+    const toggleMute = () => { muted = !muted; renderStage(); };
+    const toggleDeafen = () => { deafened = !deafened; renderStage(); };
+    document.getElementById('stage-btn-mute')?.addEventListener('click', toggleMute);
+    document.getElementById('dock-btn-mute')?.addEventListener('click', toggleMute);
+    document.getElementById('stage-btn-deafen')?.addEventListener('click', toggleDeafen);
+    document.getElementById('dock-btn-deafen')?.addEventListener('click', toggleDeafen);
     document.getElementById('stage-btn-screen')?.addEventListener('click', () => {
       screenOn = !screenOn;
       renderStage();
@@ -285,7 +298,7 @@ function initLandingPage(releasePromise) {
       if (!text) return;
       const now = new Date();
       const time = `Hoje às ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-      messages[activeChannel].push({ initial: 'V', color: 'bg-blue', author: 'Você', time, text });
+      messages[activeChannel].push({ initial: 'V', color: 'bg-indigo', author: 'Você', time, text });
       if (messages[activeChannel].length > 5) messages[activeChannel].shift();
       input.value = '';
       renderStage();
@@ -445,7 +458,10 @@ function initDownloadPage(releasePromise) {
 
     const highlightsEl = document.getElementById('dl-highlights');
     highlightsEl.innerHTML = spec.highlights
-      .map((item) => `<li><span class="check">✓</span><span>${escapeHtml(item)}</span></li>`)
+      .map(
+        (item) =>
+          `<li><span class="check" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span><span>${escapeHtml(item)}</span></li>`
+      )
       .join('');
   };
 

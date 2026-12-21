@@ -10,7 +10,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 </head>
 <body data-page="landing">
   <div class="hero-glow" aria-hidden="true"></div>
@@ -65,22 +65,45 @@
           </div>
         </div>
 
-        <!-- Interactive Product Stage -->
+        <!-- Interactive Product Stage (mirrors actual ZeroVC Desktop GPUI layout) -->
         <div class="stage-wrap anim-stage">
           <div id="stage-root" class="stage-window pub-specular">
+            <!-- TitleBar (36px) -->
             <div class="stage-titlebar">
-              <div class="window-dots">
-                <span class="window-dot"></span>
-                <span class="window-dot"></span>
-                <span class="window-dot"></span>
-                <span class="stage-title-text">ZeroVC Desktop</span>
-              </div>
-              <div class="stage-status font-mono">
-                <span style="display:inline-flex;align-items:center;gap:6px">
-                  <span id="stage-status-dot" class="status-dot"></span>
-                  <span id="stage-status-label">48 kHz · 12 ms</span>
+              <div class="tb-left">
+                <span class="tb-icon-btn" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>
                 </span>
-                <span class="nav-link-desktop" style="color:#6b7280">Prévia interativa</span>
+                <span class="tb-icon-btn tb-dim" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+                </span>
+                <span class="tb-icon-btn" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                </span>
+              </div>
+
+              <div class="tb-center">
+                <img src="assets/app-icon.svg" alt="" class="tb-guild-icon" />
+                <span id="stage-titlebar-label">ZeroVC &nbsp;•&nbsp; Palco de Voz</span>
+              </div>
+
+              <div class="tb-right">
+                <span class="tb-icon-btn" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>
+                </span>
+                <span class="tb-icon-btn" aria-hidden="true">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                </span>
+                <span class="tb-divider" aria-hidden="true"></span>
+                <span class="tb-win-btn" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                </span>
+                <span class="tb-win-btn" aria-hidden="true">
+                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="1"/></svg>
+                </span>
+                <span class="tb-win-btn tb-close" aria-hidden="true">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </span>
               </div>
             </div>
 
@@ -91,49 +114,147 @@
             </div>
 
             <div class="stage-body">
+              <!-- Server Rail (72px, #1e1f22) -->
+              <aside class="stage-rail" aria-hidden="true">
+                <span class="rail-btn rail-home">
+                  <img src="assets/app-icon.svg" alt="" style="width:26px;height:26px" />
+                </span>
+                <span class="rail-sep"></span>
+                <span class="rail-item active">
+                  <span class="rail-pill"></span>
+                  <span class="rail-btn rail-guild" style="background:#5865f2">ZV</span>
+                </span>
+                <span class="rail-item">
+                  <span class="rail-btn rail-guild" style="background:#2b2d31;color:#b5bac1">HQ</span>
+                </span>
+              </aside>
+
+              <!-- Channel Sidebar (224px, #2b2d31) -->
               <aside class="stage-sidebar">
-                <div>
-                  <div class="stage-cat">Voz</div>
-                  <button type="button" class="stage-ch active" data-stage-channel="voz">🔊 Sala Principal</button>
+                <div class="sidebar-header">
+                  <span>ZeroVC</span>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
                 </div>
-                <div>
-                  <div class="stage-cat">Texto</div>
-                  <button type="button" class="stage-ch" data-stage-channel="geral"># geral</button>
-                  <button type="button" class="stage-ch" data-stage-channel="novidades"># novidades</button>
+
+                <div class="sidebar-scroll">
+                  <div>
+                    <div class="stage-cat">Canais de Voz</div>
+                    <button type="button" class="stage-ch active" data-stage-channel="voz">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                      <span>Sala Principal</span>
+                    </button>
+                    <div class="sidebar-voice-users">
+                      <div class="sv-user">
+                        <span id="sv-dot-you" class="sv-avatar bg-indigo speaking">V</span>
+                        <span>Você</span>
+                      </div>
+                      <div class="sv-user">
+                        <span class="sv-avatar bg-emerald">M</span>
+                        <span>Marina</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div class="stage-cat">Canais de Texto</div>
+                    <button type="button" class="stage-ch" data-stage-channel="geral">
+                      <span class="ch-hash">#</span>
+                      <span>geral</span>
+                    </button>
+                    <button type="button" class="stage-ch" data-stage-channel="novidades">
+                      <span class="ch-hash">#</span>
+                      <span>novidades</span>
+                    </button>
+                  </div>
+                </div>
+
+                <!-- User Panel Dock (#232428) -->
+                <div class="sidebar-user-dock">
+                  <div class="dock-user">
+                    <span class="dock-avatar bg-indigo">
+                      V
+                      <span class="dock-status" aria-hidden="true"></span>
+                    </span>
+                    <div class="dock-meta">
+                      <span class="dock-name">Você</span>
+                      <span id="dock-status-label" class="dock-sub">Online</span>
+                    </div>
+                  </div>
+                  <div class="dock-actions">
+                    <button type="button" id="dock-btn-mute" class="dock-btn" aria-label="Alternar microfone">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                    </button>
+                    <button type="button" id="dock-btn-deafen" class="dock-btn" aria-label="Alternar áudio">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                    </button>
+                  </div>
                 </div>
               </aside>
 
-              <div class="stage-main">
-                <div id="stage-voice-pane" style="display:flex;flex-direction:column;flex:1;gap:1rem">
-                  <div class="voice-grid">
-                    <div id="tile-you" class="voice-tile speaking">
-                      <span class="avatar bg-blue">V</span>
-                      <span class="voice-name">Você</span>
-                      <span id="tile-you-meta" class="voice-meta font-mono">Falando</span>
-                    </div>
-                    <div class="voice-tile">
-                      <span class="avatar bg-emerald">M</span>
-                      <span class="voice-name">Marina</span>
-                      <span class="voice-meta font-mono">48 kHz</span>
-                    </div>
-                    <div id="tile-screen" class="voice-tile hidden">
-                      <span class="avatar bg-violet">📺</span>
-                      <span class="voice-name">Sua tela</span>
-                      <span class="voice-meta font-mono">1080p · 60 FPS</span>
+              <!-- Main Content Pane -->
+              <div id="stage-main" class="stage-main mode-voice">
+                <div id="stage-voice-pane" class="voice-pane">
+                  <!-- Spotlight (shown when screen share is active) -->
+                  <div id="tile-screen" class="voice-spotlight hidden">
+                    <div class="spotlight-screen-bg" aria-hidden="true">
+                      <div class="spotlight-live-badge font-mono">
+                        <span class="live-dot"></span>
+                        <span>AO VIVO</span>
+                      </div>
+                      <div class="spotlight-center">
+                        <span class="spotlight-icon-box">
+                          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                        </span>
+                        <span class="spotlight-title">Você está compartilhando a tela</span>
+                        <span class="spotlight-sub font-mono">1080p · 60 FPS · Áudio do sistema sem eco</span>
+                      </div>
                     </div>
                   </div>
-                  <div class="voice-controls">
-                    <button type="button" id="stage-btn-mute" class="ctrl-btn pub-press">🎙️ Microfone</button>
-                    <button type="button" id="stage-btn-deafen" class="ctrl-btn pub-press">🎧 Áudio</button>
-                    <button type="button" id="stage-btn-screen" class="ctrl-btn pub-press">🖥️ Compartilhar tela</button>
+
+                  <!-- Participants grid (16:9 centered rectangles; compact bottom strip when spotlight is active) -->
+                  <div id="voice-grid" class="voice-grid">
+                    <div id="tile-you" class="voice-tile tint-indigo speaking">
+                      <span class="avatar avatar-lg bg-indigo">V</span>
+                      <span class="voice-name-pill">Você</span>
+                    </div>
+                    <div class="voice-tile tint-emerald">
+                      <span class="avatar avatar-lg bg-emerald">M</span>
+                      <span class="voice-name-pill">Marina</span>
+                    </div>
+                  </div>
+
+                  <div class="voice-controls-wrap">
+                    <div class="voice-controls">
+                      <button type="button" id="stage-btn-mute" class="vc-round pub-press" title="Microfone" aria-label="Microfone">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                      </button>
+                      <button type="button" id="stage-btn-deafen" class="vc-round pub-press" title="Áudio" aria-label="Áudio">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+                      </button>
+                      <button type="button" id="stage-btn-screen" class="vc-round pub-press" title="Compartilhar tela" aria-label="Compartilhar tela">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+                      </button>
+                      <span class="vc-round vc-hangup" aria-hidden="true">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="23" y1="1" x2="1" y2="23"/></svg>
+                      </span>
+                    </div>
                   </div>
                 </div>
 
-                <div id="stage-chat-pane" class="hidden" style="display:flex;flex-direction:column;flex:1;gap:0.75rem">
+                <div id="stage-chat-pane" class="chat-pane hidden">
+                  <div class="chat-welcome">
+                    <span class="chat-welcome-icon">#</span>
+                    <div id="stage-chat-welcome-title" class="chat-welcome-title">Bem-vindo a #geral!</div>
+                    <div id="stage-chat-welcome-sub" class="chat-welcome-sub">Esse é o começo do canal #geral.</div>
+                  </div>
                   <div id="stage-chat-list" class="chat-messages"></div>
                   <form id="stage-chat-form" class="chat-form">
-                    <input id="stage-chat-input" type="text" class="chat-input" placeholder="Mensagem em #geral" maxlength="120" />
-                    <button type="submit" class="ctrl-btn active pub-press">Enviar</button>
+                    <span class="composer-plus" aria-hidden="true">+</span>
+                    <input id="stage-chat-input" type="text" class="chat-input" placeholder="Conversar em #geral" maxlength="120" />
+                    <span class="composer-gif" aria-hidden="true">GIF</span>
+                    <button type="submit" class="composer-send pub-press" aria-label="Enviar">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                    </button>
                   </form>
                 </div>
               </div>
@@ -302,7 +423,9 @@
                 </button>
               </div>
               <div class="ptt-status">
-                <span id="ptt-icon" class="ptt-icon" aria-hidden="true">🎙️</span>
+                <span id="ptt-icon" class="ptt-icon" aria-hidden="true">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+                </span>
                 <div>
                   <div id="ptt-title" class="demo-label">Microfone em espera</div>
                   <div id="ptt-sub" class="demo-sub font-mono">Atalho global no desktop</div>
@@ -358,6 +481,6 @@
     </div>
   </footer>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=2"></script>
 </body>
 </html>
