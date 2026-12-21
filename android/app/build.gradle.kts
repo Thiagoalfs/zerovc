@@ -9,7 +9,7 @@ plugins {
 
 fun readDesktopCargoVersion(): String {
     val cargoFile = rootProject.file("../desktop/Cargo.toml")
-    if (!cargoFile.exists()) return "2.0.1"
+    if (!cargoFile.exists()) return "2.0.2"
     val regex = Regex("""^\s*version\s*=\s*"([^"]+)"\s*$""")
     var inWorkspacePackage = false
     for (line in cargoFile.readLines()) {
@@ -23,7 +23,7 @@ fun readDesktopCargoVersion(): String {
             }
         }
     }
-    return "2.0.1"
+    return "2.0.2"
 }
 
 val appVersionName: String =
