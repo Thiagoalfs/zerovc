@@ -1,0 +1,363 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ZeroVC — Voz cristalina. Latência zero.</title>
+  <meta name="description" content="ZeroVC é um cliente nativo de voz e chat E2EE em Rust + GPUI e Android. Áudio 48 kHz com RNNoise, compartilhamento de tela sem eco e suporte total a self-hosting." />
+  <link rel="icon" type="image/svg+xml" href="assets/app-icon.svg" />
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32x32.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body data-page="landing">
+  <div class="hero-glow" aria-hidden="true"></div>
+
+  <header class="site-header" data-scroll-header>
+    <div class="site-header-surface" aria-hidden="true"></div>
+    <div class="container header-inner">
+      <a href="index.html" class="brand-link pub-press">
+        <img src="assets/app-icon.svg" alt="ZeroVC" class="brand-logo pub-hover-scale" />
+        <span class="brand-name font-display">ZeroVC</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Navegação principal">
+        <a href="#arquitetura" class="nav-link nav-link-desktop pub-press">Arquitetura</a>
+        <a href="download.html" class="nav-link pub-press">Download</a>
+        <a href="https://github.com/Thiagoalfs/zerovc" target="_blank" rel="noopener" class="nav-link nav-link-desktop pub-press">GitHub</a>
+      </nav>
+
+      <a href="download.html" class="header-cta pub-press">Baixar</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-lead anim-lead">
+            <h1 class="hero-title">Voz cristalina. Latência zero.</h1>
+          </div>
+
+          <div class="hero-support anim-support">
+            <p class="hero-copy">
+              Cliente nativo de voz e chat criptografado em Rust + GPUI e Android. Sem navegador pesado, sem eco no compartilhamento de tela e pronto para o seu próprio servidor.
+            </p>
+            <div class="hero-actions">
+              <a id="hero-download-cta" href="download.html" class="btn-primary pub-press">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                <span>Baixar para Windows</span>
+              </a>
+              <a href="download.html" class="btn-secondary pub-press pub-hover-arrow">
+                <span>Todas as plataformas</span>
+                <span class="pub-arrow" aria-hidden="true">→</span>
+              </a>
+            </div>
+            <div class="hero-meta font-mono">
+              <span data-version-badge>GitHub Releases</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <span>48 kHz RNNoise</span>
+              <span class="sep" aria-hidden="true">·</span>
+              <a href="download.html">Outras plataformas</a>
+            </div>
+          </div>
+        </div>
+
+        <!-- Interactive Product Stage -->
+        <div class="stage-wrap anim-stage">
+          <div id="stage-root" class="stage-window pub-specular">
+            <div class="stage-titlebar">
+              <div class="window-dots">
+                <span class="window-dot"></span>
+                <span class="window-dot"></span>
+                <span class="window-dot"></span>
+                <span class="stage-title-text">ZeroVC Desktop</span>
+              </div>
+              <div class="stage-status font-mono">
+                <span style="display:inline-flex;align-items:center;gap:6px">
+                  <span id="stage-status-dot" class="status-dot"></span>
+                  <span id="stage-status-label">48 kHz · 12 ms</span>
+                </span>
+                <span class="nav-link-desktop" style="color:#6b7280">Prévia interativa</span>
+              </div>
+            </div>
+
+            <div class="stage-mobile-tabs">
+              <button type="button" class="seg-tab active" data-stage-channel="voz">Voz</button>
+              <button type="button" class="seg-tab" data-stage-channel="geral">#geral</button>
+              <button type="button" class="seg-tab" data-stage-channel="novidades">#novidades</button>
+            </div>
+
+            <div class="stage-body">
+              <aside class="stage-sidebar">
+                <div>
+                  <div class="stage-cat">Voz</div>
+                  <button type="button" class="stage-ch active" data-stage-channel="voz">🔊 Sala Principal</button>
+                </div>
+                <div>
+                  <div class="stage-cat">Texto</div>
+                  <button type="button" class="stage-ch" data-stage-channel="geral"># geral</button>
+                  <button type="button" class="stage-ch" data-stage-channel="novidades"># novidades</button>
+                </div>
+              </aside>
+
+              <div class="stage-main">
+                <div id="stage-voice-pane" style="display:flex;flex-direction:column;flex:1;gap:1rem">
+                  <div class="voice-grid">
+                    <div id="tile-you" class="voice-tile speaking">
+                      <span class="avatar bg-blue">V</span>
+                      <span class="voice-name">Você</span>
+                      <span id="tile-you-meta" class="voice-meta font-mono">Falando</span>
+                    </div>
+                    <div class="voice-tile">
+                      <span class="avatar bg-emerald">M</span>
+                      <span class="voice-name">Marina</span>
+                      <span class="voice-meta font-mono">48 kHz</span>
+                    </div>
+                    <div id="tile-screen" class="voice-tile hidden">
+                      <span class="avatar bg-violet">📺</span>
+                      <span class="voice-name">Sua tela</span>
+                      <span class="voice-meta font-mono">1080p · 60 FPS</span>
+                    </div>
+                  </div>
+                  <div class="voice-controls">
+                    <button type="button" id="stage-btn-mute" class="ctrl-btn pub-press">🎙️ Microfone</button>
+                    <button type="button" id="stage-btn-deafen" class="ctrl-btn pub-press">🎧 Áudio</button>
+                    <button type="button" id="stage-btn-screen" class="ctrl-btn pub-press">🖥️ Compartilhar tela</button>
+                  </div>
+                </div>
+
+                <div id="stage-chat-pane" class="hidden" style="display:flex;flex-direction:column;flex:1;gap:0.75rem">
+                  <div id="stage-chat-list" class="chat-messages"></div>
+                  <form id="stage-chat-form" class="chat-form">
+                    <input id="stage-chat-input" type="text" class="chat-input" placeholder="Mensagem em #geral" maxlength="120" />
+                    <button type="submit" class="ctrl-btn active pub-press">Enviar</button>
+                  </form>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section aria-label="Especificações principais" class="spec-strip">
+      <div class="container spec-grid">
+        <div class="spec-item">
+          <span class="spec-key font-mono">48 kHz</span>
+          <span class="spec-val">Áudio nativo com RNNoise</span>
+        </div>
+        <div class="spec-item">
+          <span class="spec-key font-mono">60 FPS</span>
+          <span class="spec-val">Tela + som do sistema sem eco</span>
+        </div>
+        <div class="spec-item">
+          <span class="spec-key font-mono">E2EE</span>
+          <span class="spec-val">Chaves geradas no dispositivo</span>
+        </div>
+        <div class="spec-item">
+          <span class="spec-key font-mono">Self-hosted</span>
+          <span class="spec-val">Windows, Linux e Android nativos</span>
+        </div>
+      </div>
+    </section>
+
+    <section id="arquitetura" class="arch-section">
+      <div class="container">
+        <div class="arch-header">
+          <h2 class="arch-title">Engenharia pensada para sumir quando a conversa começa.</h2>
+          <p class="arch-subtitle">
+            Cada camada do ZeroVC existe para cortar latência, eliminar eco e proteger suas mensagens sem exigir configuração complexa.
+          </p>
+        </div>
+
+        <!-- Chapter 1: RNNoise -->
+        <div class="chapter">
+          <div class="chapter-text">
+            <h3 class="chapter-h3">Voz em 48 kHz com supressão de ruído neural local</h3>
+            <p class="chapter-p">
+              Processamento em quadros de 10 ms com filtro passa-alta de 85 Hz e RNNoise rodando no seu dispositivo para isolar sua voz de teclado, ventoinha e ruído ambiente.
+            </p>
+            <div class="chapter-specs font-mono">
+              <span>48.000 Hz PCM</span>
+              <span>Frame 10 ms</span>
+              <span>High-pass 85 Hz</span>
+            </div>
+          </div>
+          <div class="chapter-demo">
+            <div class="demo-card">
+              <div class="demo-top">
+                <div>
+                  <div class="demo-label">Supressão neural de ruído</div>
+                  <div class="demo-sub">Compare a energia do sinal antes e depois do filtro</div>
+                </div>
+                <div class="seg-tabs" role="tablist">
+                  <button type="button" class="seg-tab active" data-rnnoise-tab="active">RNNoise ativo</button>
+                  <button type="button" class="seg-tab" data-rnnoise-tab="raw">Sem filtro</button>
+                </div>
+              </div>
+              <div id="rnnoise-bars" class="eq-bars" aria-hidden="true"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chapter 2: Screen Share without Echo -->
+        <div class="chapter chapter-reverse">
+          <div class="chapter-text">
+            <h3 class="chapter-h3">Compartilhamento de tela sem eco nem microfonia</h3>
+            <p class="chapter-p">
+              A captura exclui automaticamente o áudio do próprio ZeroVC tanto no Windows (WASAPI) quanto no Linux (PipeWire/PulseAudio), evitando retorno da voz dos amigos.
+            </p>
+            <div class="chapter-specs font-mono">
+              <span>WASAPI Loopback</span>
+              <span>PipeWire Native</span>
+              <span>Zero Loop</span>
+            </div>
+          </div>
+          <div class="chapter-demo">
+            <div class="demo-card">
+              <div class="demo-top">
+                <div>
+                  <div class="demo-label" id="backend-engine">PipeWire Native Node</div>
+                  <div class="demo-sub" id="backend-detail">Roteamento direto no PipeWire sem eco nem retorno de voz dos amigos.</div>
+                </div>
+                <div class="seg-tabs" role="tablist">
+                  <button type="button" class="seg-tab active" data-backend-tab="linux">Linux</button>
+                  <button type="button" class="seg-tab" data-backend-tab="windows">Windows</button>
+                </div>
+              </div>
+              <div class="backend-box">
+                <div class="backend-row">
+                  <span id="backend-captured">Stream da aplicação capturado sem alterar o sink padrão</span>
+                  <span class="badge-blue font-mono">CAPTURA</span>
+                </div>
+                <div class="backend-row excluded">
+                  <span id="backend-excluded">Sink do próprio ZeroVC ignorado automaticamente</span>
+                  <span class="badge-green font-mono">EXCLUÍDO</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chapter 3: E2EE -->
+        <div class="chapter">
+          <div class="chapter-text">
+            <h3 class="chapter-h3">Criptografia ponta a ponta gerada no dispositivo</h3>
+            <p class="chapter-p">
+              Mensagens diretas e grupos são cifrados antes de sair do seu aparelho. O servidor apenas encaminha payloads cifrados sem ter acesso às chaves privadas.
+            </p>
+            <div class="chapter-specs font-mono">
+              <span>AES-256-CBC</span>
+              <span>HMAC</span>
+              <span>Chaves locais</span>
+            </div>
+          </div>
+          <div class="chapter-demo">
+            <div class="demo-card">
+              <div class="demo-top">
+                <div>
+                  <div class="demo-label">Inspeção de privacidade</div>
+                  <div class="demo-sub">Veja a diferença entre o aparelho e o trânsito</div>
+                </div>
+                <div class="seg-tabs" role="tablist">
+                  <button type="button" class="seg-tab" data-e2ee-tab="device">No dispositivo</button>
+                  <button type="button" class="seg-tab active" data-e2ee-tab="transit">Em trânsito</button>
+                </div>
+              </div>
+              <div id="e2ee-box" class="e2ee-box">
+                <div class="demo-top">
+                  <span class="badge-blue font-mono">O que o servidor enxerga</span>
+                  <span class="demo-sub font-mono">AES-256-CBC + HMAC</span>
+                </div>
+                <div class="cipher-text font-mono">{"alg":"m.megolm.v1.aes-sha2","sid":"9fK2mP...q8R","ciphertext":"AwgAEk4x9vQ2mK7pL0x8T3nR5bW1yC6dF9hJ2kM4pS7vX0zA8=="}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Chapter 4: PTT -->
+        <div class="chapter chapter-reverse">
+          <div class="chapter-text">
+            <h3 class="chapter-h3">Atalhos globais de teclado e chat com Markdown</h3>
+            <p class="chapter-p">
+              Ative push-to-talk ou silencie o áudio mesmo com um jogo em tela cheia. No texto, compartilhe blocos de código, spoilers, GIFs e mídia com prévia instantânea.
+            </p>
+            <div class="chapter-specs font-mono">
+              <span>Global Shortcuts</span>
+              <span>Markdown + Code</span>
+              <span>Spoilers &amp; Mídia</span>
+            </div>
+          </div>
+          <div class="chapter-demo">
+            <div class="demo-card ptt-card">
+              <div>
+                <div class="demo-sub" style="margin-bottom:0.75rem">Clique para testar o atalho global</div>
+                <button type="button" id="ptt-btn" class="kbd-group pub-press" aria-pressed="false">
+                  <kbd class="kbd-key font-mono">Ctrl</kbd>
+                  <kbd class="kbd-key font-mono">Shift</kbd>
+                  <kbd class="kbd-key font-mono">M</kbd>
+                </button>
+              </div>
+              <div class="ptt-status">
+                <span id="ptt-icon" class="ptt-icon" aria-hidden="true">🎙️</span>
+                <div>
+                  <div id="ptt-title" class="demo-label">Microfone em espera</div>
+                  <div id="ptt-sub" class="demo-sub font-mono">Atalho global no desktop</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="closing-band">
+      <div class="container closing-inner">
+        <div>
+          <h2 class="closing-title">Pronto para conversar sem travamentos?</h2>
+          <p class="closing-copy">
+            Instale o aplicativo nativo no Windows, Linux ou Android e conecte ao seu servidor ZeroVC em segundos.
+          </p>
+        </div>
+        <div class="closing-actions">
+          <a id="closing-download-cta" href="download.html" class="btn-dark pub-press">
+            <span style="color:#60a5fa">↓</span>
+            <span>Baixar para Windows</span>
+          </a>
+          <a href="download.html" class="btn-glass pub-press pub-hover-arrow">
+            <span>Ver instaladores</span>
+            <span class="pub-arrow" aria-hidden="true">→</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <a href="index.html" class="brand-link pub-press">
+          <img src="assets/app-icon.svg" alt="" style="width:24px;height:24px" />
+          <span class="font-display" style="font-weight:700;color:#fff;font-size:1rem">ZeroVC</span>
+        </a>
+        <span style="color:rgba(255,255,255,0.15)">/</span>
+        <span class="font-mono" style="font-size:0.75rem;color:#6b7280" data-version-badge>GitHub Releases</span>
+        <span class="nav-link-desktop" style="color:rgba(255,255,255,0.15)">·</span>
+        <span class="nav-link-desktop" style="font-size:0.75rem;color:#6b7280">Windows, Linux e Android nativos</span>
+      </div>
+      <nav class="footer-nav" aria-label="Links do rodapé">
+        <a href="index.html" class="active">Início</a>
+        <a href="download.html">Download</a>
+        <a href="https://github.com/Thiagoalfs/zerovc" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/Thiagoalfs/zerovc/releases/latest" target="_blank" rel="noopener">Releases</a>
+        <span style="font-size:0.75rem;color:#4b5563">© 2026</span>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
